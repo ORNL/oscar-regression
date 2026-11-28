@@ -49,19 +49,24 @@ test("Status-of-Health RPM oracle cannot be satisfied by a camera state", () => 
   ), true);
 });
 
-test("dashboard health batches enforce the ten-stream and two-request contract", () => {
-  assert.equal(DASHBOARD_HEALTH_MAX_BATCH_STREAMS, 10);
+test("dashboard health batches enforce the fifty-stream and two-request contract", () => {
+  assert.equal(DASHBOARD_HEALTH_MAX_BATCH_STREAMS, 50);
   assert.equal(DASHBOARD_HEALTH_MAX_IN_FLIGHT, 2);
-  const ten = Array.from({length: 10}, (_, index) => `stream-${index + 1}`);
+  const fifty = Array.from({length: 50}, (_, index) => `stream-${index + 1}`);
+  const ten = fifty.slice(0, 10);
   assert.deepEqual(
     assessHealthObservationBatches([{streamIds: ten, limit: 10}], 50, 2),
     {passed: true, validSizes: true, shared: true, boundedConcurrency: true},
   );
   assert.deepEqual(
-    assessHealthObservationBatches([{streamIds: [...ten, "stream-11"], limit: 11}], 50, 2),
+    assessHealthObservationBatches([{streamIds: fifty, limit: 50}], 50, 2),
+    {passed: true, validSizes: true, shared: true, boundedConcurrency: true},
+  );
+  assert.deepEqual(
+    assessHealthObservationBatches([{streamIds: [...fifty, "stream-51"], limit: 51}], 50, 2),
     {passed: false, validSizes: false, shared: true, boundedConcurrency: true},
   );
-  assert.equal(assessHealthObservationBatches([{streamIds: ten, limit: 10}], 50, 3).passed, false);
+  assert.equal(assessHealthObservationBatches([{streamIds: fifty, limit: 50}], 50, 3).passed, false);
   assert.equal(assessHealthObservationBatches([], 50, 0).passed, false);
 });
 

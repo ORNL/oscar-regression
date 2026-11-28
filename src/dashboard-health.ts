@@ -3,7 +3,7 @@ export interface HealthObservationBatch {
   limit: number | null;
 }
 
-export const DASHBOARD_HEALTH_MAX_BATCH_STREAMS = 10;
+export const DASHBOARD_HEALTH_MAX_BATCH_STREAMS = 50;
 export const DASHBOARD_HEALTH_MAX_IN_FLIGHT = 2;
 export const DASHBOARD_HEALTH_FIXTURE_ROUTE_TIMEOUT_MS = 30_000;
 
