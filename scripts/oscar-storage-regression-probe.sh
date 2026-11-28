@@ -210,7 +210,7 @@ WITH payload AS (
         OR value #>> '{}' !~ '^[A-Za-z][A-Za-z0-9._-]{0,127}$')
     AND json_array_length(archive->'outputNames') = (
       SELECT count(DISTINCT value #>> '{}') FROM json_array_elements(archive->'outputNames') value)
-    AND (NOT (archive::jsonb ? 'liveOnlyOutputNames') OR (
+    AND (json_typeof(archive->'liveOnlyOutputNames') IS NULL OR (
       json_typeof(archive->'liveOnlyOutputNames') = 'array'
       AND json_array_length(archive->'liveOnlyOutputNames') BETWEEN 0 AND 64
       AND NOT EXISTS (

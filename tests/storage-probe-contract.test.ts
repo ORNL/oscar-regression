@@ -1391,7 +1391,7 @@ test("3.12 platform coverage gates 26-stream PARQUET_PRIMARY, /dashboards, Mobil
 
 test("OSCAR 4.0+ Pass 3 retires HOT_RETENTION in stage-health and routes dailyFile via liveOnlyOutputNames without breaking 3.12.2", () => {
   const helper = probe.match(/^platform_config_fields\(\) \{\n[\s\S]*?^\}/mu)?.[0] ?? "";
-  assert.ok(helper.includes("archive::jsonb ? 'liveOnlyOutputNames'"));
+  assert.ok(helper.includes("json_typeof(archive->'liveOnlyOutputNames') IS NULL"));
   assert.ok(helper.includes("coalesce((archive->'liveOnlyOutputNames')::jsonb, '[]'::jsonb)::text"));
 
   const platformBlock = probe.slice(probe.indexOf("  platform)"), probe.indexOf("  snapshot)"));
