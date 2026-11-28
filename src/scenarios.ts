@@ -320,29 +320,83 @@ export const PARQUET_PRIMARY_OUTPUT_NAMES_3_12 = [
   "KromekSerialRadiometricStatusReport",
 ] as const;
 
+export const PARQUET_PRIMARY_OUTPUT_NAMES_4_0 = PARQUET_PRIMARY_OUTPUT_NAMES_3_12.filter(
+  (name): name is Exclude<(typeof PARQUET_PRIMARY_OUTPUT_NAMES_3_12)[number], "dailyFile"> =>
+    name !== "dailyFile",
+);
+
+export const LIVE_ONLY_OUTPUT_NAMES_4_0 = ["dailyFile"] as const;
+
 const PARQUET_PRIMARY_OUTPUT_NAMES = PARQUET_PRIMARY_OUTPUT_NAMES_3_12;
 
+export function isReleaseAtLeast40(release: StorageExpectedRelease): boolean {
+  return /^4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release);
+}
+
+function isRelease312(release: StorageExpectedRelease): boolean {
+  return release.startsWith("3.12.");
+}
+
 function isReleaseAtLeast312(release: StorageExpectedRelease): boolean {
-  return release.startsWith("3.12.") || /^4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release);
+  return isRelease312(release) || isReleaseAtLeast40(release);
 }
 
 export function expectedParquetPrimaryOutputNames(
   release: StorageExpectedRelease,
 ): readonly string[] {
-  return isReleaseAtLeast312(release)
-    ? PARQUET_PRIMARY_OUTPUT_NAMES_3_12
-    : PARQUET_PRIMARY_OUTPUT_NAMES_3_11;
+  if (isReleaseAtLeast40(release)) return PARQUET_PRIMARY_OUTPUT_NAMES_4_0;
+  if (isRelease312(release)) return PARQUET_PRIMARY_OUTPUT_NAMES_3_12;
+  return PARQUET_PRIMARY_OUTPUT_NAMES_3_11;
+}
+
+export function expectedLiveOnlyOutputNames(
+  release: StorageExpectedRelease,
+): readonly string[] {
+  return isReleaseAtLeast40(release) ? LIVE_ONLY_OUTPUT_NAMES_4_0 : [];
 }
 
 export function parquetPrimaryOutputNamesMatchRelease(
   actual: readonly string[],
   release: StorageExpectedRelease,
   packagedDefaults?: readonly string[],
+  actualLiveOnly?: readonly string[],
+  packagedLiveOnlyDefaults?: readonly string[],
 ): boolean {
   const actualJson = JSON.stringify(actual);
   const v311Json = JSON.stringify(PARQUET_PRIMARY_OUTPUT_NAMES_3_11);
   const v312Json = JSON.stringify(PARQUET_PRIMARY_OUTPUT_NAMES_3_12);
-  if (isReleaseAtLeast312(release)) {
+  const v40Json = JSON.stringify(PARQUET_PRIMARY_OUTPUT_NAMES_4_0);
+  const live40Json = JSON.stringify(LIVE_ONLY_OUTPUT_NAMES_4_0);
+  const emptyJson = "[]";
+  if (isReleaseAtLeast40(release)) {
+    if (packagedDefaults !== undefined && JSON.stringify(packagedDefaults) !== v40Json) {
+      return false;
+    }
+    if (
+      packagedLiveOnlyDefaults !== undefined &&
+      JSON.stringify(packagedLiveOnlyDefaults) !== live40Json
+    ) {
+      return false;
+    }
+    if (actualLiveOnly === undefined) {
+      return actualJson === v40Json;
+    }
+    const actualLiveJson = JSON.stringify(actualLiveOnly);
+    return (
+      (actualJson === v40Json && actualLiveJson === live40Json) ||
+      (actualJson === v312Json && actualLiveJson === emptyJson)
+    );
+  }
+  if (actualLiveOnly !== undefined && JSON.stringify(actualLiveOnly) !== emptyJson) {
+    return false;
+  }
+  if (
+    packagedLiveOnlyDefaults !== undefined &&
+    JSON.stringify(packagedLiveOnlyDefaults) !== emptyJson
+  ) {
+    return false;
+  }
+  if (isRelease312(release)) {
     return actualJson === v312Json &&
       (packagedDefaults === undefined || JSON.stringify(packagedDefaults) === v312Json);
   }
@@ -9448,7 +9502,7 @@ export class RegressionScenarios {
       const platform = await this.check({
         scenario: "storage-health", category: "storage-platform", action: "verify PostgreSQL and storage controls",
         target: this.config.targetHost,
-        expected: "the running images, mode-aware deployment/root identities, stable lock, inactive PostgreSQL archiving with no external WAL bind, packaged helpers, backup-root isolation, split noexec/data and executable/native temp mounts, forced JVM temp and JavaCPP cache properties, and complete 3.9.2 storage profile match",
+        expected: "the running images, mode-aware deployment/root identities, stable lock, inactive PostgreSQL archiving with no external WAL bind, packaged helpers, backup-root isolation, split noexec/data and executable/native temp mounts, forced JVM temp and JavaCPP cache properties, release-aware PARQUET_PRIMARY outputNames and liveOnlyOutputNames routing, and complete storage profile match",
       }, async () => {
         const value = assessStoragePlatform(await probe.runJson("platform"));
         const release = this.config.storageExpectedRelease;
@@ -9470,6 +9524,8 @@ export class RegressionScenarios {
             value.outputNames,
             release,
             value.packagedDefaults.outputNames,
+            value.liveOnlyOutputNames,
+            value.packagedDefaults.liveOnlyOutputNames,
           ) &&
           indexes.genericPayloadGinAbsent && indexes.requiredCount === 15 &&
           indexes.requiredPresent === indexes.requiredCount && indexes.missingNames.length === 0 &&
@@ -9490,19 +9546,22 @@ export class RegressionScenarios {
         scenario: "storage-health", category: "hot-stage",
         action: "verify immutable observation staging lifecycle",
         target: "oscar_obs_stage_partition/oscar_obs_stage_owner",
-        expected: "PARQUET_PRIMARY reports exact attached/detached children and sidecar ownership, no orphan or missing ownership, NULL legacy markers, mutable-only parent rows, and an oldest received_at within the one-hour staging SLO; HOT_RETENTION remains not applicable",
+        expected: isReleaseAtLeast40(this.config.storageExpectedRelease)
+          ? "PARQUET_PRIMARY (sole supported 4.0+ storage mode; HOT_RETENTION retired) reports exact attached/detached children and sidecar ownership, no orphan or missing ownership, NULL legacy markers, mutable-only parent rows, and an oldest received_at within the one-hour staging SLO"
+          : "PARQUET_PRIMARY reports exact attached/detached children and sidecar ownership, no orphan or missing ownership, NULL legacy markers, mutable-only parent rows, and an oldest received_at within the one-hour staging SLO; pre-4.0 HOT_RETENTION remains not applicable",
       }, async () => {
+        const requireParquetPrimaryOnly = isReleaseAtLeast40(this.config.storageExpectedRelease);
         const value = await poll(
           async () => assessImmutableStageHealth(await probe.runJson("stage-health")),
           candidate => candidate.storageMode === "PARQUET_PRIMARY"
             ? immutableStageHealthIsSafe(candidate)
-            : !candidate.applicable,
+            : (!requireParquetPrimaryOnly && !candidate.applicable),
           {timeoutMs: 30_000, intervalMs: 1_000,
             description: "immutable staging catalog to reach a consistent read-only boundary"},
         );
         const passed = value.storageMode === "PARQUET_PRIMARY"
           ? immutableStageHealthIsSafe(value)
-          : !value.applicable;
+          : (!requireParquetPrimaryOnly && !value.applicable);
         return {passed, value, observed: JSON.stringify(value)};
       });
 
@@ -9603,7 +9662,10 @@ export class RegressionScenarios {
 
       await this.check({
         scenario: "storage-health", category: "daily-file", action: "verify durable journal publications",
-        target: "dailyfiles", expected: "each eligible completed day has an exact 12-key v1 CSV/manifest pair, or a not-yet-eligible current day has durable header-valid journal segments; neither state has links, partials, or unsafe entries",
+        target: "dailyfiles",
+        expected: isReleaseAtLeast40(this.config.storageExpectedRelease)
+          ? "liveOnlyOutputNames routes dailyFile outside PostgreSQL and Parquet while each eligible completed day has an exact 12-key v1 CSV/manifest pair, or a not-yet-eligible current day has durable header-valid journal segments; neither state has links, partials, or unsafe entries"
+          : "each eligible completed day has an exact 12-key v1 CSV/manifest pair, or a not-yet-eligible current day has durable header-valid journal segments; neither state has links, partials, or unsafe entries",
       }, async () => {
         const value = await poll(
           () => probe.runJson<DailyJournalStatus>("journal-status"),
@@ -9612,9 +9674,22 @@ export class RegressionScenarios {
             description: "daily-journal inventory to reach an atomic clean boundary"},
         );
         const assessment = assessDailyJournalStatus(value);
+        const release = this.config.storageExpectedRelease;
+        const liveOnlyRoutingOk = !isReleaseAtLeast40(release) || (
+          platform !== undefined &&
+          parquetPrimaryOutputNamesMatchRelease(
+            platform.outputNames,
+            release,
+            platform.packagedDefaults.outputNames,
+            platform.liveOnlyOutputNames,
+            platform.packagedDefaults.liveOnlyOutputNames,
+          ) &&
+          JSON.stringify(platform.packagedDefaults.liveOnlyOutputNames) ===
+            JSON.stringify(expectedLiveOnlyOutputNames(release))
+        );
         return {
-          passed: assessment.passed,
-          observed: `${assessment.explanation}; ${JSON.stringify(value)}`,
+          passed: assessment.passed && liveOnlyRoutingOk,
+          observed: `${assessment.explanation}; liveOnlyOutputNames=${JSON.stringify(platform?.liveOnlyOutputNames ?? [])}; packagedLiveOnlyOutputNames=${JSON.stringify(platform?.packagedDefaults.liveOnlyOutputNames ?? [])}; ${JSON.stringify(value)}`,
         };
       });
 
@@ -9722,6 +9797,9 @@ export class RegressionScenarios {
             parquetPrimaryOutputNamesMatchRelease(
               platform.outputNames,
               this.config.storageExpectedRelease,
+              platform.packagedDefaults.outputNames,
+              platform.liveOnlyOutputNames,
+              platform.packagedDefaults.liveOnlyOutputNames,
             ) &&
             platform.observationIndexes.genericPayloadGinAbsent &&
             platform.observationIndexes.requiredPresent ===

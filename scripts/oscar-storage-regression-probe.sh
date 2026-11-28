@@ -3,17 +3,18 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
-# Privileged target-side helper for the OSCAR 3.9.2 storage regression. It is copied to
-# /tmp for one run and is never installed into the deployment. Ordinary
-# Legacy HOT_RETENTION fixture mutations operate only on rows registered in
-# oscar_regression_fixture and fail closed if a cold-deletion plan includes any
-# other generation. PARQUET_PRIMARY lifecycle observation uses natural ingest,
-# read-only catalog queries, and a bounded ACCESS SHARE witness lock; it never
-# changes product rows. The separately selected restore-drill action intentionally
-# replaces the isolated database, application state, cold archive, and credentials
-# from the self-contained schema-v2 snapshot; the runner binds that profile to
-# exact target, data-loss, and canonical storage-path acknowledgements, and the
-# probe additionally requires an exact per-run token.
+# Privileged target-side helper for the OSCAR storage regression. It is copied to
+# /tmp for one run and is never installed into the deployment. Legacy
+# HOT_RETENTION (pre-4.0 compatibility only; retired in OSCAR 4.0+) fixture
+# mutations operate only on rows registered in oscar_regression_fixture and fail
+# closed if a cold-deletion plan includes any other generation. PARQUET_PRIMARY
+# lifecycle observation uses natural ingest, read-only catalog queries, and a
+# bounded ACCESS SHARE witness lock; it never changes product rows. The separately
+# selected restore-drill action intentionally replaces the isolated database,
+# application state, cold archive, and credentials from the self-contained
+# schema-v2 snapshot; the runner binds that profile to exact target, data-loss,
+# and canonical storage-path acknowledgements, and the probe additionally
+# requires an exact per-run token.
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ ${1:-} == --release-dir ]] || fail 'Expected --release-dir.'
@@ -209,6 +210,16 @@ WITH payload AS (
         OR value #>> '{}' !~ '^[A-Za-z][A-Za-z0-9._-]{0,127}$')
     AND json_array_length(archive->'outputNames') = (
       SELECT count(DISTINCT value #>> '{}') FROM json_array_elements(archive->'outputNames') value)
+    AND (NOT (archive::jsonb ? 'liveOnlyOutputNames') OR (
+      json_typeof(archive->'liveOnlyOutputNames') = 'array'
+      AND json_array_length(archive->'liveOnlyOutputNames') BETWEEN 0 AND 64
+      AND NOT EXISTS (
+        SELECT 1 FROM json_array_elements(archive->'liveOnlyOutputNames') value
+        WHERE json_typeof(value) <> 'string'
+          OR value #>> '{}' !~ '^[A-Za-z][A-Za-z0-9._-]{0,127}$')
+      AND json_array_length(archive->'liveOnlyOutputNames') = (
+        SELECT count(DISTINCT value #>> '{}') FROM json_array_elements(archive->'liveOnlyOutputNames') value)
+    ))
     AND json_typeof(archive->'duckDbMemoryLimitMegabytes') = 'number' AND archive->>'duckDbMemoryLimitMegabytes' ~ '^[0-9]+$'
     AND json_typeof(archive->'duckDbThreads') = 'number' AND archive->>'duckDbThreads' ~ '^[0-9]+$'
     AND json_typeof(archive->'duckDbMaximumTemporaryMegabytes') = 'number' AND archive->>'duckDbMaximumTemporaryMegabytes' ~ '^[0-9]+$'
@@ -261,7 +272,8 @@ SELECT concat_ws('|',
   archive->>'immutableStageWindowMinutes', archive->>'maximumFuturePhenomenonSkewMinutes',
   archive->>'parquetPrimaryIntervalMinutes', archive->>'maximumStagePartitionsPerCycle',
   archive->>'maximumGenerationsPerCycle', archive->>'maximumVerificationsPerCycle',
-  archive->>'maximumDeletionsPerCycle', (archive->'outputNames')::jsonb::text)
+  archive->>'maximumDeletionsPerCycle', (archive->'outputNames')::jsonb::text,
+  coalesce((archive->'liveOnlyOutputNames')::jsonb, '[]'::jsonb)::text)
 FROM valid;
 SQL
   } | psql_admin --quiet --tuples-only --no-align | tail -n 1
@@ -2067,13 +2079,13 @@ case $action in
       daily_unforced_bytes daily_segment_bytes daily_segment_age daily_record_bytes daily_retention \
       daily_require_backup lifecycle_delegated daily_purge_work archive_enabled storage_mode \
       primary_archive_delay stage_window future_skew primary_interval max_stage_partitions \
-      max_generations max_verifications max_deletions output_names_json \
+      max_generations max_verifications max_deletions output_names_json live_only_output_names_json \
       unexpected_config_field <<<"$config_fields"
     [[ -z ${unexpected_config_field:-} ]] || fail 'The structural OSCAR config result is ambiguous.'
     packaged_config_fields=$(platform_config_fields /opt/oscar/config.json) ||
       fail 'The packaged OSCAR default config failed structural JSON extraction.'
     IFS='|' read -r -a packaged_config <<<"$packaged_config_fields"
-    [[ ${#packaged_config[@]} -eq 51 ]] ||
+    [[ ${#packaged_config[@]} -eq 52 ]] ||
       fail 'The packaged OSCAR default config result is ambiguous.'
     packaged_archive_interval=${packaged_config[0]}
     packaged_hot_retention=${packaged_config[1]}
@@ -2107,6 +2119,7 @@ case $action in
     packaged_max_verifications=${packaged_config[48]}
     packaged_max_deletions=${packaged_config[49]}
     packaged_output_names_json=${packaged_config[50]}
+    packaged_live_only_output_names_json=${packaged_config[51]}
     for value in "$daily_root" "$daily_journal" "$daily_publication" "$daily_zone" "$daily_mode" \
       "$storage_mode" "$packaged_storage_mode"; do
       safe_json_text "$value"
@@ -2232,20 +2245,20 @@ case $action in
       "$checksums" "$([[ $installed == t ]] && echo true || echo false)" "$([[ $preloaded == t ]] && echo true || echo false)" "$schema" "$schema_checksum"
     printf '"archiveMarker":{"present":%s,"exact":%s,"format":"%s","version":"%s","dataChecksums":"%s","initializedAt":"%s"},' \
       "$marker_present" "$marker_exact" "$marker_format" "$marker_version" "$marker_checksums" "$marker_initialized"
-    printf '"batchRewriteConfigured":%s,"batchRewriteObservedCalls":%s,"batchRewriteObservedRows":%s,"dailyJournalConfigured":%s,"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"deleteHotAfterArchive":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"observationIndexes":%s,' \
+    printf '"batchRewriteConfigured":%s,"batchRewriteObservedCalls":%s,"batchRewriteObservedRows":%s,"dailyJournalConfigured":%s,"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"deleteHotAfterArchive":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"liveOnlyOutputNames":%s,"observationIndexes":%s,' \
       "$batch" "$batch_calls" "$batch_rows" "$journal" "$archive_enabled" "$storage_mode" \
       "${primary_archive_delay:-null}" "${stage_window:-null}" "${future_skew:-null}" \
       "${primary_interval:-null}" "${max_stage_partitions:-null}" \
       "${interval:-null}" "${hot_retention:-null}" "$delete_hot" \
       "${grace:-null}" "${max_generations:-null}" "${max_verifications:-null}" \
-      "${max_deletions:-null}" "$output_names_json" "$observation_indexes"
-    printf '"packagedDefaults":{"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"deleteHotAfterArchive":%s,"videoRetentionDays":%s,"videoQueryPeriodMinutes":%s,"maximumCatchUpHours":%s,"lateArrivalOverlapHours":%s,"lateArrivalScanPeriodMinutes":%s,"lateArrivalCatchUpHours":%s,"reconciliationCatchUpHours":%s,"reconciliationPeriodHours":%s,"occupancyStreamRefreshMinutes":%s,"retainedFrameCount":%s,"jpegQuality":%s,"sourceRollbackGraceHours":%s,"metadataReclamationWorkLimit":%s,"maintenanceWorkLimit":%s,"frameRetentionEnabled":%s,"sealedJournalRetentionDays":%s,"requireBackupBeforeSealedJournalDeletion":%s},' \
+      "${max_deletions:-null}" "$output_names_json" "$live_only_output_names_json" "$observation_indexes"
+    printf '"packagedDefaults":{"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"liveOnlyOutputNames":%s,"deleteHotAfterArchive":%s,"videoRetentionDays":%s,"videoQueryPeriodMinutes":%s,"maximumCatchUpHours":%s,"lateArrivalOverlapHours":%s,"lateArrivalScanPeriodMinutes":%s,"lateArrivalCatchUpHours":%s,"reconciliationCatchUpHours":%s,"reconciliationPeriodHours":%s,"occupancyStreamRefreshMinutes":%s,"retainedFrameCount":%s,"jpegQuality":%s,"sourceRollbackGraceHours":%s,"metadataReclamationWorkLimit":%s,"maintenanceWorkLimit":%s,"frameRetentionEnabled":%s,"sealedJournalRetentionDays":%s,"requireBackupBeforeSealedJournalDeletion":%s},' \
       "$packaged_archive_enabled" "$packaged_storage_mode" "$packaged_primary_archive_delay" \
       "$packaged_stage_window" "$packaged_future_skew" "$packaged_primary_interval" \
       "$packaged_max_stage_partitions" \
       "$packaged_archive_interval" "$packaged_hot_retention" "$packaged_grace" \
       "$packaged_max_generations" "$packaged_max_verifications" "$packaged_max_deletions" \
-      "$packaged_output_names_json" "$packaged_delete_hot" \
+      "$packaged_output_names_json" "$packaged_live_only_output_names_json" "$packaged_delete_hot" \
       "$packaged_media_retention" "$packaged_media_query_period" "$packaged_media_maximum_catch_up" \
       "$packaged_media_late_arrival_overlap" "$packaged_media_late_arrival_scan_period" \
       "$packaged_media_late_arrival_catch_up" "$packaged_media_reconciliation_catch_up" \
@@ -2458,9 +2471,11 @@ COMMANDS
     config_fields=$(platform_config_fields /var/lib/oscar/config.json) ||
       fail 'The live OSCAR config failed structural JSON extraction for stage health.'
     IFS='|' read -r -a stage_config <<<"$config_fields"
-    [[ ${#stage_config[@]} -eq 51 ]] ||
+    [[ ${#stage_config[@]} -eq 52 ]] ||
       fail 'The live OSCAR config result is ambiguous for stage health.'
     stage_mode=${stage_config[41]}; stage_window=${stage_config[43]}
+    # HOT_RETENTION is retired in OSCAR 4.0+ (where PARQUET_PRIMARY is the sole
+    # supported storage mode) and is recognized here solely for pre-4.0 compatibility.
     [[ $stage_mode == PARQUET_PRIMARY || $stage_mode == HOT_RETENTION ]] ||
       fail 'The live OSCAR storage mode is unsupported.'
     if [[ $stage_mode != PARQUET_PRIMARY ]]; then
@@ -3196,7 +3211,7 @@ EOF
     config_fields=$(platform_config_fields /var/lib/oscar/config.json) ||
       fail 'The live OSCAR config failed structural JSON extraction for stage selection.'
     IFS='|' read -r -a stage_config <<<"$config_fields"
-    [[ ${#stage_config[@]} -eq 51 && ${stage_config[41]} == PARQUET_PRIMARY ]] ||
+    [[ ${#stage_config[@]} -eq 52 && ${stage_config[41]} == PARQUET_PRIMARY ]] ||
       fail 'Stage lifecycle selection requires PARQUET_PRIMARY.'
     stage_window=${stage_config[43]}; archive_delay=${stage_config[42]}
     [[ $stage_window == 30 && $archive_delay =~ ^[1-9][0-9]*$ ]] ||

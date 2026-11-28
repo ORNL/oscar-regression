@@ -103,6 +103,10 @@ function structuralStorageFixtureAccepted(value: unknown): boolean {
     typeof archive.maximumVerificationsPerCycle === "number" &&
     typeof archive.maximumDeletionsPerCycle === "number" &&
     Array.isArray(archive.outputNames) && archive.outputNames.length === 5 &&
+    (archive.liveOnlyOutputNames === undefined || (
+      Array.isArray(archive.liveOnlyOutputNames) &&
+      archive.liveOnlyOutputNames.every(item => typeof item === "string")
+    )) &&
     typeof archive.hotRetentionDays === "number" &&
     typeof archive.deleteHotAfterArchive === "boolean" &&
     typeof daily[0]!.maxSegmentBytes === "number";
@@ -470,7 +474,7 @@ test("platform config uses structural JSON extraction and rejects decoys, duplic
     "immutableStageWindowMinutes", "maximumFuturePhenomenonSkewMinutes",
     "parquetPrimaryIntervalMinutes", "maximumStagePartitionsPerCycle",
     "maximumGenerationsPerCycle", "maximumVerificationsPerCycle", "maximumDeletionsPerCycle",
-    "outputNames", "observationIndexes", "genericPayloadGinAbsent", "obs_data_idx",
+    "outputNames", "liveOnlyOutputNames", "observationIndexes", "genericPayloadGinAbsent", "obs_data_idx",
     "obs_result_path_ops_idx", "numericEventIndexesExact",
     "hotRetentionDays", "packagedDefaults", "/opt/oscar/config.json",
     "dailyJournal", "rootDirectory", "journalDirectory", "publicationDirectory",
@@ -511,6 +515,14 @@ test("platform config uses structural JSON extraction and rejects decoys, duplic
   (wrongType[1] as typeof oscar).videoRetentionConfig.frameRetentionCount = "5" as unknown as number;
   assert.equal(structuralStorageFixtureAccepted(wrongType), false,
     "a shape-compatible string cannot satisfy a numeric storage field");
+  const valid40 = structuredClone(valid);
+  ((valid40[2] as typeof database).dbConfig.archive as Record<string, unknown>).liveOnlyOutputNames = ["dailyFile"];
+  assert.equal(structuralStorageFixtureAccepted(valid40), true,
+    "4.0 liveOnlyOutputNames string array must be accepted");
+  const badLiveOnly = structuredClone(valid);
+  ((badLiveOnly[2] as typeof database).dbConfig.archive as Record<string, unknown>).liveOnlyOutputNames = "dailyFile";
+  assert.equal(structuralStorageFixtureAccepted(badLiveOnly), false,
+    "a non-array liveOnlyOutputNames field must be rejected");
   assert.ok(block.includes("AND query ~ '[)][[:space:]]*,[[:space:]]*[(]'"));
   assert.match(block, /SELECT oid AS dbid FROM pg_database WHERE datname = current_database\(\)/);
   assert.match(block, /JOIN current_db USING \(dbid\)/);
@@ -1375,4 +1387,43 @@ test("3.12 platform coverage gates 26-stream PARQUET_PRIMARY, /dashboards, Mobil
   ]) {
     assert.ok(fedBlock.includes(required), `missing multi-node-federation contract element: ${required}`);
   }
+});
+
+test("OSCAR 4.0+ Pass 3 retires HOT_RETENTION in stage-health and routes dailyFile via liveOnlyOutputNames without breaking 3.12.2", () => {
+  const helper = probe.match(/^platform_config_fields\(\) \{\n[\s\S]*?^\}/mu)?.[0] ?? "";
+  assert.ok(helper.includes("archive::jsonb ? 'liveOnlyOutputNames'"));
+  assert.ok(helper.includes("coalesce((archive->'liveOnlyOutputNames')::jsonb, '[]'::jsonb)::text"));
+
+  const platformBlock = probe.slice(probe.indexOf("  platform)"), probe.indexOf("  snapshot)"));
+  assert.match(platformBlock, /\[\[\s*\$\{#packaged_config\[@\]\}\s*-eq\s*52\s*\]\]/);
+  assert.ok(platformBlock.includes('"outputNames":%s,"liveOnlyOutputNames":%s,"observationIndexes":%s'));
+  assert.ok(platformBlock.includes('"outputNames":%s,"liveOnlyOutputNames":%s,"deleteHotAfterArchive":%s'));
+
+  const stageHealthBlock = probe.slice(probe.indexOf("  stage-health)"), probe.indexOf("  archive-health)"));
+  assert.match(stageHealthBlock, /\[\[\s*\$\{#stage_config\[@\]\}\s*-eq\s*52\s*\]\]/);
+
+  const stageSelectBlock = probe.slice(
+    probe.indexOf("  stage-lifecycle-select)"),
+    probe.indexOf("  fixture-create)"),
+  );
+  assert.match(stageSelectBlock, /\[\[\s*\$\{#stage_config\[@\]\}\s*-eq\s*52\s*&&\s*\$\{stage_config\[41\]\}\s*==\s*PARQUET_PRIMARY\s*\]\]/);
+
+  assert.ok(scenarios.includes("export const PARQUET_PRIMARY_OUTPUT_NAMES_4_0 ="));
+  assert.ok(scenarios.includes('export const LIVE_ONLY_OUTPUT_NAMES_4_0 = ["dailyFile"] as const;'));
+  assert.ok(scenarios.includes("export function isReleaseAtLeast40("));
+  assert.ok(scenarios.includes("export function expectedLiveOnlyOutputNames("));
+
+  const healthStart = scenarios.indexOf("private async storageHealth");
+  const lifecycleStart = scenarios.indexOf("private async storageLifecycle", healthStart);
+  const restoreStart = scenarios.indexOf("private async storageRestoreDrill", lifecycleStart);
+  const health = scenarios.slice(healthStart, lifecycleStart);
+  const lifecycle = scenarios.slice(lifecycleStart, restoreStart);
+
+  assert.ok(health.includes("value.liveOnlyOutputNames"));
+  assert.ok(health.includes("value.packagedDefaults.liveOnlyOutputNames"));
+  assert.ok(health.includes("!requireParquetPrimaryOnly && !candidate.applicable"));
+  assert.ok(health.includes("!requireParquetPrimaryOnly && !value.applicable"));
+  assert.ok(health.includes("liveOnlyOutputNames routes dailyFile outside PostgreSQL and Parquet"));
+  assert.ok(lifecycle.includes("platform.liveOnlyOutputNames"));
+  assert.ok(lifecycle.includes("platform.packagedDefaults.liveOnlyOutputNames"));
 });

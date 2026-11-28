@@ -234,7 +234,7 @@ test("platform/metric contracts preserve PostgreSQL, archive, and batch counters
     adoption: "new", claimedAt: "2026-10-17T12:00:00Z", adoptedAt: "none", adoptedBy: "none",
     markerOwner: 0, markerGroup: 0, markerMode: "600", rootOwner: 0, rootGroup, rootMode, exact: true,
   });
-  const platform = assessStoragePlatform({expectedRelease: "3.9.2", configuredRelease: "3.9.2",
+  const rawPlatform = {expectedRelease: "3.9.2", configuredRelease: "3.9.2",
     templateRelease: "3.9.2", deploymentId, backupMode: "single",
     storageRoots: {archive: root("archive", 10001, "1770"), backup: root("backup", 0, "700"),
     },
@@ -334,8 +334,62 @@ test("platform/metric contracts preserve PostgreSQL, archive, and batch counters
       reconciliationCatchUpHours: 24, reconciliationPeriodHours: 24,
       occupancyStreamRefreshMinutes: 15,
       frameCount: 5, jpegQuality: 85, sourceRollbackGraceHours: 24,
-      metadataReclamationWorkLimit: 200, maintenanceWorkLimit: 200}});
+      metadataReclamationWorkLimit: 200, maintenanceWorkLimit: 200}};
+  const platform = assessStoragePlatform(rawPlatform);
   assert.equal(platform.schemaVersion, 5);
+  assert.deepEqual(platform.liveOnlyOutputNames, []);
+  assert.deepEqual(platform.packagedDefaults.liveOnlyOutputNames, []);
+  const outputs312 = [
+    ...rawPlatform.outputNames,
+    "location",
+    "alarm",
+    "KromekDetectorRadiometricsV1Report",
+    "KromekSerialRadiometricStatusReport",
+  ];
+  const outputs40 = outputs312.filter(name => name !== "dailyFile");
+  const assessed3122 = assessStoragePlatform({
+    ...rawPlatform,
+    expectedRelease: "3.12.2",
+    configuredRelease: "3.12.2",
+    templateRelease: "3.12.2",
+    outputNames: outputs312,
+    liveOnlyOutputNames: [],
+    packagedDefaults: {...rawPlatform.packagedDefaults, outputNames: outputs312, liveOnlyOutputNames: []},
+  });
+  assert.equal(assessed3122.outputNames.length, 26);
+  assert.deepEqual(assessed3122.liveOnlyOutputNames, []);
+  assert.deepEqual(assessed3122.packagedDefaults.liveOnlyOutputNames, []);
+
+  const assessed40Dev1 = assessStoragePlatform({
+    ...rawPlatform,
+    expectedRelease: "4.0.0-dev.1",
+    configuredRelease: "4.0.0-dev.1",
+    templateRelease: "4.0.0-dev.1",
+    outputNames: outputs40,
+    liveOnlyOutputNames: ["dailyFile"],
+    packagedDefaults: {
+      ...rawPlatform.packagedDefaults,
+      outputNames: outputs40,
+      liveOnlyOutputNames: ["dailyFile"],
+    },
+  });
+  assert.equal(assessed40Dev1.outputNames.length, 25);
+  assert.equal(assessed40Dev1.outputNames.includes("dailyFile"), false);
+  assert.deepEqual(assessed40Dev1.liveOnlyOutputNames, ["dailyFile"]);
+  assert.deepEqual(assessed40Dev1.packagedDefaults.outputNames, outputs40);
+  assert.deepEqual(assessed40Dev1.packagedDefaults.liveOnlyOutputNames, ["dailyFile"]);
+
+  assert.throws(
+    () => assessStoragePlatform({...rawPlatform, liveOnlyOutputNames: "dailyFile"}),
+    /liveOnlyOutputNames must be an array of at most 64 non-empty strings/,
+  );
+  assert.throws(
+    () => assessStoragePlatform({
+      ...rawPlatform,
+      packagedDefaults: {...rawPlatform.packagedDefaults, liveOnlyOutputNames: [123]},
+    }),
+    /packagedDefaults\.liveOnlyOutputNames must be an array of at most 64 non-empty strings/,
+  );
   assert.equal(platform.appImage.imageId, platform.appImage.containerImageId);
   assert.equal(platform.archiveMarker.exact, true);
   assert.equal(platform.backupMode, "single");

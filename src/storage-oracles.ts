@@ -550,6 +550,7 @@ export interface StoragePlatformProbe {
   maximumVerificationsPerCycle: number | null;
   maximumDeletionsPerCycle: number | null;
   outputNames: string[];
+  liveOnlyOutputNames: string[];
   observationIndexes: {
     genericPayloadGinAbsent: boolean;
     requiredCount: number;
@@ -573,6 +574,7 @@ export interface StoragePlatformProbe {
     maximumVerificationsPerCycle: number | null;
     maximumDeletionsPerCycle: number | null;
     outputNames: string[];
+    liveOnlyOutputNames: string[];
     deleteHotAfterArchive: boolean | null;
     videoRetentionDays: number | null;
     videoQueryPeriodMinutes: number | null;
@@ -1001,6 +1003,9 @@ export function assessStoragePlatform(value: unknown): StoragePlatformProbe {
     maximumVerificationsPerCycle: nullableNumber(probe.maximumVerificationsPerCycle),
     maximumDeletionsPerCycle: nullableNumber(probe.maximumDeletionsPerCycle),
     outputNames: stringArray(probe.outputNames, "outputNames"),
+    liveOnlyOutputNames: probe.liveOnlyOutputNames === undefined
+      ? []
+      : stringArray(probe.liveOnlyOutputNames, "liveOnlyOutputNames"),
     observationIndexes: (() => {
       const indexes = object(probe.observationIndexes, "observationIndexes");
       return {
@@ -1033,6 +1038,9 @@ export function assessStoragePlatform(value: unknown): StoragePlatformProbe {
         maximumVerificationsPerCycle: nullableNumber(defaults.maximumVerificationsPerCycle),
         maximumDeletionsPerCycle: nullableNumber(defaults.maximumDeletionsPerCycle),
         outputNames: stringArray(defaults.outputNames, "packagedDefaults.outputNames"),
+        liveOnlyOutputNames: defaults.liveOnlyOutputNames === undefined
+          ? []
+          : stringArray(defaults.liveOnlyOutputNames, "packagedDefaults.liveOnlyOutputNames"),
         deleteHotAfterArchive: typeof defaults.deleteHotAfterArchive === "boolean"
           ? defaults.deleteHotAfterArchive : null,
         videoRetentionDays: nullableNumber(defaults.videoRetentionDays),
