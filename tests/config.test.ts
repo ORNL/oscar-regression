@@ -12,9 +12,13 @@ import {
 } from "../src/config.js";
 import {RunReporter} from "../src/reporter.js";
 import {
+  expectedLiveOnlyOutputNames,
   expectedParquetPrimaryOutputNames,
+  isReleaseAtLeast40,
+  LIVE_ONLY_OUTPUT_NAMES_4_0,
   PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
   PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+  PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
   parquetPrimaryOutputNamesMatchRelease,
 } from "../src/scenarios.js";
 
@@ -587,13 +591,17 @@ test("configuration supports STORAGE_EXPECTED_RELEASE=3.11.15", () => {
   withEnvironment({...baseEnvironment, STORAGE_EXPECTED_RELEASE: "3.11.15"}, () => {
     const cfg = loadConfig(["--profile", "smoke"]);
     assert.equal(cfg.storageExpectedRelease, "3.11.15");
+    assert.equal(isReleaseAtLeast40(cfg.storageExpectedRelease), false);
     assert.equal(expectedParquetPrimaryOutputNames(cfg.storageExpectedRelease).length, 22);
+    assert.deepEqual(expectedLiveOnlyOutputNames(cfg.storageExpectedRelease), []);
     assert.equal(PARQUET_PRIMARY_OUTPUT_NAMES_3_11.at(-1), "vehicleOcr");
     assert.equal(
       parquetPrimaryOutputNamesMatchRelease(
         PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
         cfg.storageExpectedRelease,
         PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
+        [],
+        [],
       ),
       true,
     );
@@ -602,30 +610,8 @@ test("configuration supports STORAGE_EXPECTED_RELEASE=3.11.15", () => {
         PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
         cfg.storageExpectedRelease,
         PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
-      ),
-      true,
-    );
-  });
-});
-
-test("configuration supports STORAGE_EXPECTED_RELEASE=3.12.0 and enforces 26-stream PARQUET_PRIMARY allowlist", () => {
-  withEnvironment({...baseEnvironment, STORAGE_EXPECTED_RELEASE: "3.12.0"}, () => {
-    const cfg = loadConfig(["--profile", "smoke"]);
-    assert.equal(cfg.storageExpectedRelease, "3.12.0");
-    const expected = expectedParquetPrimaryOutputNames(cfg.storageExpectedRelease);
-    assert.equal(expected.length, 26);
-    assert.deepEqual(expected.slice(0, 22), PARQUET_PRIMARY_OUTPUT_NAMES_3_11);
-    assert.deepEqual(expected.slice(22), [
-      "location",
-      "alarm",
-      "KromekDetectorRadiometricsV1Report",
-      "KromekSerialRadiometricStatusReport",
-    ]);
-    assert.equal(
-      parquetPrimaryOutputNamesMatchRelease(
-        PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
-        cfg.storageExpectedRelease,
-        PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+        [],
+        [],
       ),
       true,
     );
@@ -634,14 +620,163 @@ test("configuration supports STORAGE_EXPECTED_RELEASE=3.12.0 and enforces 26-str
         PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
         cfg.storageExpectedRelease,
         PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
+        ["dailyFile"],
+        [],
       ),
       false,
     );
   });
+});
 
-  for (const invalid of ["3.10.0", "3.13.0", "3.12"]) {
+test("configuration supports STORAGE_EXPECTED_RELEASE=3.12.x and 4.0+ live-only dailyFile stream routing", () => {
+  for (const rel312 of ["3.12.0", "3.12.2"] as const) {
+    withEnvironment({...baseEnvironment, STORAGE_EXPECTED_RELEASE: rel312}, () => {
+      const cfg = loadConfig(["--profile", "smoke"]);
+      assert.equal(cfg.storageExpectedRelease, rel312);
+      assert.equal(isReleaseAtLeast40(cfg.storageExpectedRelease), false);
+      const expected = expectedParquetPrimaryOutputNames(cfg.storageExpectedRelease);
+      assert.equal(expected.length, 26);
+      assert.equal(expected.includes("dailyFile"), true);
+      assert.deepEqual(expectedLiveOnlyOutputNames(cfg.storageExpectedRelease), []);
+      assert.deepEqual(expected.slice(0, 22), PARQUET_PRIMARY_OUTPUT_NAMES_3_11);
+      assert.deepEqual(expected.slice(22), [
+        "location",
+        "alarm",
+        "KromekDetectorRadiometricsV1Report",
+        "KromekSerialRadiometricStatusReport",
+      ]);
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          [],
+          [],
+        ),
+        true,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
+        ),
+        false,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+        ),
+        false,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          ["dailyFile"],
+          [],
+        ),
+        false,
+      );
+    });
+  }
+
+  for (const invalid of ["3.10.0", "3.13.0", "3.12", "4.0"]) {
     withEnvironment({...baseEnvironment, STORAGE_EXPECTED_RELEASE: invalid}, () => {
       assert.throws(() => loadConfig([]), /STORAGE_EXPECTED_RELEASE must match/);
+    });
+  }
+
+  for (const rel of ["4.0.0-dev.1", "4.0.0"] as const) {
+    withEnvironment({...baseEnvironment, STORAGE_EXPECTED_RELEASE: rel}, () => {
+      const cfg = loadConfig(["--profile", "smoke"]);
+      assert.equal(cfg.storageExpectedRelease, rel);
+      assert.equal(isReleaseAtLeast40(cfg.storageExpectedRelease), true);
+      const expected = expectedParquetPrimaryOutputNames(cfg.storageExpectedRelease);
+      assert.equal(expected.length, 25);
+      assert.equal(expected.includes("dailyFile"), false);
+      assert.deepEqual(expected, PARQUET_PRIMARY_OUTPUT_NAMES_4_0);
+      assert.deepEqual(
+        expectedLiveOnlyOutputNames(cfg.storageExpectedRelease),
+        LIVE_ONLY_OUTPUT_NAMES_4_0,
+      );
+      // Native 4.0 config (25 persisted + liveOnlyOutputNames: ["dailyFile"])
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        true,
+      );
+      // Unmodified 3.12 on-disk config auto-migrated in memory on 4.0 startup, with 4.0 packaged defaults
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          [],
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        true,
+      );
+      // Reject packaged 4.0 defaults that still carry 26 persisted streams or empty liveOnlyOutputNames
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        false,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+          [],
+        ),
+        false,
+      );
+      // Reject mismatched live combinations (25 streams with empty liveOnlyOutputNames, or 26 with duplicate dailyFile)
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          [],
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        false,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_12,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        false,
+      );
+      assert.equal(
+        parquetPrimaryOutputNamesMatchRelease(
+          PARQUET_PRIMARY_OUTPUT_NAMES_3_11,
+          cfg.storageExpectedRelease,
+          PARQUET_PRIMARY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+          LIVE_ONLY_OUTPUT_NAMES_4_0,
+        ),
+        false,
+      );
     });
   }
 });

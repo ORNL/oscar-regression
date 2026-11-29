@@ -550,6 +550,7 @@ export interface StoragePlatformProbe {
   maximumVerificationsPerCycle: number | null;
   maximumDeletionsPerCycle: number | null;
   outputNames: string[];
+  liveOnlyOutputNames: string[];
   observationIndexes: {
     genericPayloadGinAbsent: boolean;
     requiredCount: number;
@@ -573,6 +574,7 @@ export interface StoragePlatformProbe {
     maximumVerificationsPerCycle: number | null;
     maximumDeletionsPerCycle: number | null;
     outputNames: string[];
+    liveOnlyOutputNames: string[];
     deleteHotAfterArchive: boolean | null;
     videoRetentionDays: number | null;
     videoQueryPeriodMinutes: number | null;
@@ -1001,6 +1003,9 @@ export function assessStoragePlatform(value: unknown): StoragePlatformProbe {
     maximumVerificationsPerCycle: nullableNumber(probe.maximumVerificationsPerCycle),
     maximumDeletionsPerCycle: nullableNumber(probe.maximumDeletionsPerCycle),
     outputNames: stringArray(probe.outputNames, "outputNames"),
+    liveOnlyOutputNames: probe.liveOnlyOutputNames === undefined
+      ? []
+      : stringArray(probe.liveOnlyOutputNames, "liveOnlyOutputNames"),
     observationIndexes: (() => {
       const indexes = object(probe.observationIndexes, "observationIndexes");
       return {
@@ -1033,6 +1038,9 @@ export function assessStoragePlatform(value: unknown): StoragePlatformProbe {
         maximumVerificationsPerCycle: nullableNumber(defaults.maximumVerificationsPerCycle),
         maximumDeletionsPerCycle: nullableNumber(defaults.maximumDeletionsPerCycle),
         outputNames: stringArray(defaults.outputNames, "packagedDefaults.outputNames"),
+        liveOnlyOutputNames: defaults.liveOnlyOutputNames === undefined
+          ? []
+          : stringArray(defaults.liveOnlyOutputNames, "packagedDefaults.liveOnlyOutputNames"),
         deleteHotAfterArchive: typeof defaults.deleteHotAfterArchive === "boolean"
           ? defaults.deleteHotAfterArchive : null,
         videoRetentionDays: nullableNumber(defaults.videoRetentionDays),
@@ -1445,10 +1453,13 @@ export function storagePlatformHasExactReleaseIdentity(
     value.nativeRuntime.effectiveDataTmp === "/tmp" &&
     value.appImage.reference === `oscar:${release}` &&
     value.postgisImage.reference === `oscar-postgis:${release}` &&
-    value.gatewayImage.reference === (
+    (
       /^(?:3\.(?:9|10)\.|3\.11\.0$)/.test(release)
-        ? "nginxinc/nginx-unprivileged:1.28.1-alpine"
-        : "nginx/nginx-unprivileged:1.30.7-alpine"
+        ? value.gatewayImage.reference === "nginxinc/nginx-unprivileged:1.28.1-alpine"
+        : (
+            value.gatewayImage.reference === "nginx/nginx-unprivileged:1.30.7-alpine" ||
+            value.gatewayImage.reference === "nginx/nginx-unprivileged:1.30.8-alpine"
+          )
     ) &&
     value.appImage.imageId === value.appImage.containerImageId &&
     value.postgisImage.imageId === value.postgisImage.containerImageId &&
@@ -1461,7 +1472,8 @@ export function storagePlatformHasExactReleaseIdentity(
     value.archiveMarker.format === "oscar-storage-profile" &&
     (value.archiveMarker.version === release ||
       (/^3\.11\.\d+$/.test(release) && /^3\.11\.\d+$/.test(value.archiveMarker.version)) ||
-      (/^3\.12\.\d+$/.test(release) && /^3\.(?:11|12)\.\d+$/.test(value.archiveMarker.version))) &&
+      (/^3\.12\.\d+$/.test(release) && /^3\.(?:11|12)\.\d+$/.test(value.archiveMarker.version)) ||
+      (/^4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release) && /^4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.archiveMarker.version))) &&
     value.archiveMarker.dataChecksums === "on" &&
     Number.isFinite(Date.parse(value.archiveMarker.initializedAt)) &&
     value.schemaVersion === OSCAR_STORAGE_SCHEMA_VERSION &&
@@ -1550,6 +1562,84 @@ export function compactionHealthIsSafe(probe: CompactionHealthProbe): boolean {
     probe.telemetryOcrBloomViolations === 0 &&
     probe.streamSeparationViolations === 0 &&
     probe.orphanCatalogReferenceCount === 0;
+}
+
+export function isOsc40PlusRelease(release: string): boolean {
+  return /^4\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(release.trim());
+}
+
+export interface Foundation40HealthProbe {
+  pgMajorVersion: number;
+  pgDataDir: string;
+  postgresAnonymousVolumeCount: number;
+  postgresDataVolumeDestination: string;
+  postgresTmpfsMaskAbsent: boolean;
+  postgresShmBytes: number;
+  spatialColumnsPresentCount: number;
+  spatialColumnsNullableCount: number;
+  spatialSqlIndexCount: number;
+  obsLatestTempBlksWritten: number;
+  gatewayKeepaliveCount: number;
+  gatewayMqttLocationPresent: boolean;
+  gatewayMqttProxyBufferingOff: boolean;
+  gatewayMqttWebsocketHeaders: boolean;
+}
+
+export function assessFoundation40Health(value: unknown): Foundation40HealthProbe {
+  const probe = object(value, "foundation 4.0 health probe");
+  const bool = (v: unknown, field: string): boolean => {
+    if (typeof v !== "boolean") throw new Error(`${field} must be a boolean`);
+    return v;
+  };
+  return {
+    pgMajorVersion: integer(probe.pgMajorVersion, "pgMajorVersion"),
+    pgDataDir: text(probe.pgDataDir, "pgDataDir"),
+    postgresAnonymousVolumeCount: integer(probe.postgresAnonymousVolumeCount, "postgresAnonymousVolumeCount"),
+    postgresDataVolumeDestination: typeof probe.postgresDataVolumeDestination === "string"
+      ? probe.postgresDataVolumeDestination
+      : "",
+    postgresTmpfsMaskAbsent: bool(probe.postgresTmpfsMaskAbsent, "postgresTmpfsMaskAbsent"),
+    postgresShmBytes: integer(probe.postgresShmBytes, "postgresShmBytes"),
+    spatialColumnsPresentCount: integer(probe.spatialColumnsPresentCount, "spatialColumnsPresentCount"),
+    spatialColumnsNullableCount: integer(probe.spatialColumnsNullableCount, "spatialColumnsNullableCount"),
+    spatialSqlIndexCount: integer(probe.spatialSqlIndexCount, "spatialSqlIndexCount"),
+    obsLatestTempBlksWritten: integer(probe.obsLatestTempBlksWritten, "obsLatestTempBlksWritten"),
+    gatewayKeepaliveCount: integer(probe.gatewayKeepaliveCount, "gatewayKeepaliveCount"),
+    gatewayMqttLocationPresent: bool(probe.gatewayMqttLocationPresent, "gatewayMqttLocationPresent"),
+    gatewayMqttProxyBufferingOff: bool(probe.gatewayMqttProxyBufferingOff, "gatewayMqttProxyBufferingOff"),
+    gatewayMqttWebsocketHeaders: bool(probe.gatewayMqttWebsocketHeaders, "gatewayMqttWebsocketHeaders"),
+  };
+}
+
+export function foundation40HealthIsSafe(probe: Foundation40HealthProbe): boolean {
+  return probe.pgMajorVersion >= 19 &&
+    probe.pgDataDir === `/var/lib/postgresql/${probe.pgMajorVersion}/docker` &&
+    probe.postgresAnonymousVolumeCount === 0 &&
+    probe.postgresDataVolumeDestination === "/var/lib/postgresql" &&
+    probe.postgresTmpfsMaskAbsent === true &&
+    probe.postgresShmBytes >= 256 * 1024 * 1024 &&
+    probe.spatialColumnsPresentCount === 7 &&
+    probe.spatialColumnsNullableCount === 7 &&
+    probe.spatialSqlIndexCount === 0 &&
+    probe.obsLatestTempBlksWritten === 0 &&
+    probe.gatewayKeepaliveCount >= 128 &&
+    probe.gatewayMqttLocationPresent === true &&
+    probe.gatewayMqttProxyBufferingOff === true &&
+    probe.gatewayMqttWebsocketHeaders === true;
+}
+
+export function sandboxRuntimeLayoutIsSafe40Plus(layout: {
+  pgMajorVersion: number;
+  pgDataDir: string;
+  namedVolumeDestination: string;
+  anonymousVolumeCount: number;
+  tmpfsMaskAbsent: boolean;
+}): boolean {
+  return layout.pgMajorVersion >= 19 &&
+    layout.pgDataDir === `/var/lib/postgresql/${layout.pgMajorVersion}/docker` &&
+    layout.namedVolumeDestination === "/var/lib/postgresql" &&
+    layout.anonymousVolumeCount === 0 &&
+    layout.tmpfsMaskAbsent === true;
 }
 
 export function assessArchiveHealth(value: unknown): ArchiveHealthProbe {

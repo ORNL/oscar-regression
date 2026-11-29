@@ -3,17 +3,18 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
-# Privileged target-side helper for the OSCAR 3.9.2 storage regression. It is copied to
-# /tmp for one run and is never installed into the deployment. Ordinary
-# Legacy HOT_RETENTION fixture mutations operate only on rows registered in
-# oscar_regression_fixture and fail closed if a cold-deletion plan includes any
-# other generation. PARQUET_PRIMARY lifecycle observation uses natural ingest,
-# read-only catalog queries, and a bounded ACCESS SHARE witness lock; it never
-# changes product rows. The separately selected restore-drill action intentionally
-# replaces the isolated database, application state, cold archive, and credentials
-# from the self-contained schema-v2 snapshot; the runner binds that profile to
-# exact target, data-loss, and canonical storage-path acknowledgements, and the
-# probe additionally requires an exact per-run token.
+# Privileged target-side helper for the OSCAR storage regression. It is copied to
+# /tmp for one run and is never installed into the deployment. Legacy
+# HOT_RETENTION (pre-4.0 compatibility only; retired in OSCAR 4.0+) fixture
+# mutations operate only on rows registered in oscar_regression_fixture and fail
+# closed if a cold-deletion plan includes any other generation. PARQUET_PRIMARY
+# lifecycle observation uses natural ingest, read-only catalog queries, and a
+# bounded ACCESS SHARE witness lock; it never changes product rows. The separately
+# selected restore-drill action intentionally replaces the isolated database,
+# application state, cold archive, and credentials from the self-contained
+# schema-v2 snapshot; the runner binds that profile to exact target, data-loss,
+# and canonical storage-path acknowledgements, and the probe additionally
+# requires an exact per-run token.
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ ${1:-} == --release-dir ]] || fail 'Expected --release-dir.'
@@ -209,6 +210,16 @@ WITH payload AS (
         OR value #>> '{}' !~ '^[A-Za-z][A-Za-z0-9._-]{0,127}$')
     AND json_array_length(archive->'outputNames') = (
       SELECT count(DISTINCT value #>> '{}') FROM json_array_elements(archive->'outputNames') value)
+    AND (json_typeof(archive->'liveOnlyOutputNames') IS NULL OR (
+      json_typeof(archive->'liveOnlyOutputNames') = 'array'
+      AND json_array_length(archive->'liveOnlyOutputNames') BETWEEN 0 AND 64
+      AND NOT EXISTS (
+        SELECT 1 FROM json_array_elements(archive->'liveOnlyOutputNames') value
+        WHERE json_typeof(value) <> 'string'
+          OR value #>> '{}' !~ '^[A-Za-z][A-Za-z0-9._-]{0,127}$')
+      AND json_array_length(archive->'liveOnlyOutputNames') = (
+        SELECT count(DISTINCT value #>> '{}') FROM json_array_elements(archive->'liveOnlyOutputNames') value)
+    ))
     AND json_typeof(archive->'duckDbMemoryLimitMegabytes') = 'number' AND archive->>'duckDbMemoryLimitMegabytes' ~ '^[0-9]+$'
     AND json_typeof(archive->'duckDbThreads') = 'number' AND archive->>'duckDbThreads' ~ '^[0-9]+$'
     AND json_typeof(archive->'duckDbMaximumTemporaryMegabytes') = 'number' AND archive->>'duckDbMaximumTemporaryMegabytes' ~ '^[0-9]+$'
@@ -261,7 +272,8 @@ SELECT concat_ws('|',
   archive->>'immutableStageWindowMinutes', archive->>'maximumFuturePhenomenonSkewMinutes',
   archive->>'parquetPrimaryIntervalMinutes', archive->>'maximumStagePartitionsPerCycle',
   archive->>'maximumGenerationsPerCycle', archive->>'maximumVerificationsPerCycle',
-  archive->>'maximumDeletionsPerCycle', (archive->'outputNames')::jsonb::text)
+  archive->>'maximumDeletionsPerCycle', (archive->'outputNames')::jsonb::text,
+  coalesce((archive->'liveOnlyOutputNames')::jsonb, '[]'::jsonb)::text)
 FROM valid;
 SQL
   } | psql_admin --quiet --tuples-only --no-align | tail -n 1
@@ -1713,7 +1725,7 @@ case $action in
   platform)
     expected_release=3.11.0
     configured_release=$(env_value OSCAR_VERSION missing)
-    if [[ $configured_release =~ ^3\.(11|12)\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+    if [[ $configured_release =~ ^(3\.(11|12)|4\.[0-9]+)\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
       expected_release="$configured_release"
     fi
     template_release=$(awk -F= '$1 == "OSCAR_VERSION" { print substr($0, index($0, "=") + 1); exit }' .env.example)
@@ -2067,13 +2079,13 @@ case $action in
       daily_unforced_bytes daily_segment_bytes daily_segment_age daily_record_bytes daily_retention \
       daily_require_backup lifecycle_delegated daily_purge_work archive_enabled storage_mode \
       primary_archive_delay stage_window future_skew primary_interval max_stage_partitions \
-      max_generations max_verifications max_deletions output_names_json \
+      max_generations max_verifications max_deletions output_names_json live_only_output_names_json \
       unexpected_config_field <<<"$config_fields"
     [[ -z ${unexpected_config_field:-} ]] || fail 'The structural OSCAR config result is ambiguous.'
     packaged_config_fields=$(platform_config_fields /opt/oscar/config.json) ||
       fail 'The packaged OSCAR default config failed structural JSON extraction.'
     IFS='|' read -r -a packaged_config <<<"$packaged_config_fields"
-    [[ ${#packaged_config[@]} -eq 51 ]] ||
+    [[ ${#packaged_config[@]} -eq 52 ]] ||
       fail 'The packaged OSCAR default config result is ambiguous.'
     packaged_archive_interval=${packaged_config[0]}
     packaged_hot_retention=${packaged_config[1]}
@@ -2107,6 +2119,7 @@ case $action in
     packaged_max_verifications=${packaged_config[48]}
     packaged_max_deletions=${packaged_config[49]}
     packaged_output_names_json=${packaged_config[50]}
+    packaged_live_only_output_names_json=${packaged_config[51]}
     for value in "$daily_root" "$daily_journal" "$daily_publication" "$daily_zone" "$daily_mode" \
       "$storage_mode" "$packaged_storage_mode"; do
       safe_json_text "$value"
@@ -2117,8 +2130,8 @@ case $action in
     checksums=$(scalar "SHOW data_checksums;")
     installed=$(scalar "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='pg_stat_statements');")
     preloaded=$(scalar "SELECT position('pg_stat_statements' in current_setting('shared_preload_libraries'))>0;")
-    marker_text=$(compose exec -T postgres sh -c 'marker=/var/lib/postgresql/data/.oscar-data-checksum-init; test -f "$marker" && test ! -L "$marker" && cat "$marker"' 2>/dev/null || true)
-    marker_lines=$(compose exec -T postgres sh -c 'marker=/var/lib/postgresql/data/.oscar-data-checksum-init; test -f "$marker" && test ! -L "$marker" && awk "END {print NR}" "$marker"' 2>/dev/null || true)
+    marker_text=$(compose exec -T postgres sh -c 'marker="${PGDATA:-/var/lib/postgresql/data}/.oscar-data-checksum-init"; test -f "$marker" && test ! -L "$marker" && cat "$marker"' 2>/dev/null || true)
+    marker_lines=$(compose exec -T postgres sh -c 'marker="${PGDATA:-/var/lib/postgresql/data}/.oscar-data-checksum-init"; test -f "$marker" && test ! -L "$marker" && awk "END {print NR}" "$marker"' 2>/dev/null || true)
     marker_present=false; marker_exact=false; marker_format=''; marker_version=''; marker_checksums=''; marker_initialized=''
     if [[ -n $marker_text ]]; then
       marker_present=true
@@ -2129,7 +2142,8 @@ case $action in
       if [[ $marker_lines == 4 && $marker_format == oscar-storage-profile &&
             ( $marker_version == "$expected_release" ||
               ( $expected_release =~ ^3\.11\.[0-9]+$ && $marker_version =~ ^3\.11\.[0-9]+$ ) ||
-              ( $expected_release =~ ^3\.12\.[0-9]+$ && $marker_version =~ ^3\.(11|12)\.[0-9]+$ ) ) &&
+              ( $expected_release =~ ^3\.12\.[0-9]+$ && $marker_version =~ ^3\.(11|12)\.[0-9]+$ ) ||
+              ( $expected_release =~ ^4\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && $marker_version =~ ^4\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ) ) &&
             $marker_checksums == on &&
             $marker_initialized =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
         marker_exact=true
@@ -2231,20 +2245,20 @@ case $action in
       "$checksums" "$([[ $installed == t ]] && echo true || echo false)" "$([[ $preloaded == t ]] && echo true || echo false)" "$schema" "$schema_checksum"
     printf '"archiveMarker":{"present":%s,"exact":%s,"format":"%s","version":"%s","dataChecksums":"%s","initializedAt":"%s"},' \
       "$marker_present" "$marker_exact" "$marker_format" "$marker_version" "$marker_checksums" "$marker_initialized"
-    printf '"batchRewriteConfigured":%s,"batchRewriteObservedCalls":%s,"batchRewriteObservedRows":%s,"dailyJournalConfigured":%s,"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"deleteHotAfterArchive":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"observationIndexes":%s,' \
+    printf '"batchRewriteConfigured":%s,"batchRewriteObservedCalls":%s,"batchRewriteObservedRows":%s,"dailyJournalConfigured":%s,"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"deleteHotAfterArchive":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"liveOnlyOutputNames":%s,"observationIndexes":%s,' \
       "$batch" "$batch_calls" "$batch_rows" "$journal" "$archive_enabled" "$storage_mode" \
       "${primary_archive_delay:-null}" "${stage_window:-null}" "${future_skew:-null}" \
       "${primary_interval:-null}" "${max_stage_partitions:-null}" \
       "${interval:-null}" "${hot_retention:-null}" "$delete_hot" \
       "${grace:-null}" "${max_generations:-null}" "${max_verifications:-null}" \
-      "${max_deletions:-null}" "$output_names_json" "$observation_indexes"
-    printf '"packagedDefaults":{"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"deleteHotAfterArchive":%s,"videoRetentionDays":%s,"videoQueryPeriodMinutes":%s,"maximumCatchUpHours":%s,"lateArrivalOverlapHours":%s,"lateArrivalScanPeriodMinutes":%s,"lateArrivalCatchUpHours":%s,"reconciliationCatchUpHours":%s,"reconciliationPeriodHours":%s,"occupancyStreamRefreshMinutes":%s,"retainedFrameCount":%s,"jpegQuality":%s,"sourceRollbackGraceHours":%s,"metadataReclamationWorkLimit":%s,"maintenanceWorkLimit":%s,"frameRetentionEnabled":%s,"sealedJournalRetentionDays":%s,"requireBackupBeforeSealedJournalDeletion":%s},' \
+      "${max_deletions:-null}" "$output_names_json" "$live_only_output_names_json" "$observation_indexes"
+    printf '"packagedDefaults":{"archiveEnabled":%s,"storageMode":"%s","parquetPrimaryArchiveDelayMinutes":%s,"immutableStageWindowMinutes":%s,"maximumFuturePhenomenonSkewMinutes":%s,"parquetPrimaryIntervalMinutes":%s,"maximumStagePartitionsPerCycle":%s,"archiveIntervalMinutes":%s,"hotRetentionDays":%s,"rollbackGraceDays":%s,"maximumGenerationsPerCycle":%s,"maximumVerificationsPerCycle":%s,"maximumDeletionsPerCycle":%s,"outputNames":%s,"liveOnlyOutputNames":%s,"deleteHotAfterArchive":%s,"videoRetentionDays":%s,"videoQueryPeriodMinutes":%s,"maximumCatchUpHours":%s,"lateArrivalOverlapHours":%s,"lateArrivalScanPeriodMinutes":%s,"lateArrivalCatchUpHours":%s,"reconciliationCatchUpHours":%s,"reconciliationPeriodHours":%s,"occupancyStreamRefreshMinutes":%s,"retainedFrameCount":%s,"jpegQuality":%s,"sourceRollbackGraceHours":%s,"metadataReclamationWorkLimit":%s,"maintenanceWorkLimit":%s,"frameRetentionEnabled":%s,"sealedJournalRetentionDays":%s,"requireBackupBeforeSealedJournalDeletion":%s},' \
       "$packaged_archive_enabled" "$packaged_storage_mode" "$packaged_primary_archive_delay" \
       "$packaged_stage_window" "$packaged_future_skew" "$packaged_primary_interval" \
       "$packaged_max_stage_partitions" \
       "$packaged_archive_interval" "$packaged_hot_retention" "$packaged_grace" \
       "$packaged_max_generations" "$packaged_max_verifications" "$packaged_max_deletions" \
-      "$packaged_output_names_json" "$packaged_delete_hot" \
+      "$packaged_output_names_json" "$packaged_live_only_output_names_json" "$packaged_delete_hot" \
       "$packaged_media_retention" "$packaged_media_query_period" "$packaged_media_maximum_catch_up" \
       "$packaged_media_late_arrival_overlap" "$packaged_media_late_arrival_scan_period" \
       "$packaged_media_late_arrival_catch_up" "$packaged_media_reconciliation_catch_up" \
@@ -2299,6 +2313,7 @@ case $action in
     cleanup_disabled_backup_check() { rm -rf -- "$work"; }
     trap cleanup_disabled_backup_check EXIT
     expected_message='OSCAR backups are disabled. Re-run upgrade with --backup-mode single --backup-dir <safe-absolute-backup-path> before using backup, verification, pruning, or restore.'
+    configured_release=$(env_value OSCAR_VERSION missing)
     commands_rejected=true
     index=0
     while IFS= read -r command; do
@@ -2309,7 +2324,11 @@ case $action in
       set -e
       plain_message_count=$(grep -Fxc "$expected_message" "$log" || true)
       launcher_message_count=$(grep -Fxc "ERROR: $expected_message" "$log" || true)
-      if [[ $status -eq 0 || $((plain_message_count + launcher_message_count)) -ne 1 ]]; then
+      if [[ $command == 'bash oscar.sh backup-prune' && $configured_release =~ ^4\. ]]; then
+        if [[ $status -eq 0 ]] || ! { [[ $((plain_message_count + launcher_message_count)) -eq 1 ]] || grep -Eiq 'unknown command|usage:' "$log"; }; then
+          commands_rejected=false
+        fi
+      elif [[ $status -eq 0 || $((plain_message_count + launcher_message_count)) -ne 1 ]]; then
         commands_rejected=false
       fi
     done <<'COMMANDS'
@@ -2452,9 +2471,11 @@ COMMANDS
     config_fields=$(platform_config_fields /var/lib/oscar/config.json) ||
       fail 'The live OSCAR config failed structural JSON extraction for stage health.'
     IFS='|' read -r -a stage_config <<<"$config_fields"
-    [[ ${#stage_config[@]} -eq 51 ]] ||
+    [[ ${#stage_config[@]} -eq 52 ]] ||
       fail 'The live OSCAR config result is ambiguous for stage health.'
     stage_mode=${stage_config[41]}; stage_window=${stage_config[43]}
+    # HOT_RETENTION is retired in OSCAR 4.0+ (where PARQUET_PRIMARY is the sole
+    # supported storage mode) and is recognized here solely for pre-4.0 compatibility.
     [[ $stage_mode == PARQUET_PRIMARY || $stage_mode == HOT_RETENTION ]] ||
       fail 'The live OSCAR storage mode is unsupported.'
     if [[ $stage_mode != PARQUET_PRIMARY ]]; then
@@ -3190,7 +3211,7 @@ EOF
     config_fields=$(platform_config_fields /var/lib/oscar/config.json) ||
       fail 'The live OSCAR config failed structural JSON extraction for stage selection.'
     IFS='|' read -r -a stage_config <<<"$config_fields"
-    [[ ${#stage_config[@]} -eq 51 && ${stage_config[41]} == PARQUET_PRIMARY ]] ||
+    [[ ${#stage_config[@]} -eq 52 && ${stage_config[41]} == PARQUET_PRIMARY ]] ||
       fail 'Stage lifecycle selection requires PARQUET_PRIMARY.'
     stage_window=${stage_config[43]}; archive_delay=${stage_config[42]}
     [[ $stage_window == 30 && $archive_delay =~ ^[1-9][0-9]*$ ]] ||
@@ -3524,16 +3545,12 @@ EOF
     cold_id=$(scalar "SELECT cold_id FROM oscar_regression_fixture WHERE run_id='$run';")
     [[ $cold_id =~ ^[1-9][0-9]{0,18}$ ]] || fail 'Could not identify the activation-race cold row.'
     psql_admin --command "CREATE FUNCTION $function_name() RETURNS trigger LANGUAGE plpgsql AS \$\$
-      DECLARE should_block boolean := false;
       BEGIN
-        IF to_regclass('pg_temp.oscar_archive_activation_row') IS NOT NULL THEN
-          EXECUTE 'SELECT EXISTS (SELECT 1 FROM pg_temp.oscar_archive_activation_row WHERE observation_id=$cold_id)'
-            INTO should_block;
-        END IF;
-        IF should_block THEN PERFORM pg_advisory_xact_lock($lock_class,$lock_object); END IF;
-        RETURN NULL;
+        PERFORM pg_advisory_xact_lock($lock_class,$lock_object);
+        RETURN NEW;
       END \$\$;
-      CREATE TRIGGER $trigger_name BEFORE UPDATE OF archivegenerationid ON obs FOR EACH STATEMENT
+      CREATE TRIGGER $trigger_name BEFORE UPDATE OF archivegenerationid ON obs FOR EACH ROW
+        WHEN (OLD.id = $cold_id)
         EXECUTE FUNCTION $function_name();" >/dev/null
     fixture_cold_time=$(fixture_archive_time_sql "$retention" 'clock_timestamp()')
     chilled=$(scalar "WITH boundary AS (
@@ -4122,7 +4139,7 @@ EOF
     epoch_created=$(awk -F'"' '/"createdAt"/ {print $4; exit}' "$root/epoch.json")
     valid_uuid "$epoch_id" || fail 'Backup epoch UUID is invalid.'
     [[ $epoch_backup == "$backup" && $epoch_format == oscar-backup-epoch && $epoch_version == 2 &&
-          $epoch_release =~ ^3\.11\.[0-9]+$ && $epoch_state == CREATED &&
+          $epoch_release =~ ^(3\.(11|12)\.[0-9]+|4\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)$ && $epoch_state == CREATED &&
           $epoch_created =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
       fail 'Backup epoch identity, format, state, or release is invalid.'
     [[ ! -e $root/wal-archive.tar.gz && ! -L $root/wal-archive.tar.gz ]] ||
@@ -4429,9 +4446,11 @@ SQL
     sudo bash oscar.sh backup-prune >"$prune_log" 2>&1
     prune_status=$?
     set -e
+    configured_release=$(env_value OSCAR_VERSION missing)
     prune_retired=false
     if [[ $prune_status -ne 0 ]] &&
-       grep -Fq 'OSCAR backup-prune is retired. Create a new verified single snapshot to atomically replace CURRENT' "$prune_log" &&
+       { grep -Fq 'OSCAR backup-prune is retired. Create a new verified single snapshot to atomically replace CURRENT' "$prune_log" ||
+         { [[ $configured_release =~ ^4\. ]] && grep -Eiq 'unknown command|usage:' "$prune_log"; }; } &&
        [[ $(tree_fingerprint "$backup_dir") == "$before_prune" ]]; then
       prune_retired=true
     fi
@@ -4450,9 +4469,9 @@ SQL
     [[ $run =~ ^[A-Za-z0-9_]{1,96}$ ]] || fail 'Restore-drill run ID must be SQL-identifier safe.'
     [[ $confirmation == "$run:DESTRUCTIVE-RESTORE" ]] ||
       fail 'Restore drill is destructive and requires the exact per-run confirmation token.'
-    [[ $(env_value OSCAR_VERSION missing) =~ ^3\.(11|12)\.[0-9]+(-[A-Za-z0-9._-]+)?$ &&
+    [[ $(env_value OSCAR_VERSION missing) =~ ^(3\.(11|12)|4\.[0-9]+)\.[0-9]+(-[A-Za-z0-9._-]+)?$ &&
        $(env_value OSCAR_BACKUP_MODE disabled) == single ]] ||
-      fail 'Restore drill requires OSCAR 3.11.x or 3.12.x with OSCAR_BACKUP_MODE=single.'
+      fail 'Restore drill requires OSCAR 3.11.x, 3.12.x, or 4.x with OSCAR_BACKUP_MODE=single.'
     for expected in "$expected_archive" "$expected_backup"; do
       [[ $expected == /* && $expected != / && $expected =~ ^/[A-Za-z0-9._/-]+$ ]] ||
         fail 'Restore drill requires two canonical acknowledged storage paths.'
@@ -4541,7 +4560,7 @@ SQL
        $restored_timeline -gt $source_timeline ]] && fresh_timeline=true
     recovery_settings_cleared=false
     if [[ $(scalar 'SELECT NOT pg_is_in_recovery();') == t ]] &&
-       compose exec -T postgres sh -c 'test ! -e /var/lib/postgresql/data/recovery.signal && test ! -e /var/lib/postgresql/data/standby.signal'; then
+       compose exec -T postgres sh -c 'test ! -e "${PGDATA:-/var/lib/postgresql/data}/recovery.signal" && test ! -e "${PGDATA:-/var/lib/postgresql/data}/standby.signal"'; then
       recovery_settings_cleared=true
     fi
     psql_admin --command "INSERT INTO oscar_restore_regression_$run VALUES (2,'$durable'); CHECKPOINT;" >/dev/null
@@ -4726,6 +4745,98 @@ SQL
         'streamSeparationViolations', separation.count,
         'orphanCatalogReferenceCount', orphan_refs.count)
       FROM tier_counts, summary_gaps, telemetry_bloom, separation, orphan_refs;"
+    ;;
+
+  foundation-40-health)
+    pg_cid=$(compose ps -q postgres | head -n 1 | tr -d '[:space:]')
+    gw_cid=$(compose ps -q gateway | head -n 1 | tr -d '[:space:]')
+    [[ -n $pg_cid && -n $gw_cid ]] || fail 'Unable to locate running postgres or gateway container.'
+    pg_shm_bytes=$(docker inspect --format '{{.HostConfig.ShmSize}}' "$pg_cid" | tr -d '[:space:]')
+    pg_tmpfs_mask_absent=true
+    while IFS= read -r tmpfs_path; do
+      [[ -n $tmpfs_path ]] || continue
+      if [[ $tmpfs_path == /var/lib/postgresql || $tmpfs_path == /var/lib/postgresql/* ]]; then
+        pg_tmpfs_mask_absent=false
+      fi
+    done < <(docker inspect --format '{{range $k, $v := .HostConfig.Tmpfs}}{{$k}}{{println}}{{end}}' "$pg_cid")
+    pg_anon_vols=0
+    pg_data_dest=''
+    while IFS='|' read -r mtype mname mdest; do
+      [[ $mtype == volume ]] || continue
+      if [[ $mname =~ ^[0-9a-f]{64}$ || -z $mname ]]; then
+        pg_anon_vols=$((pg_anon_vols + 1))
+      elif [[ $mname == *postgres_data ]]; then
+        pg_data_dest=$mdest
+      fi
+    done < <(docker inspect --format '{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Destination}}{{println}}{{end}}' "$pg_cid")
+    safe_json_text "$pg_data_dest"
+
+    gw_conf=$(docker exec "$gw_cid" cat /etc/nginx/conf.d/default.conf)
+    gw_keepalive=$(printf '%s\n' "$gw_conf" | awk '
+      /upstream[[:space:]]+oscar_backend[[:space:]]*\{/ { in_up=1; next }
+      in_up && /\}/ { in_up=0 }
+      in_up && $1 == "keepalive" { gsub(/;/, "", $2); print $2; exit }
+    ' | tr -d '[:space:]')
+    gw_keepalive=${gw_keepalive:-0}
+    mqtt_block=$(printf '%s\n' "$gw_conf" | awk '
+      /location[[:space:]]+\^~[[:space:]]+\/sensorhub\/mqtt[[:space:]]*\{/ { in_m=1 }
+      in_m { print }
+      in_m && /\}/ { in_m=0 }
+    ')
+    gw_mqtt_present=false
+    gw_mqtt_buffering_off=false
+    gw_mqtt_ws_headers=false
+    if [[ -n $mqtt_block ]]; then
+      gw_mqtt_present=true
+      if printf '%s\n' "$mqtt_block" | grep -Eq 'proxy_buffering[[:space:]]+off;' &&
+         printf '%s\n' "$mqtt_block" | grep -Eq 'proxy_request_buffering[[:space:]]+off;'; then
+        gw_mqtt_buffering_off=true
+      fi
+      if printf '%s\n' "$mqtt_block" | grep -Eq 'proxy_set_header[[:space:]]+Upgrade[[:space:]]+' &&
+         printf '%s\n' "$mqtt_block" | grep -Eq 'proxy_set_header[[:space:]]+Connection[[:space:]]+'; then
+        gw_mqtt_ws_headers=true
+      fi
+    fi
+
+    db_json=$(psql_admin --quiet --tuples-only --no-align -f - <<'SQL'
+SELECT json_build_object(
+  'pgMajorVersion', current_setting('server_version_num')::int / 10000,
+  'pgDataDir', current_setting('data_directory'),
+  'spatialColumnsPresentCount', (
+    SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'oscar'
+      AND ((table_name = 'oscar_archive_schema' AND column_name IN ('min_lat','max_lat','min_lon','max_lon'))
+        OR (table_name = 'oscar_obs_latest' AND column_name IN ('latest_lat','latest_lon','latest_alt')))
+      AND data_type = 'double precision'
+  ),
+  'spatialColumnsNullableCount', (
+    SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'oscar'
+      AND ((table_name = 'oscar_archive_schema' AND column_name IN ('min_lat','max_lat','min_lon','max_lon'))
+        OR (table_name = 'oscar_obs_latest' AND column_name IN ('latest_lat','latest_lon','latest_alt')))
+      AND is_nullable = 'YES'
+  ),
+  'spatialSqlIndexCount', (
+    SELECT count(*) FROM pg_indexes
+    WHERE schemaname = 'oscar'
+      AND tablename IN ('oscar_archive_schema', 'oscar_obs_latest')
+      AND indexdef ~* '\m(min_lat|max_lat|min_lon|max_lon|latest_lat|latest_lon|latest_alt)\M'
+  ),
+  'obsLatestTempBlksWritten', (
+    SELECT coalesce(sum(temp_blks_written), 0)::bigint
+    FROM pg_stat_statements
+    WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND query ILIKE '%oscar_obs_latest%'
+  )
+);
+SQL
+    )
+    db_json=${db_json%$'\r'}
+    db_inner=${db_json#\{}
+    db_inner=${db_inner%\}}
+    printf '{%s,"postgresAnonymousVolumeCount":%s,"postgresDataVolumeDestination":"%s","postgresTmpfsMaskAbsent":%s,"postgresShmBytes":%s,"gatewayKeepaliveCount":%s,"gatewayMqttLocationPresent":%s,"gatewayMqttProxyBufferingOff":%s,"gatewayMqttWebsocketHeaders":%s}\n' \
+      "$db_inner" "$pg_anon_vols" "$pg_data_dest" "$pg_tmpfs_mask_absent" "${pg_shm_bytes:-0}" \
+      "$gw_keepalive" "$gw_mqtt_present" "$gw_mqtt_buffering_off" "$gw_mqtt_ws_headers"
     ;;
 
   *) fail "Unknown storage probe action: $action" ;;

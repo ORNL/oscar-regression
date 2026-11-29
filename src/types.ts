@@ -6,7 +6,11 @@ export type CapabilityMode = "auto" | "required" | "disabled";
 
 export type BackupMode = "disabled" | "single";
 
-export type StorageExpectedRelease = `3.11.${number}` | `3.12.${number}`;
+export type StorageExpectedRelease =
+  | `3.11.${number}`
+  | `3.12.${number}`
+  | `4.${number}.${number}`
+  | `4.${number}.${number}-${string}`;
 
 export type ResultStatus = "correct" | "incorrect" | "skipped";
 
@@ -326,4 +330,12 @@ export interface SandboxIsolationSnapshot {
   archiveSandboxFileCount: number;
   sandboxContainerCount: number;
   sandboxVolumeCount: number;
+}
+
+export interface SandboxRuntimeLayout {
+  pgMajorVersion: number;
+  pgDataDir: string;
+  namedVolumeDestination: string;
+  anonymousVolumeCount: number;
+  tmpfsMaskAbsent: boolean;
 }

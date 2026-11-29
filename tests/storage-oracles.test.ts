@@ -8,6 +8,7 @@ import {
   assessArchiveScratchRestart,
   assessArchiveScratch,
   assessCompactionHealth,
+  assessFoundation40Health,
   assessImmutableStageHealth,
   assessDailyFilePublication,
   assessJpeg,
@@ -17,11 +18,14 @@ import {
   assessStoragePlatform,
   compactionHealthIsSafe,
   encodeOshBigId,
+  foundation40HealthIsSafe,
   immutableStageHealthIsSafe,
+  isOsc40PlusRelease,
   mediaMetadataHealthIsSafe,
   OSCAR_STORAGE_SCHEMA_CHECKSUM,
   parseBaselineJpeg,
   retentionRuntimeReady,
+  sandboxRuntimeLayoutIsSafe40Plus,
   storagePlatformHasExactReleaseIdentity,
   storageMetricFromProbe,
 } from "../src/storage-oracles.js";
@@ -230,7 +234,7 @@ test("platform/metric contracts preserve PostgreSQL, archive, and batch counters
     adoption: "new", claimedAt: "2026-10-17T12:00:00Z", adoptedAt: "none", adoptedBy: "none",
     markerOwner: 0, markerGroup: 0, markerMode: "600", rootOwner: 0, rootGroup, rootMode, exact: true,
   });
-  const platform = assessStoragePlatform({expectedRelease: "3.9.2", configuredRelease: "3.9.2",
+  const rawPlatform = {expectedRelease: "3.9.2", configuredRelease: "3.9.2",
     templateRelease: "3.9.2", deploymentId, backupMode: "single",
     storageRoots: {archive: root("archive", 10001, "1770"), backup: root("backup", 0, "700"),
     },
@@ -330,8 +334,62 @@ test("platform/metric contracts preserve PostgreSQL, archive, and batch counters
       reconciliationCatchUpHours: 24, reconciliationPeriodHours: 24,
       occupancyStreamRefreshMinutes: 15,
       frameCount: 5, jpegQuality: 85, sourceRollbackGraceHours: 24,
-      metadataReclamationWorkLimit: 200, maintenanceWorkLimit: 200}});
+      metadataReclamationWorkLimit: 200, maintenanceWorkLimit: 200}};
+  const platform = assessStoragePlatform(rawPlatform);
   assert.equal(platform.schemaVersion, 5);
+  assert.deepEqual(platform.liveOnlyOutputNames, []);
+  assert.deepEqual(platform.packagedDefaults.liveOnlyOutputNames, []);
+  const outputs312 = [
+    ...rawPlatform.outputNames,
+    "location",
+    "alarm",
+    "KromekDetectorRadiometricsV1Report",
+    "KromekSerialRadiometricStatusReport",
+  ];
+  const outputs40 = outputs312.filter(name => name !== "dailyFile");
+  const assessed3122 = assessStoragePlatform({
+    ...rawPlatform,
+    expectedRelease: "3.12.2",
+    configuredRelease: "3.12.2",
+    templateRelease: "3.12.2",
+    outputNames: outputs312,
+    liveOnlyOutputNames: [],
+    packagedDefaults: {...rawPlatform.packagedDefaults, outputNames: outputs312, liveOnlyOutputNames: []},
+  });
+  assert.equal(assessed3122.outputNames.length, 26);
+  assert.deepEqual(assessed3122.liveOnlyOutputNames, []);
+  assert.deepEqual(assessed3122.packagedDefaults.liveOnlyOutputNames, []);
+
+  const assessed40Dev1 = assessStoragePlatform({
+    ...rawPlatform,
+    expectedRelease: "4.0.0-dev.1",
+    configuredRelease: "4.0.0-dev.1",
+    templateRelease: "4.0.0-dev.1",
+    outputNames: outputs40,
+    liveOnlyOutputNames: ["dailyFile"],
+    packagedDefaults: {
+      ...rawPlatform.packagedDefaults,
+      outputNames: outputs40,
+      liveOnlyOutputNames: ["dailyFile"],
+    },
+  });
+  assert.equal(assessed40Dev1.outputNames.length, 25);
+  assert.equal(assessed40Dev1.outputNames.includes("dailyFile"), false);
+  assert.deepEqual(assessed40Dev1.liveOnlyOutputNames, ["dailyFile"]);
+  assert.deepEqual(assessed40Dev1.packagedDefaults.outputNames, outputs40);
+  assert.deepEqual(assessed40Dev1.packagedDefaults.liveOnlyOutputNames, ["dailyFile"]);
+
+  assert.throws(
+    () => assessStoragePlatform({...rawPlatform, liveOnlyOutputNames: "dailyFile"}),
+    /liveOnlyOutputNames must be an array of at most 64 non-empty strings/,
+  );
+  assert.throws(
+    () => assessStoragePlatform({
+      ...rawPlatform,
+      packagedDefaults: {...rawPlatform.packagedDefaults, liveOnlyOutputNames: [123]},
+    }),
+    /packagedDefaults\.liveOnlyOutputNames must be an array of at most 64 non-empty strings/,
+  );
   assert.equal(platform.appImage.imageId, platform.appImage.containerImageId);
   assert.equal(platform.archiveMarker.exact, true);
   assert.equal(platform.backupMode, "single");
@@ -421,6 +479,36 @@ test("platform/metric contracts preserve PostgreSQL, archive, and batch counters
     {...upgraded3121, archiveMarker: {...platform.archiveMarker, version: "3.10.0", exact: true}},
     "3.12.1",
   ), false, "pre-3.11 storage-profile marker must remain rejected on 3.12.x");
+  const clean400 = {
+    ...upgraded3121,
+    expectedRelease: "4.0.0",
+    configuredRelease: "4.0.0",
+    templateRelease: "4.0.0",
+    appImage: {...platform.appImage, reference: "oscar:4.0.0", versionLabel: "4.0.0"},
+    postgisImage: {
+      ...platform.postgisImage,
+      reference: "oscar-postgis:4.0.0",
+      versionLabel: "4.0.0",
+      storageProfileLabel: "4.0.0",
+    },
+    gatewayImage: {
+      ...platform.gatewayImage,
+      reference: "nginx/nginx-unprivileged:1.30.8-alpine",
+      versionLabel: "1.30.8-alpine",
+    },
+  };
+  assert.equal(storagePlatformHasExactReleaseIdentity(
+    {...clean400, archiveMarker: {...platform.archiveMarker, version: "4.0.0", exact: true}},
+    "4.0.0",
+  ), true, "clean 4.0.0 deployment must pass exact identity validation");
+  assert.equal(storagePlatformHasExactReleaseIdentity(
+    {...clean400, archiveMarker: {...platform.archiveMarker, version: "4.0.0-dev.1", exact: true}},
+    "4.0.0",
+  ), true, "4.0.0 in-place upgrade from 4.0.0-dev.1 must pass exact identity validation");
+  assert.equal(storagePlatformHasExactReleaseIdentity(
+    {...clean400, archiveMarker: {...platform.archiveMarker, version: "3.12.2", exact: true}},
+    "4.0.0",
+  ), false, "pre-4.0 archive marker must be rejected on 4.0.0 clean-break foundation");
   assert.equal(storagePlatformHasExactReleaseIdentity(
     {...platform, storageRoots: {...platform.storageRoots,
       backup: {...platform.storageRoots.backup!, rootKind: "archive"}}},
@@ -645,4 +733,53 @@ test("compaction health enforces split-at-export separation, summary population,
   assert.equal(compactionHealthIsSafe({...healthy, telemetryOcrBloomViolations: 1}), false);
   assert.equal(compactionHealthIsSafe({...healthy, streamSeparationViolations: 1}), false);
   assert.equal(compactionHealthIsSafe({...healthy, orphanCatalogReferenceCount: 1}), false);
+});
+
+test("OSCAR 4.0+ foundation health enforces PG 19 layout, WGS-84 spatial catalog with zero spatial SQL indexes, zero obs_latest spill, and MQTT gateway hardening", () => {
+  assert.equal(isOsc40PlusRelease("4.0.0"), true);
+  assert.equal(isOsc40PlusRelease("4.0.0-dev.1"), true);
+  assert.equal(isOsc40PlusRelease("3.12.2"), false);
+
+  const healthy = assessFoundation40Health({
+    pgMajorVersion: 19,
+    pgDataDir: "/var/lib/postgresql/19/docker",
+    postgresAnonymousVolumeCount: 0,
+    postgresDataVolumeDestination: "/var/lib/postgresql",
+    postgresTmpfsMaskAbsent: true,
+    postgresShmBytes: 256 * 1024 * 1024,
+    spatialColumnsPresentCount: 7,
+    spatialColumnsNullableCount: 7,
+    spatialSqlIndexCount: 0,
+    obsLatestTempBlksWritten: 0,
+    gatewayKeepaliveCount: 128,
+    gatewayMqttLocationPresent: true,
+    gatewayMqttProxyBufferingOff: true,
+    gatewayMqttWebsocketHeaders: true,
+  });
+  assert.equal(foundation40HealthIsSafe(healthy), true);
+  assert.equal(foundation40HealthIsSafe({...healthy, pgMajorVersion: 16}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, pgDataDir: "/var/lib/postgresql/data"}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, postgresAnonymousVolumeCount: 1}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, postgresTmpfsMaskAbsent: false}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, postgresShmBytes: 64 * 1024 * 1024}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, spatialColumnsPresentCount: 6}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, spatialSqlIndexCount: 1}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, obsLatestTempBlksWritten: 12}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, gatewayKeepaliveCount: 32}), false);
+  assert.equal(foundation40HealthIsSafe({...healthy, gatewayMqttProxyBufferingOff: false}), false);
+
+  assert.equal(sandboxRuntimeLayoutIsSafe40Plus({
+    pgMajorVersion: 19,
+    pgDataDir: "/var/lib/postgresql/19/docker",
+    namedVolumeDestination: "/var/lib/postgresql",
+    anonymousVolumeCount: 0,
+    tmpfsMaskAbsent: true,
+  }), true);
+  assert.equal(sandboxRuntimeLayoutIsSafe40Plus({
+    pgMajorVersion: 19,
+    pgDataDir: "/var/lib/postgresql/19/docker",
+    namedVolumeDestination: "/var/lib/postgresql",
+    anonymousVolumeCount: 1,
+    tmpfsMaskAbsent: true,
+  }), false);
 });
