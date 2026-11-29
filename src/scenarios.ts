@@ -2749,7 +2749,7 @@ export class RegressionScenarios {
           chainBody.endsWith("-----END CERTIFICATE-----") &&
           !/PRIVATE KEY/i.test(chainBody);
         const shaValid = typeof tlsStatusJson.trustCertificateSha256 === "string" &&
-          /^[0-9a-f]{64}$/i.test(tlsStatusJson.trustCertificateSha256);
+          /^[0-9a-f]{64}$/i.test(tlsStatusJson.trustCertificateSha256.replace(/:/g, ""));
 
         await this.goto(page, "/users");
         const passkeyCard = page.getByTestId("passkey-tls-cert-card");
