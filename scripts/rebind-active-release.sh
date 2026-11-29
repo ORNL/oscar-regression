@@ -116,6 +116,8 @@ canonical=$(realpath -e -- "$release")
 [[ $canonical == "$release" && -f $release/oscar.sh && ! -L $release/oscar.sh &&
    -f $release/compose.yaml && ! -L $release/compose.yaml &&
    ( $config_files == "$release/compose.yaml" ||
+     ( $config_files == "$release/compose.yaml,$release/compose.tunnel.yaml" &&
+       -f $release/compose.tunnel.yaml && ! -L $release/compose.tunnel.yaml ) ||
      ( $config_files == "$release/compose.yaml,$release/compose.octelium.yaml" &&
        -f $release/compose.octelium.yaml && ! -L $release/compose.octelium.yaml ) ) ]] || {
   echo "The running container release binding is noncanonical or incomplete." >&2

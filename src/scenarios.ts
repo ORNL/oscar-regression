@@ -2497,9 +2497,9 @@ export class RegressionScenarios {
       await this.check({
         scenario: "map-national-servers",
         category: "security",
-        action: "verify Users & Access (/users), Octelium password separation guidance, Federation Token mint/revoke, and /servers?auth=bearer deep link",
+        action: "verify Users & Access (/users), Zero-Trust SSO password separation guidance, Federation Token mint/revoke, and /servers?auth=bearer deep link",
         target: "/users and /servers?auth=bearer",
-        expected: "Users & Access renders persistent session status + Octelium password independence note, mints a temporary Federation Service Token, opens /servers?auth=bearer in Federation Service Token HTTPS 443 mode, and revokes the probe token cleanly",
+        expected: "Users & Access renders persistent session status + Zero-Trust SSO password independence note, mints a temporary Federation Service Token, opens /servers?auth=bearer in Federation Service Token HTTPS 443 mode, and revokes the probe token cleanly",
       }, async () => {
         const probeLabel = `Regression Fed Probe ${this.reporter.runId}`;
         let createdTokenId = "";
@@ -2509,7 +2509,8 @@ export class RegressionScenarios {
           await page.getByText(/Signed-In Account Summary/i).first().waitFor({timeout: this.config.uiTimeoutMs});
           const accountBody = await page.locator("body").innerText();
           const hasStaySignedIn = /Stays signed in until you click Log Out|Idle\s+\d+\s*m/i.test(accountBody);
-          const hasOcteliumNote = /Octelium/i.test(accountBody) && /does NOT require changing/i.test(accountBody);
+          const hasZeroTrustNote = /(?:Zero-Trust|Authentik|Headscale|remote-access tunnel)/i.test(accountBody) &&
+            /does NOT require changing/i.test(accountBody);
 
           await page.getByRole("tab", {name: /Federation Tokens/i}).click();
           const howToCardVisible = await page.getByTestId("fed-token-how-to-use-card")
@@ -2555,7 +2556,7 @@ export class RegressionScenarios {
           await ovRes.dispose();
 
           const passed = hasStaySignedIn &&
-            hasOcteliumNote &&
+            hasZeroTrustNote &&
             howToCardVisible &&
             openBtnVisible &&
             tokenInputVisible &&
@@ -2564,7 +2565,7 @@ export class RegressionScenarios {
             probeCleaned;
           return {
             passed,
-            observed: `staySignedIn=${hasStaySignedIn}; octeliumNote=${hasOcteliumNote}; howToCard=${howToCardVisible}; ` +
+            observed: `staySignedIn=${hasStaySignedIn}; zeroTrustNote=${hasZeroTrustNote}; howToCard=${howToCardVisible}; ` +
               `openServersBtn=${openBtnVisible}; tokenInput=${tokenInputVisible}; port=${portVal}; https=${httpsChecked}; probeCleaned=${probeCleaned}`,
             evidence: passed ? "" : await this.screenshotOnFailure(page, "users-federation-servers-flow-failed"),
           };
