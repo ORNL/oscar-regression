@@ -2694,6 +2694,120 @@ export class RegressionScenarios {
           ).then((r) => r.dispose()).catch(() => undefined);
         }
       });
+
+      await this.check({
+        scenario: "map-national-servers",
+        category: "security",
+        action: "verify OSCAR 4.0+ 1-click HTTPS certificate download endpoint (zero private-key leak) and 5-OS Passkey trust cards in /users and Help (?)",
+        target: "/sensorhub/oscar/diagnostics/tls-certificate, /users, and Help (?)",
+        expected: "tls-status reports downloadAvailable=true with SHA-256 fingerprint, tls-certificate and ?scope=chain return application/x-x509-ca-cert PEM blocks with zero PRIVATE KEY content, and both /users (Passkeys) and Help (?) render the download button + 5-OS Android/iOS/Windows/macOS/Linux import guide",
+      }, async () => {
+        const tlsStatusRes = await page.context().request.get(
+          this.viewerUrl("/sensorhub/oscar/diagnostics/tls-status"),
+          {headers: {Accept: "application/json"}},
+        );
+        const tlsStatusOk = tlsStatusRes.ok();
+        const tlsStatusJson = tlsStatusOk
+          ? (await tlsStatusRes.json().catch(() => ({}))) as {
+            downloadAvailable?: boolean;
+            trustCertificateSha256?: string;
+            chainLength?: number;
+          }
+          : {};
+        await tlsStatusRes.dispose();
+
+        const expect40Plus = isOsc40PlusRelease(this.config.storageExpectedRelease);
+        if (!expect40Plus && typeof tlsStatusJson.downloadAvailable !== "boolean") {
+          return {
+            passed: true,
+            observed: `pre-4.0 release (${this.config.storageExpectedRelease}) does not expose tls-certificate download; check not applicable`,
+          };
+        }
+
+        const certRes = await page.context().request.get(
+          this.viewerUrl("/sensorhub/oscar/diagnostics/tls-certificate"),
+        );
+        const certStatus = certRes.status();
+        const certContentType = (certRes.headers()["content-type"] ?? "").toLowerCase();
+        const certBody = (await certRes.text().catch(() => "")).trim();
+        await certRes.dispose();
+
+        const chainRes = await page.context().request.get(
+          this.viewerUrl("/sensorhub/oscar/diagnostics/tls-certificate?scope=chain"),
+        );
+        const chainStatus = chainRes.status();
+        const chainBody = (await chainRes.text().catch(() => "")).trim();
+        await chainRes.dispose();
+
+        const certPemValid = certStatus === 200 &&
+          certContentType.includes("application/x-x509-ca-cert") &&
+          certBody.startsWith("-----BEGIN CERTIFICATE-----") &&
+          certBody.endsWith("-----END CERTIFICATE-----") &&
+          !/PRIVATE KEY/i.test(certBody);
+        const chainPemValid = chainStatus === 200 &&
+          chainBody.startsWith("-----BEGIN CERTIFICATE-----") &&
+          chainBody.endsWith("-----END CERTIFICATE-----") &&
+          !/PRIVATE KEY/i.test(chainBody);
+        const shaValid = typeof tlsStatusJson.trustCertificateSha256 === "string" &&
+          /^[0-9a-f]{64}$/i.test(tlsStatusJson.trustCertificateSha256);
+
+        await this.goto(page, "/users");
+        const passkeyCard = page.getByTestId("passkey-tls-cert-card");
+        const passkeyCardVisible = await passkeyCard.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true, () => false);
+        const passkeyHref = await page.getByTestId("passkey-tls-cert-download-btn").getAttribute("href").catch(() => "");
+        const passkeyInstructions = page.getByTestId("passkey-tls-cert-instructions");
+        await passkeyInstructions.locator("summary").click().catch(() => undefined);
+        const passkeyGuideText = await passkeyInstructions.innerText().catch(() => "");
+        const passkeyHasAll5Os = /Android/i.test(passkeyGuideText) &&
+          /iOS|iPadOS/i.test(passkeyGuideText) &&
+          /Windows/i.test(passkeyGuideText) &&
+          /macOS/i.test(passkeyGuideText) &&
+          /Linux|Ubuntu/i.test(passkeyGuideText);
+
+        let helpCardVisible = false;
+        let helpHref = "";
+        let helpHasAll5Os = false;
+        try {
+          const helpBtn = page.getByRole("button", {name: /Operator Help|Help/i}).first();
+          await helpBtn.click({timeout: 10_000});
+          const manualTab = page.getByRole("tab", {name: /Manual & Video Guides/i}).first();
+          await manualTab.click({timeout: 10_000});
+          const helpCard = page.getByTestId("help-tls-cert-card");
+          helpCardVisible = await helpCard.waitFor({state: "visible", timeout: 10_000})
+            .then(() => true, () => false);
+          helpHref = (await page.getByTestId("help-tls-cert-download-btn").getAttribute("href").catch(() => "")) ?? "";
+          const helpGuideText = await page.getByTestId("help-tls-cert-instructions").innerText().catch(() => "");
+          helpHasAll5Os = /Android/i.test(helpGuideText) &&
+            /iOS|iPadOS/i.test(helpGuideText) &&
+            /Windows/i.test(helpGuideText) &&
+            /macOS/i.test(helpGuideText) &&
+            /Linux|Ubuntu/i.test(helpGuideText);
+        } finally {
+          await page.getByRole("button", {name: /^Close$/i}).first().click({timeout: 5_000}).catch(() => undefined);
+        }
+
+        const passed = tlsStatusOk &&
+          tlsStatusJson.downloadAvailable === true &&
+          shaValid &&
+          (tlsStatusJson.chainLength ?? 0) >= 1 &&
+          certPemValid &&
+          chainPemValid &&
+          passkeyCardVisible &&
+          Boolean(passkeyHref && passkeyHref.includes("/sensorhub/oscar/diagnostics/tls-certificate")) &&
+          passkeyHasAll5Os &&
+          helpCardVisible &&
+          helpHref.includes("/sensorhub/oscar/diagnostics/tls-certificate") &&
+          helpHasAll5Os;
+        return {
+          passed,
+          observed: `tlsStatusOk=${tlsStatusOk}; downloadAvailable=${String(tlsStatusJson.downloadAvailable)}; shaValid=${shaValid}; ` +
+            `chainLength=${String(tlsStatusJson.chainLength)}; certStatus=${certStatus}; certPemValid=${certPemValid}; ` +
+            `chainStatus=${chainStatus}; chainPemValid=${chainPemValid}; passkeyCard=${passkeyCardVisible}; ` +
+            `passkey5Os=${passkeyHasAll5Os}; helpCard=${helpCardVisible}; help5Os=${helpHasAll5Os}`,
+          evidence: passed ? "" : await this.screenshotOnFailure(page, "tls-certificate-download-check-failed"),
+        };
+      });
     } finally { await page.close(); }
   }
 
