@@ -38,12 +38,15 @@ import {
   formatSpacedVehicleQueryVariant,
   isAlarmGridHydrationSettled,
   isBenignViewerConsoleError,
+  isEventTableTransitionSettled,
+  isTransientRowSelectionError,
   isUnadjudicatedAlarm,
   MAX_BULK_ADJUDICATION_ROWS,
   normalizeEnduranceVehicleId,
   parseUiEnduranceCliArgs,
   resolveEffectiveEnduranceVehicleId,
   selectAdjudicationCandidates,
+  shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_PAGE_SIZE,
   type AlarmEventSummary,
@@ -925,6 +928,7 @@ class UiEnduranceRunner {
     request: APIRequestContext,
     allowedLanes?: ReadonlySet<string>,
     newlyArrivedAlarms?: readonly AlarmEventSummary[],
+    excludeLaneLabel?: string,
   ): Promise<AlarmEventSummary[]> {
     if (!this.catalog) return [];
     let maxIncomingRank = 2;
@@ -951,6 +955,15 @@ class UiEnduranceRunner {
     const nowIso = new Date(nowMs).toISOString();
     const recentStartIso = new Date(nowMs - 2 * 3600_000).toISOString();
     const collectedById = new Map<string, AlarmEventSummary>();
+    const excludedLane = excludeLaneLabel?.trim() ?? "";
+    const countEligibleCollected = (): number => {
+      if (!excludedLane) return collectedById.size;
+      let count = 0;
+      for (const item of collectedById.values()) {
+        if (item.laneId.trim() !== excludedLane) count += 1;
+      }
+      return count;
+    };
 
     const queryTier = async (predicate: string, phenomenonRange: string): Promise<AlarmEventSummary[]> => {
       const params = new URLSearchParams({
@@ -981,12 +994,12 @@ class UiEnduranceRunner {
     for (const predicate of priorityPredicates) {
       const recentItems = await queryTier(predicate, `${recentStartIso}/${nowIso}`);
       for (const item of recentItems) collectedById.set(item.observationId, item);
-      if (collectedById.size >= UI_ENDURANCE_PAGE_SIZE) break;
+      if (countEligibleCollected() >= UI_ENDURANCE_PAGE_SIZE) break;
 
-      if (recentItems.length < UI_ENDURANCE_PAGE_SIZE) {
+      if (recentItems.length < UI_ENDURANCE_PAGE_SIZE || countEligibleCollected() < UI_ENDURANCE_PAGE_SIZE) {
         const fullItems = await queryTier(predicate, `../${nowIso}`);
         for (const item of fullItems) collectedById.set(item.observationId, item);
-        if (collectedById.size >= UI_ENDURANCE_PAGE_SIZE) break;
+        if (countEligibleCollected() >= UI_ENDURANCE_PAGE_SIZE) break;
       }
     }
     return [...collectedById.values()];
@@ -1332,10 +1345,20 @@ class UiEnduranceRunner {
     }
   }
 
+  private async countGridLoadingIndicators(page: Page): Promise<number> {
+    return page
+      .locator(
+        ".MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role=\"progressbar\"]",
+      )
+      .count()
+      .catch(() => 0);
+  }
+
   private async navigateAndWaitForAlarmGridHydration(
     page: Page,
     url: string,
     expectedCardCount?: number,
+    authKind: "wallboard" | "operator" = "wallboard",
   ): Promise<void> {
     let seenObsRequests = 0;
     let inFlightObsRequests = 0;
@@ -1364,7 +1387,8 @@ class UiEnduranceRunner {
     try {
       await page.goto(url, {waitUntil: "domcontentloaded"});
       if (await this.signInIfOnLoginPage(page)) {
-        this.wallboardAuthRefreshedAtMs = Date.now();
+        if (authKind === "operator") this.operatorAuthRefreshedAtMs = Date.now();
+        else this.wallboardAuthRefreshedAtMs = Date.now();
         if (page.url() !== url) {
           await page.goto(url, {waitUntil: "domcontentloaded"});
         }
@@ -1379,10 +1403,7 @@ class UiEnduranceRunner {
               cardsReadyAtMs = Date.now();
             }
           }
-          const gridLoadingIndicators = await page
-            .locator(".MuiDataGrid-root .MuiCircularProgress-root")
-            .count()
-            .catch(() => 0);
+          const gridLoadingIndicators = await this.countGridLoadingIndicators(page);
           return isAlarmGridHydrationSettled({
             seenObsRequests,
             inFlightObsRequests,
@@ -1406,6 +1427,130 @@ class UiEnduranceRunner {
       page.off("requestfinished", onDone);
       page.off("requestfailed", onDone);
     }
+  }
+
+  /**
+   * Runs an `EventTable` pagination or sort-mode action (`Go to next page`, `Go to previous page`,
+   * or `Newest first`) and waits until both the pagination counter and any async `fetchPage()`
+   * observation query + MUI DataGrid loading overlay have fully settled before callers read rows.
+   */
+  private async performEventTableTransitionAndWait(
+    page: Page,
+    action: () => Promise<void>,
+    options: {
+      expectedDisplayedRows?: RegExp;
+      timeoutMs?: number;
+      description: string;
+    },
+  ): Promise<void> {
+    const beforeKeys = (await this.readMountedDomRows(page))
+      .map((entry) => entry.row.rowKey || `${entry.row.laneId}#${entry.row.occupancyCount}`)
+      .join("|");
+
+    let seenObsRequests = 0;
+    let inFlightObsRequests = 0;
+    let lastObsEventMs = Date.now();
+    const isObsRequest = (reqUrl: string): boolean => reqUrl.includes("/sensorhub/api/observations") ||
+      (reqUrl.includes("/datastreams/") && reqUrl.includes("/observations"));
+
+    const onRequest = (req: {url: () => string}) => {
+      if (isObsRequest(req.url())) {
+        seenObsRequests += 1;
+        inFlightObsRequests += 1;
+        lastObsEventMs = Date.now();
+      }
+    };
+    const onDone = (req: {url: () => string}) => {
+      if (isObsRequest(req.url())) {
+        inFlightObsRequests = Math.max(0, inFlightObsRequests - 1);
+        lastObsEventMs = Date.now();
+      }
+    };
+
+    page.on("request", onRequest);
+    page.on("requestfinished", onDone);
+    page.on("requestfailed", onDone);
+    try {
+      await action();
+      const actionCompletedAtMs = Date.now();
+      await poll(
+        async () => {
+          const displayedRowsText = await page
+            .locator(".MuiTablePagination-displayedRows")
+            .first()
+            .innerText()
+            .catch(() => "");
+          const gridLoadingIndicators = await this.countGridLoadingIndicators(page);
+          const afterKeys = (await this.readMountedDomRows(page))
+            .map((entry) => entry.row.rowKey || `${entry.row.laneId}#${entry.row.occupancyCount}`)
+            .join("|");
+          return isEventTableTransitionSettled({
+            displayedRowsText,
+            expectedDisplayedRows: options.expectedDisplayedRows,
+            seenObsRequests,
+            inFlightObsRequests,
+            lastObsEventMs,
+            actionCompletedAtMs,
+            nowMs: Date.now(),
+            gridLoadingIndicators,
+            rowsChanged: afterKeys !== beforeKeys,
+          });
+        },
+        Boolean,
+        {
+          timeoutMs: options.timeoutMs ?? 20_000,
+          intervalMs: 150,
+          description: options.description,
+        },
+      );
+    } finally {
+      page.off("request", onRequest);
+      page.off("requestfinished", onDone);
+      page.off("requestfailed", onDone);
+    }
+  }
+
+  /**
+   * When reserved-lane high-priority alarms (for example `Lane50` `Neutron` rows) crowd Page 0
+   * and hide non-reserved alarms on later pages, toggles `Newest first` (`toolbar-sort-time-only`)
+   * once and waits for the grid to settle so operator workflows can adjudicate fresh in-scope rows.
+   */
+  private async maybeEnableNewestFirstForCandidates(
+    page: Page,
+    params: {
+      readonly rows: readonly RenderedEventRow[];
+      readonly allowedLanes?: ReadonlySet<string>;
+      readonly requiredCount: number;
+    },
+  ): Promise<RenderedEventRow[]> {
+    const newestFirstBtn = page.getByTestId("toolbar-sort-time-only").first();
+    const btnVisible = await newestFirstBtn.isVisible().catch(() => false);
+    if (!btnVisible) return [...params.rows];
+    const newestFirstActive = (await newestFirstBtn.getAttribute("aria-pressed").catch(() => null)) === "true";
+    const totalRowCount = await this.readTotalRowCount(page);
+    const shouldToggle = shouldEnableNewestFirstFallback({
+      rows: params.rows,
+      reservedLaneLabel: this.config.testLaneLabel,
+      ...(params.allowedLanes ? {allowedLanes: params.allowedLanes} : {}),
+      recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
+      requiredCount: params.requiredCount,
+      totalRowCount,
+      newestFirstActive,
+    });
+    if (!shouldToggle) return [...params.rows];
+
+    await this.performEventTableTransitionAndWait(
+      page,
+      async () => {
+        await newestFirstBtn.click();
+      },
+      {
+        expectedDisplayedRows: /^1[–-]/,
+        timeoutMs: 20_000,
+        description: "EventTable Newest first fallback sort settle",
+      },
+    );
+    return this.readRenderedRows(page);
   }
 
   private async openUnscopedWallboard(): Promise<void> {
@@ -2491,11 +2636,16 @@ class UiEnduranceRunner {
       // Fallback: pick a live non-reserved row on the page, resolve its observationId, and
       // emit via NotificationTemplates-compatible ServiceWorker registration so sw.js's
       // notificationclick handler is still exercised end-to-end.
-      const rows = await poll(
+      const initialRows = await poll(
         () => this.readRenderedRows(page),
         (r) => r.length > 0,
         {timeoutMs: 20_000, intervalMs: 500, description: "operator alarmtable rows"},
       );
+      const rows = await this.maybeEnableNewestFirstForCandidates(page, {
+        rows: initialRows,
+        ...(allowedLanes ? {allowedLanes} : {}),
+        requiredCount: 1,
+      });
       const candidates = selectAdjudicationCandidates({
         rows,
         reservedLaneLabel: this.config.testLaneLabel,
@@ -2642,7 +2792,12 @@ class UiEnduranceRunner {
     const viewKey = plan.operatorViewKey ?? REQUIRED_OPERATIONAL_VIEW_KEYS[0];
     const allowedLanes = new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? []);
 
-    await this.gotoOperator(page, `/?view=${encodeURIComponent(viewKey)}`);
+    await this.navigateAndWaitForAlarmGridHydration(
+      page,
+      this.viewerUrl(`/?view=${encodeURIComponent(viewKey)}`),
+      allowedLanes.size > 0 ? allowedLanes.size : undefined,
+      "operator",
+    );
     await this.scopedViewIndicator(page, viewKey).waitFor({
       timeout: this.config.uiTimeoutMs,
     });
@@ -2670,8 +2825,13 @@ class UiEnduranceRunner {
       }
     }
 
-    const candidates = selectAdjudicationCandidates({
+    const candidateRows = await this.maybeEnableNewestFirstForCandidates(page, {
       rows,
+      allowedLanes,
+      requiredCount: 1,
+    });
+    const candidates = selectAdjudicationCandidates({
+      rows: candidateRows,
       reservedLaneLabel: this.config.testLaneLabel,
       allowedLanes,
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
@@ -2844,10 +3004,13 @@ class UiEnduranceRunner {
       ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
 
-    // Pick a fresh non-reserved unadjudicated alarm from ConSys
+    // Pick a fresh non-reserved unadjudicated alarm from ConSys (excluding reserved lane from
+    // early tier-saturation cutoff so reserved Neutron alarms never hide non-reserved Gamma alarms)
     const topCandidates = await this.fetchTopPrioritySnapshot(
       this.operatorContext.request,
       allowedLanes,
+      undefined,
+      this.config.testLaneLabel,
     );
     const chosenList = selectAdjudicationCandidates({
       rows: topCandidates,
@@ -3154,8 +3317,16 @@ class UiEnduranceRunner {
     const allowedLanes = viewKey
       ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
+    const expectedCardCount = allowedLanes && allowedLanes.size > 0
+      ? allowedLanes.size
+      : this.config.expectedLaneCount;
 
-    await this.gotoOperator(page, dashPath);
+    await this.navigateAndWaitForAlarmGridHydration(
+      page,
+      this.viewerUrl(dashPath),
+      expectedCardCount,
+      "operator",
+    );
     if (viewKey) {
       await this.scopedViewIndicator(page, viewKey).waitFor({
         timeout: this.config.uiTimeoutMs,
@@ -3167,86 +3338,136 @@ class UiEnduranceRunner {
       const nextPageBtn = page.getByRole("button", {name: /go to next page/i}).first();
       const prevPageBtn = page.getByRole("button", {name: /go to previous page/i}).first();
       if (await nextPageBtn.isEnabled().catch(() => false)) {
-        await nextPageBtn.click();
-        await poll(
-          () => page.locator(".MuiTablePagination-displayedRows").first().innerText().catch(() => ""),
-          (txt) => /^16[–-]/.test(txt.trim()),
-          {timeoutMs: 15_000, intervalMs: 250, description: "EventTable navigate to Page 1 (rows 16+)"},
+        await this.performEventTableTransitionAndWait(
+          page,
+          async () => {
+            await nextPageBtn.click();
+          },
+          {
+            expectedDisplayedRows: /^16[–-]/,
+            timeoutMs: 20_000,
+            description: "EventTable navigate to Page 1 (rows 16+) and settle",
+          },
         );
-        await prevPageBtn.click();
-        await poll(
-          () => page.locator(".MuiTablePagination-displayedRows").first().innerText().catch(() => ""),
-          (txt) => /^1[–-]/.test(txt.trim()),
-          {timeoutMs: 15_000, intervalMs: 250, description: "EventTable return from Page 1 to Page 0"},
+        await this.performEventTableTransitionAndWait(
+          page,
+          async () => {
+            await prevPageBtn.click();
+          },
+          {
+            expectedDisplayedRows: /^1[–-]/,
+            timeoutMs: 20_000,
+            description: "EventTable return from Page 1 to Page 0 and settle",
+          },
         );
       }
     }
 
-    const candidates = await poll(
-      async () => {
-        const rows = await this.readRenderedRows(page);
-        return selectAdjudicationCandidates({
-          rows,
-          reservedLaneLabel: this.config.testLaneLabel,
-          ...(allowedLanes ? {allowedLanes} : {}),
-          recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
-          count: MAX_BULK_ADJUDICATION_ROWS,
-        });
-      },
-      (selected) => selected.length === MAX_BULK_ADJUDICATION_ROWS,
-      {
-        timeoutMs: 45_000,
-        intervalMs: 750,
-        description: `${MAX_BULK_ADJUDICATION_ROWS} non-reserved unadjudicated rows for bounded bulk adjudication`,
-      },
-    );
-
-    const first = candidates[0]!;
-    const second = candidates[1]!;
-    const obsId1 = await this.resolveObservationIdForLaneOccupancy(
-      this.operatorContext.request,
-      first.laneId,
-      first.occupancyCount,
-    );
-    const obsId2 = await this.resolveObservationIdForLaneOccupancy(
-      this.operatorContext.request,
-      second.laneId,
-      second.occupancyCount,
-    );
-
     const checkRow = async (rowKey: string, observationId: string) => {
-      await page.evaluate(() => {
-        const scroller = document.querySelector<HTMLElement>(".MuiDataGrid-virtualScroller");
-        if (scroller && scroller.scrollTop > 0) {
-          scroller.scrollTop = 0;
-          scroller.dispatchEvent(new Event("scroll", {bubbles: true}));
-        }
-      });
-      const row = page.locator(
-        buildEventRowCssSelector(rowKey, observationId),
-      ).first();
-      await row.locator('[data-field="__check__"] input[type="checkbox"]').check();
+      await poll(
+        async () => (await this.countGridLoadingIndicators(page)) === 0,
+        Boolean,
+        {timeoutMs: 10_000, intervalMs: 150, description: "EventTable loading overlay clear before row selection"},
+      );
+      const row = page.locator(buildEventRowCssSelector(rowKey, observationId)).first();
+      if (!(await row.isVisible().catch(() => false))) {
+        await page.evaluate(() => {
+          const scroller = document.querySelector<HTMLElement>(".MuiDataGrid-virtualScroller");
+          if (scroller && scroller.scrollTop > 0) {
+            scroller.scrollTop = 0;
+            scroller.dispatchEvent(new Event("scroll", {bubbles: true}));
+          }
+        });
+      }
+      const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
+      await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
+      await checkbox.check({timeout: 10_000});
     };
 
-    // Select exactly 2 rows (NEVER Select all filtered alarms!)
-    await checkRow(first.rowKey, obsId1);
-    await checkRow(second.rowKey, obsId2);
-
     const bulkOpenBtn = page.getByRole("button", {name: "Adjudicate 2 selected", exact: true});
-    await bulkOpenBtn.waitFor({timeout: 10_000});
-
-    // Exercise Clear selection and verify toolbar resets cleanly
-    await page.getByRole("button", {name: /clear selection/i}).click();
-    await bulkOpenBtn.waitFor({state: "hidden", timeout: 10_000});
-
-    // Re-select the 2 bounded rows and open Bulk adjudication dialog
-    await checkRow(first.rowKey, obsId1);
-    await checkRow(second.rowKey, obsId2);
-    await bulkOpenBtn.waitFor({timeout: 10_000});
-    await bulkOpenBtn.click();
-
+    const clearSelectionBtn = page.getByRole("button", {name: /clear selection/i});
     const dialog = page.getByRole("dialog", {name: /Bulk adjudication/i});
-    await dialog.waitFor({timeout: 10_000});
+
+    const MAX_BULK_SELECTION_ATTEMPTS = 3;
+    let first!: RenderedEventRow;
+    let second!: RenderedEventRow;
+    let obsId1 = "";
+    let obsId2 = "";
+    let clearSelectionVerified = false;
+
+    for (let attempt = 1; attempt <= MAX_BULK_SELECTION_ATTEMPTS; attempt++) {
+      const candidates = await poll(
+        async () => {
+          if ((await this.countGridLoadingIndicators(page)) > 0) return [];
+          const initialRows = await this.readRenderedRows(page);
+          const rows = await this.maybeEnableNewestFirstForCandidates(page, {
+            rows: initialRows,
+            ...(allowedLanes ? {allowedLanes} : {}),
+            requiredCount: MAX_BULK_ADJUDICATION_ROWS,
+          });
+          return selectAdjudicationCandidates({
+            rows,
+            reservedLaneLabel: this.config.testLaneLabel,
+            ...(allowedLanes ? {allowedLanes} : {}),
+            recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
+            count: MAX_BULK_ADJUDICATION_ROWS,
+          });
+        },
+        (selected) => selected.length === MAX_BULK_ADJUDICATION_ROWS,
+        {
+          timeoutMs: 45_000,
+          intervalMs: 750,
+          description: `${MAX_BULK_ADJUDICATION_ROWS} non-reserved unadjudicated rows for bounded bulk adjudication`,
+        },
+      );
+
+      first = candidates[0]!;
+      second = candidates[1]!;
+      obsId1 = await this.resolveObservationIdForLaneOccupancy(
+        this.operatorContext.request,
+        first.laneId,
+        first.occupancyCount,
+      );
+      obsId2 = await this.resolveObservationIdForLaneOccupancy(
+        this.operatorContext.request,
+        second.laneId,
+        second.occupancyCount,
+      );
+
+      try {
+        // Select exactly 2 rows (NEVER Select all filtered alarms!)
+        await checkRow(first.rowKey, obsId1);
+        await checkRow(second.rowKey, obsId2);
+        await bulkOpenBtn.waitFor({timeout: 10_000});
+
+        if (!clearSelectionVerified) {
+          // Exercise Clear selection and verify toolbar resets cleanly
+          await clearSelectionBtn.click();
+          await bulkOpenBtn.waitFor({state: "hidden", timeout: 10_000});
+          clearSelectionVerified = true;
+
+          // Re-select the 2 bounded rows and open Bulk adjudication dialog
+          await checkRow(first.rowKey, obsId1);
+          await checkRow(second.rowKey, obsId2);
+          await bulkOpenBtn.waitFor({timeout: 10_000});
+        }
+
+        await bulkOpenBtn.click();
+        await dialog.waitFor({timeout: 10_000});
+        break;
+      } catch (selectionError) {
+        const errMsg = describeError(selectionError);
+        if (attempt >= MAX_BULK_SELECTION_ATTEMPTS || !isTransientRowSelectionError(errMsg)) {
+          throw selectionError;
+        }
+        if (await clearSelectionBtn.isVisible().catch(() => false)) {
+          await clearSelectionBtn.click().catch(() => undefined);
+          await bulkOpenBtn.waitFor({state: "hidden", timeout: 5_000}).catch(() => undefined);
+        }
+        await sleep(300);
+      }
+    }
+
     await dialog
       .getByText("This will adjudicate the 2 individually selected events.", {exact: true})
       .waitFor({timeout: 10_000});
@@ -3270,7 +3491,7 @@ class UiEnduranceRunner {
 
     const uiRemovedLive = await poll(
       async () => {
-        const rows = await this.readRenderedRows(page);
+        const rows = await this.readRenderedRows(page, {includeVirtualizedPageRows: true});
         const removed = !rows.some(
           (r) =>
             (r.laneId === first.laneId && r.occupancyCount === first.occupancyCount) ||
