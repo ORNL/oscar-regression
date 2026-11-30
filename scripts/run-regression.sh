@@ -34,8 +34,22 @@ case "$profile" in
 esac
 
 endurance_units_to_restore=()
-restore_endurance_services() {
+hub_maintenance_target=""
+hub_maintenance_slug=""
+hub_maintenance_active=0
+
+read_dotenv_var() {
+  local key=$1
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' .env 2>/dev/null | tr -d '\r'
+}
+
+cleanup_regression_session() {
   local rc=$?
+  if [[ "$hub_maintenance_active" == "1" && -n "$hub_maintenance_target" && -n "$hub_maintenance_slug" ]]; then
+    ssh -o ConnectTimeout=5 -o BatchMode=yes "$hub_maintenance_target" \
+      "sudo /opt/oscar-federation-hub/oscar-hub.sh maintenance off '$hub_maintenance_slug'" >/dev/null 2>&1 || true
+    hub_maintenance_active=0
+  fi
   if [[ "${#endurance_units_to_restore[@]}" -gt 0 ]]; then
     for unit in "${endurance_units_to_restore[@]}"; do
       systemctl --user start "$unit" >/dev/null 2>&1 || true
@@ -43,6 +57,8 @@ restore_endurance_services() {
   fi
   return "$rc"
 }
+
+trap cleanup_regression_session EXIT INT TERM
 
 if [[ "${OSCAR_SKIP_ENDURANCE_HANDOFF:-0}" != "1" ]] \
   && [[ "$profile" != "smoke" ]] \
@@ -53,12 +69,39 @@ if [[ "${OSCAR_SKIP_ENDURANCE_HANDOFF:-0}" != "1" ]] \
     fi
   done
   if [[ "${#endurance_units_to_restore[@]}" -gt 0 ]]; then
-    trap restore_endurance_services EXIT INT TERM
     for unit in "${endurance_units_to_restore[@]}"; do
       if systemctl --user is-active "$unit" >/dev/null 2>&1; then
         systemctl --user stop "$unit" >/dev/null 2>&1 || true
       fi
     done
+  fi
+fi
+
+# Optional automatic Federation Hub Maintenance / Testing Mode banner during non-smoke regression runs
+if [[ "${OSCAR_SKIP_HUB_MAINTENANCE:-0}" != "1" ]] && [[ "$profile" != "smoke" ]]; then
+  hub_maintenance_target="${HUB_MAINTENANCE_SSH_TARGET:-$(read_dotenv_var HUB_MAINTENANCE_SSH_TARGET)}"
+  hub_maintenance_slug="${HUB_MAINTENANCE_SITE_SLUG:-$(read_dotenv_var HUB_MAINTENANCE_SITE_SLUG)}"
+  if [[ -z "$hub_maintenance_slug" ]]; then
+    effective_base_url="${OSCAR_BASE_URL:-$(read_dotenv_var OSCAR_BASE_URL)}"
+    site_map="${HUB_MAINTENANCE_SITE_MAP:-$(read_dotenv_var HUB_MAINTENANCE_SITE_MAP)}"
+    IFS=',' read -r -a map_entries <<<"$site_map"
+    for entry in "${map_entries[@]}"; do
+      host_key=${entry%%=*}
+      slug_val=${entry#*=}
+      if [[ -n "$host_key" && -n "$slug_val" && "$effective_base_url" == *"$host_key"* ]]; then
+        hub_maintenance_slug="$slug_val"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$hub_maintenance_target" && -n "$hub_maintenance_slug" && "$hub_maintenance_slug" =~ ^[a-z0-9-]+$ ]]; then
+    maint_reason="${HUB_MAINTENANCE_REASON:-Down for automated OSCAR regression testing ($profile)}"
+    printf -v maint_reason_q '%q' "$maint_reason"
+    if ssh -o ConnectTimeout=5 -o BatchMode=yes "$hub_maintenance_target" \
+      "sudo /opt/oscar-federation-hub/oscar-hub.sh maintenance on '$hub_maintenance_slug' --reason $maint_reason_q" >/dev/null 2>&1; then
+      hub_maintenance_active=1
+      echo "[maintenance] Enabled Federation Hub Testing/Maintenance Mode for '$hub_maintenance_slug' (Hub Admins bypass)."
+    fi
   fi
 fi
 
