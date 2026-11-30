@@ -936,3 +936,101 @@ export function assessPageZeroReturnCutoffPreservation(params: {
     passed: cutoffAdvanced && arrivalVisibleOnPageZero,
   };
 }
+
+export interface EventTableTransitionState {
+  readonly displayedRowsText: string;
+  readonly expectedDisplayedRows?: RegExp | undefined;
+  readonly seenObsRequests: number;
+  readonly inFlightObsRequests: number;
+  readonly lastObsEventMs: number;
+  readonly actionCompletedAtMs: number;
+  readonly nowMs: number;
+  readonly gridLoadingIndicators: number;
+  readonly rowsChanged: boolean;
+  readonly quietWindowMs?: number | undefined;
+  readonly changedRowsSettleMs?: number | undefined;
+  readonly cacheSettleMs?: number | undefined;
+}
+
+/**
+ * Determines whether an `EventTable` pagination or sort transition (`Page 0 -> Page 1 -> Page 0`
+ * or `Newest first` toggle) has actually finished loading and committing its rows to the DOM.
+ *
+ * MUI `DataGrid` (`paginationMode="server"`) updates `.MuiTablePagination-displayedRows`
+ * synchronously when `paginationModel` changes while keeping the previous page's rows mounted
+ * beneath the loading overlay until `fetchPage()` resolves. Waiting for zero loading indicators,
+ * zero in-flight observation requests, and a post-fetch quiet window (or bounded cache-hit settle
+ * window when `prefetchNextPage` serves a page from memory) guarantees callers never scrape
+ * stale Page-1 rows while `fetchPage(0)` is still in flight.
+ */
+export function isEventTableTransitionSettled(state: EventTableTransitionState): boolean {
+  if (
+    state.expectedDisplayedRows &&
+    !state.expectedDisplayedRows.test(state.displayedRowsText.trim())
+  ) {
+    return false;
+  }
+  if (state.gridLoadingIndicators > 0 || state.inFlightObsRequests > 0) {
+    return false;
+  }
+  const quietWindowMs = state.quietWindowMs ?? 350;
+  if (state.seenObsRequests > 0) {
+    return state.nowMs - state.lastObsEventMs >= quietWindowMs;
+  }
+  const changedRowsSettleMs = state.changedRowsSettleMs ?? 250;
+  const cacheSettleMs = state.cacheSettleMs ?? 600;
+  const elapsedSinceAction = state.nowMs - state.actionCompletedAtMs;
+  if (state.rowsChanged) {
+    return elapsedSinceAction >= changedRowsSettleMs;
+  }
+  return elapsedSinceAction >= cacheSettleMs;
+}
+
+/**
+ * Returns true when an operator adjudication workflow cannot find enough non-reserved candidates
+ * on priority-sorted Page 0 because accumulated reserved-lane alarms (for example `Lane50`
+ * `Neutron` alarms on a compact topology) crowd Page 0 while additional alarms exist on later
+ * pages, so switching the Alarm Table to `Newest first` (`toolbar-sort-time-only`) will surface
+ * recent non-reserved alarms onto Page 0.
+ */
+export function shouldEnableNewestFirstFallback(params: {
+  readonly rows: readonly RenderedEventRow[];
+  readonly reservedLaneLabel: string;
+  readonly allowedLanes?: ReadonlySet<string>;
+  readonly recentlyAdjudicatedKeys?: ReadonlySet<string>;
+  readonly requiredCount: number;
+  readonly totalRowCount: number;
+  readonly newestFirstActive: boolean;
+}): boolean {
+  if (params.newestFirstActive) return false;
+  const available = selectAdjudicationCandidates({
+    rows: params.rows,
+    reservedLaneLabel: params.reservedLaneLabel,
+    ...(params.allowedLanes ? {allowedLanes: params.allowedLanes} : {}),
+    ...(params.recentlyAdjudicatedKeys
+      ? {recentlyAdjudicatedKeys: params.recentlyAdjudicatedKeys}
+      : {}),
+    count: params.requiredCount,
+  });
+  if (available.length >= params.requiredCount) return false;
+  const reserved = params.reservedLaneLabel.trim();
+  const hasReservedRowsOnPage = params.rows.some((row) => row.laneId.trim() === reserved);
+  return hasReservedRowsOnPage && params.totalRowCount > params.rows.length;
+}
+
+const TRANSIENT_ROW_SELECTION_PATTERNS = [
+  /element was detached from the DOM/i,
+  /element is not stable/i,
+  /MuiDataGrid-overlay/i,
+  /intercepts pointer events/i,
+  /Timeout \d+ms exceeded[\s\S]*\.MuiDataGrid-row\[data-id=/i,
+] as const;
+
+/**
+ * Classifies transient Playwright DOM-detachment / overlay / displacement errors that can occur
+ * when a live MQTT alarm arrival or async table refresh shifts a chosen row off Page 0 between
+ * candidate selection and checkbox interaction, allowing bounded fresh-candidate retries.
+ */
+export function isTransientRowSelectionError(errorMessage: string): boolean {
+  return TRANSIENT_ROW_SELECTION_PATTERNS.some((pattern) => pattern.test(errorMessage));
+}
