@@ -112,6 +112,7 @@ import {
   foundation40HealthIsSafe,
   immutableStageHealthIsSafe,
   isOsc40PlusRelease,
+  isReleaseAtLeast,
   MAX_RETAINED_FRAME_BYTES,
   mediaMetadataHealthIsSafe,
   OSCAR_STORAGE_SCHEMA_CHECKSUM,
@@ -121,6 +122,7 @@ import {
   sandboxRuntimeLayoutIsSafe40Plus,
   storagePlatformHasExactReleaseIdentity,
   storageMetricFromProbe,
+  validateUpsStatusPayload,
 } from "./storage-oracles.js";
 import {isPublicObservationId} from "./public-observation-id.js";
 import {alarmRowMatchesTrigger, type AlarmTriggerIdentity} from "./alarm-trigger.js";
@@ -3102,6 +3104,88 @@ export class RegressionScenarios {
           passed,
           observed: `${online.length}/${expectedConnections} online; waiting=${waiting.length}; offline=${offline.length}; invalid rows=${invalidRows.map((lane) => lane.laneId).join("|") || "none"}`,
           evidence,
+        };
+      });
+
+      await this.check({
+        scenario: "status-of-health",
+        category: "health",
+        action: "verify native UPS diagnostics API, auth guard, and zero-clutter /health rendering",
+        target: "/sensorhub/oscar/diagnostics/ups-status and /health",
+        expected: "authenticated GET returns HTTP 200 with Cache-Control: no-store and valid UPS schema; unauthenticated GET is rejected (401/302); unconfigured deployments hide UPS UI clutter",
+      }, async () => {
+        const res = await page.context().request.get(
+          this.viewerUrl("/sensorhub/oscar/diagnostics/ups-status"),
+          {headers: {Accept: "application/json"}},
+        );
+        const status = res.status();
+        const cacheControl = (res.headers()["cache-control"] ?? "").toLowerCase();
+        const payload = status === 200 ? await res.json().catch(() => null) : null;
+        await res.dispose();
+
+        const requireUpsApi = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 0, 4);
+        if (status === 404 && !requireUpsApi) {
+          return {
+            passed: true,
+            observed: `pre-4.0.4 release (${this.config.storageExpectedRelease}) does not expose /ups-status; check not applicable`,
+          };
+        }
+
+        const unauth = await this.browser.unauthenticatedOscarGet("/sensorhub/oscar/diagnostics/ups-status");
+        const unauthRejected = unauth.status === 401 || unauth.status === 403 || unauth.status === 302;
+        const check = validateUpsStatusPayload(payload);
+        const hasNoStore = cacheControl.includes("no-store");
+        const panelCount = await page.locator('[data-testid="ups-status-panel"]').count();
+        const uiVisibilityMatches = check.configured ? panelCount >= 0 : panelCount === 0;
+        const passed = status === 200 && hasNoStore && unauthRejected && check.valid && uiVisibilityMatches;
+        return {
+          passed,
+          observed: `status=${status}; cacheControl=${cacheControl || "missing"}; unauth=${unauth.status}; ` +
+            `configured=${check.configured}; upsStatus=${check.status}; valid=${check.valid}${check.reason ? ` (${check.reason})` : ""}; panelCount=${panelCount}`,
+          evidence: passed ? "" : await this.screenshotOnFailure(page, "ups-status-check-failed"),
+        };
+      });
+
+      await this.check({
+        scenario: "status-of-health",
+        category: "security",
+        action: "verify bounded bucket listings and high-cardinality internal bucket protection",
+        target: "/sensorhub/buckets/videos, /sensorhub/buckets/dailyfiles, /sensorhub/buckets/reports?limit=5",
+        expected: "unscoped GET on videos/dailyfiles fails fast with HTTP 400; reports?limit=5 returns a bounded JSON array with X-OSCAR-Limit header",
+      }, async () => {
+        const requireBoundedBuckets = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 0, 4);
+        const t0 = Date.now();
+        const videosRes = await page.context().request.get(this.viewerUrl("/sensorhub/buckets/videos"));
+        const videosStatus = videosRes.status();
+        await videosRes.dispose();
+        const videosMs = Date.now() - t0;
+
+        if (videosStatus === 200 && !requireBoundedBuckets) {
+          return {
+            passed: true,
+            observed: `pre-4.0.4 release (${this.config.storageExpectedRelease}) does not enforce high-cardinality bucket guard; check not applicable`,
+          };
+        }
+
+        const dailyRes = await page.context().request.get(this.viewerUrl("/sensorhub/buckets/dailyfiles"));
+        const dailyStatus = dailyRes.status();
+        await dailyRes.dispose();
+
+        const repRes = await page.context().request.get(this.viewerUrl("/sensorhub/buckets/reports?limit=5"));
+        const repStatus = repRes.status();
+        const repLimitHeader = repRes.headers()["x-oscar-limit"] ?? "";
+        const repBody = repRes.ok() ? await repRes.json().catch(() => null) : null;
+        await repRes.dispose();
+
+        const repBounded = repStatus === 200 &&
+          Array.isArray(repBody) &&
+          repBody.length <= 5 &&
+          (!requireBoundedBuckets || repLimitHeader === "5");
+        const passed = videosStatus === 400 && dailyStatus === 400 && videosMs < 2_000 && repBounded;
+        return {
+          passed,
+          observed: `videos=${videosStatus} (${videosMs}ms); dailyfiles=${dailyStatus}; ` +
+            `reports?limit=5=${repStatus} (len=${Array.isArray(repBody) ? repBody.length : "non-array"}, X-OSCAR-Limit=${repLimitHeader || "missing"})`,
         };
       });
     } finally { await page.close(); }
