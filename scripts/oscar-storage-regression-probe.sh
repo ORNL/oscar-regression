@@ -3415,6 +3415,17 @@ EOF
           AND child.relname='$child_table' AND parent.relname='obs');")
     fi
     cold_hot_present=$(scalar "SELECT EXISTS(SELECT 1 FROM obs WHERE id=$cold_id);")
+    has_stream_set=$(scalar "SELECT (to_regclass(current_schema()||'.oscar_archive_stream_set') IS NOT NULL)::int;")
+    if [[ $has_stream_set == 1 ]]; then
+      stream_member_sql="(EXISTS (SELECT 1 FROM oscar_archive_schema schema
+            WHERE schema.generation_id=generation.id AND schema.datastream_id=$datastream_id)
+            OR EXISTS (SELECT 1 FROM oscar_archive_stream_set ss
+              WHERE ss.id=generation.telemetry_stream_set_id
+                AND $datastream_id = ANY (ss.datastream_ids)))"
+    else
+      stream_member_sql="EXISTS (SELECT 1 FROM oscar_archive_schema schema
+            WHERE schema.generation_id=generation.id AND schema.datastream_id=$datastream_id)"
+    fi
     selected_generation=$(json_query "WITH candidate AS (
         SELECT generation.id,generation.state,generation.parity_verified,generation.row_count
         FROM oscar_archive_generation generation
@@ -3424,8 +3435,7 @@ EOF
           AND EXISTS (SELECT 1 FROM oscar_archive_id_block block
             WHERE block.generation_id=generation.id
               AND $cold_id BETWEEN block.min_id AND block.max_id)
-          AND EXISTS (SELECT 1 FROM oscar_archive_schema schema
-            WHERE schema.generation_id=generation.id AND schema.datastream_id=$datastream_id))
+          AND $stream_member_sql)
       SELECT json_build_object('generationId',(SELECT id FROM candidate),
         'generationState',(SELECT state FROM candidate),
         'parityVerified',coalesce((SELECT parity_verified FROM candidate),false),
@@ -4656,6 +4666,50 @@ SQL
     ;;
 
   compaction-health)
+    has_stream_set=$(scalar "SELECT (to_regclass(current_schema()||'.oscar_archive_stream_set') IS NOT NULL)::int;")
+    if [[ $has_stream_set == 1 ]]; then
+      separation_sql="separation AS (
+        SELECT count(*) count
+        FROM oscar_archive_generation g
+        JOIN LATERAL (
+          SELECT s.datastream_id FROM oscar_archive_schema s WHERE s.generation_id=g.id
+          UNION
+          SELECT unnest(ss.datastream_ids) AS datastream_id
+          FROM oscar_archive_stream_set ss
+          WHERE g.telemetry_stream_set_id IS NOT NULL AND ss.id=g.telemetry_stream_set_id
+        ) resolved ON true
+        JOIN obs_datastreams d ON d.id=resolved.datastream_id
+        WHERE g.state IN ('ACTIVE','SEALED')
+          AND (
+            (g.profile='RAW_EVENTS'
+              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM event_names))
+            OR
+            (g.profile IN ('RAW_TELEMETRY','DAILY_TELEMETRY')
+              AND coalesce(d.data->>'outputName','') IN (SELECT name FROM event_names))
+            OR
+            (g.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS')
+              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names))
+          )
+      ),"
+    else
+      separation_sql="separation AS (
+        SELECT count(*) count
+        FROM oscar_archive_schema s
+        JOIN oscar_archive_generation g ON g.id=s.generation_id
+        JOIN obs_datastreams d ON d.id=s.datastream_id
+        WHERE g.state IN ('ACTIVE','SEALED')
+          AND (
+            (g.profile='RAW_EVENTS'
+              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM event_names))
+            OR
+            (g.profile IN ('RAW_TELEMETRY','DAILY_TELEMETRY')
+              AND coalesce(d.data->>'outputName','') IN (SELECT name FROM event_names))
+            OR
+            (g.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS')
+              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names))
+          )
+      ),"
+    fi
     json_query "WITH event_names(name) AS (
         VALUES ('occupancy'),('alarm'),('adjudication'),('report'),('vehicleOcr'),
                ('emlAnalysis'),('tamper'),('siteStatistics'),('nationalSummary')
@@ -4697,23 +4751,7 @@ SQL
           AND g.state IN ('ACTIVE','SEALED')
           AND s.ocr_bloom IS NOT NULL
       ),
-      separation AS (
-        SELECT count(*) count
-        FROM oscar_archive_schema s
-        JOIN oscar_archive_generation g ON g.id=s.generation_id
-        JOIN obs_datastreams d ON d.id=s.datastream_id
-        WHERE g.state IN ('ACTIVE','SEALED')
-          AND (
-            (g.profile='RAW_EVENTS'
-              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM event_names))
-            OR
-            (g.profile IN ('RAW_TELEMETRY','DAILY_TELEMETRY')
-              AND coalesce(d.data->>'outputName','') IN (SELECT name FROM event_names))
-            OR
-            (g.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS')
-              AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names))
-          )
-      ),
+      $separation_sql
       orphan_refs AS (
         SELECT
           (SELECT count(*) FROM oscar_obs_latest l
