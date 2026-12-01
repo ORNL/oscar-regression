@@ -3155,7 +3155,7 @@ export class RegressionScenarios {
       }, async () => {
         const requireBoundedBuckets = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 0, 4);
         const t0 = Date.now();
-        const videosRes = await page.context().request.get(this.viewerUrl("/sensorhub/buckets/videos"));
+        const videosRes = await page.context().request.get(this.viewerUrl("/sensorhub/buckets/videos/"));
         const videosStatus = videosRes.status();
         await videosRes.dispose();
         const videosMs = Date.now() - t0;

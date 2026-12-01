@@ -247,16 +247,17 @@ async function main() {
     `HTTP ${rRepLarge.res.status}, entries=${Array.isArray(repLargeBody) ? repLargeBody.length : 0}`);
 
   // 8a. High-cardinality internal buckets (videos/dailyfiles) must fail fast without ?prefix= and succeed bounded with ?prefix=
-  const rVidUnscoped = await apiFetch("/sensorhub/buckets/videos");
+  const rVidUnscoped = await apiFetch("/sensorhub/buckets/videos/");
   const rDfUnscoped = await apiFetch("/sensorhub/buckets/dailyfiles");
-  const rVidScoped = await apiFetch("/sensorhub/buckets/videos?prefix=retained-media/v1/events/&limit=25");
+  const rVidScoped = await apiFetch("/sensorhub/buckets/videos/?prefix=retained-media/v1/events/&limit=25");
   const vidScopedBody = rVidScoped.res.ok ? await safeJson(rVidScoped.res) : [];
   record("High-cardinality internal bucket guard (videos/dailyfiles unscoped 400 + prefix-scoped 200)",
     rVidUnscoped.res.status === 400 && rDfUnscoped.res.status === 400 &&
       rVidUnscoped.ms < 1000 && rDfUnscoped.ms < 1000 &&
-      rVidScoped.res.ok && Array.isArray(vidScopedBody) && vidScopedBody.length > 0 && vidScopedBody.length <= 25,
+      rVidScoped.res.ok && Array.isArray(vidScopedBody) && vidScopedBody.length > 0 && vidScopedBody.length <= 25 &&
+      rVidScoped.ms < 2000,
     rVidUnscoped.ms + rDfUnscoped.ms + rVidScoped.ms,
-    `videos=${rVidUnscoped.res.status} (${rVidUnscoped.ms.toFixed(0)}ms), dailyfiles=${rDfUnscoped.res.status} (${rDfUnscoped.ms.toFixed(0)}ms), scoped=${rVidScoped.res.status} (n=${Array.isArray(vidScopedBody) ? vidScopedBody.length : 0})`);
+    `videos=${rVidUnscoped.res.status} (${rVidUnscoped.ms.toFixed(0)}ms), dailyfiles=${rDfUnscoped.res.status} (${rDfUnscoped.ms.toFixed(0)}ms), scoped=${rVidScoped.res.status} (n=${Array.isArray(vidScopedBody) ? vidScopedBody.length : 0}, ${rVidScoped.ms.toFixed(0)}ms)`);
 
   // 8b. Active Year-10 unresolved PMT drift on Lane 09 (same-season YoY: 2025-11-25 baseline vs 2026-11-25 drifting)
   const lane09G = findDs(9, "gammaCounts");
