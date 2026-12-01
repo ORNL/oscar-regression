@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
 import test from "node:test";
 import {loadLaneConfigOracle, REQUIRED_OPERATIONAL_VIEW_KEYS} from "../src/lane-config.js";
@@ -804,4 +805,27 @@ test("isTransientRowSelectionError recognizes DataGrid detachment, overlay inter
     isTransientRowSelectionError("Bulk Adjudicate 2 button should start disabled before selecting code"),
     false,
   );
+});
+
+test("full regression adjudication scenario exercises Dashboard bounded 2-row bulk adjudication with settled pagination and alarm-media tracking", () => {
+  const scenarios = readFileSync(resolve("src/scenarios.ts"), "utf8");
+  const adjStart = scenarios.indexOf("private async adjudicationAndAlarmTransfer");
+  const bulkStart = scenarios.indexOf("private async verifyBoundedBulkAdjudicationOnDashboard", adjStart);
+  const nextMethod = scenarios.indexOf("private async emlAutoAdjudication", bulkStart);
+  assert.ok(adjStart > 0 && bulkStart > adjStart && nextMethod > bulkStart);
+
+  const adjBody = scenarios.slice(adjStart, bulkStart);
+  assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);
+
+  const bulkBody = scenarios.slice(bulkStart, nextMethod);
+  assert.match(bulkBody, /triggerAlarm\("gamma", "adjudication"\)/);
+  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "gamma"/);
+  assert.match(bulkBody, /isEventTableTransitionSettled/);
+  assert.match(bulkBody, /toolbar-sort-time-only/);
+  assert.match(bulkBody, /Adjudicate 2 selected/);
+  assert.match(bulkBody, /clear selection/i);
+  assert.match(bulkBody, /This will adjudicate the 2 individually selected events\./);
+  assert.match(bulkBody, /2 succeeded; 0 failed\./);
+  assert.match(bulkBody, /assessPageZeroRefillAfterAdjudication/);
+  assert.match(bulkBody, /state\.ids\.includes\("code:9"\)/);
 });

@@ -153,6 +153,11 @@ import {
   type NationalStatisticsObservation,
   type NationalRefreshControlState,
 } from "./national-statistics.js";
+import {
+  assessPageZeroRefillAfterAdjudication,
+  isEventTableTransitionSettled,
+  UI_ENDURANCE_PAGE_SIZE,
+} from "./ui-endurance-oracles.js";
 
 interface ProbeResult<T = undefined> {
   passed: boolean;
@@ -4817,8 +4822,9 @@ export class RegressionScenarios {
     } finally { await page.close(); }
   }
 
-  private async selectMui(page: Page, label: string, value?: string): Promise<void> {
-    const labelLocator = page.locator("label").filter({hasText: label}).first();
+  private async selectMui(root: Page | Locator, label: string, value?: string): Promise<void> {
+    const page = "page" in root ? root.page() : root;
+    const labelLocator = root.locator("label").filter({hasText: label}).first();
     await labelLocator.waitFor();
     await labelLocator.locator("xpath=..").locator(".MuiSelect-select").click();
     const options = page.locator(".MuiList-root .MuiMenuItem-root:visible");
@@ -7456,7 +7462,391 @@ export class RegressionScenarios {
           });
         }
       }
+
+      await this.verifyBoundedBulkAdjudicationOnDashboard(page, readObservationAdjudicatedIds);
     } finally { await page.close(); }
+  }
+
+  private async verifyBoundedBulkAdjudicationOnDashboard(
+    page: Page,
+    readObservationAdjudicatedIds: (obsId: string) => Promise<{count: number; ids: string[]}>,
+  ): Promise<void> {
+    const bulkTargets: Array<{occupancyCount: number; obsId: string}> = [];
+    for (let idx = 0; idx < 2; idx += 1) {
+      const trigger = await this.triggerAlarm("gamma", "adjudication");
+      if (trigger === undefined) {
+        throw new Error(`bulk adjudication trigger #${idx + 1} returned no occupancy identity`);
+      }
+      const row = await this.findAlarmRow(page, /Gamma/i, trigger);
+      const eventId = await this.resolveAlarmEventUuid(
+        page,
+        row,
+        "gamma",
+        trigger.occupancyCount,
+        "adjudication",
+      );
+      if (!eventId) {
+        throw new Error(`bulk adjudication trigger #${idx + 1} (${trigger.occupancyCount}) failed UUID resolution`);
+      }
+      await this.captureAlarmMedia(page, eventId, "gamma", trigger.occupancyCount, "adjudication");
+      bulkTargets.push({occupancyCount: trigger.occupancyCount, obsId: eventId});
+    }
+
+    const first = bulkTargets[0]!;
+    const second = bulkTargets[1]!;
+
+    await this.check({
+      scenario: "adjudication",
+      category: "adjudication",
+      action: "bounded 2-row bulk adjudication on Dashboard Alarm Table",
+      target: `${this.config.testLaneLabel}:${first.occupancyCount}+${second.occupancyCount}`,
+      expected:
+        "Dashboard Alarm Table settles Page 0 -> Page 1 -> Page 0 transitions, supports Newest first + bounded 2-row selection, Clear selection, Code 9 Bulk adjudication (2 succeeded; 0 failed), live row removal + Page 0 auto-refill, and ConSys code:9 persistence",
+    }, async () => {
+      let seenObsRequests = 0;
+      let inFlightObsRequests = 0;
+      let lastObsEventMs = Date.now();
+      const isObsRequest = (reqUrl: string): boolean =>
+        reqUrl.includes("/sensorhub/api/observations") ||
+        (reqUrl.includes("/datastreams/") && reqUrl.includes("/observations"));
+
+      const onRequest = (req: Request) => {
+        if (isObsRequest(req.url())) {
+          seenObsRequests += 1;
+          inFlightObsRequests += 1;
+          lastObsEventMs = Date.now();
+        }
+      };
+      const onDone = (req: Request) => {
+        if (isObsRequest(req.url())) {
+          inFlightObsRequests = Math.max(0, inFlightObsRequests - 1);
+          lastObsEventMs = Date.now();
+        }
+      };
+
+      const countGridLoadingIndicators = async (): Promise<number> =>
+        page
+          .locator(
+            '.MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role="progressbar"]',
+          )
+          .count()
+          .catch(() => 0);
+
+      const readMountedRowSignature = async (): Promise<string> =>
+        page
+          .locator(".MuiDataGrid-row")
+          .evaluateAll((rows) =>
+            rows
+              .map((el) => {
+                const id = el.getAttribute("data-id") ?? "";
+                const lane = (el.querySelector('[data-field="laneId"]')?.textContent ?? "").trim();
+                const occ = (el.querySelector('[data-field="occupancyCount"]')?.textContent ?? "").trim();
+                return id || `${lane}#${occ}`;
+              })
+              .join("|"),
+          )
+          .catch(() => "");
+
+      const readTotalRowCount = async (): Promise<number> => {
+        const text = await page
+          .locator(".MuiTablePagination-displayedRows")
+          .first()
+          .innerText()
+          .catch(() => "");
+        const match = text.match(/of\s+([\d,]+)/i);
+        if (!match?.[1]) return 0;
+        return Number(match[1].replaceAll(",", "")) || 0;
+      };
+
+      const runSettledGridAction = async (
+        action: () => Promise<void>,
+        options: {expectedDisplayedRows?: RegExp; description: string; timeoutMs?: number},
+      ): Promise<void> => {
+        const beforeSig = await readMountedRowSignature();
+        const baselineObsRequests = seenObsRequests;
+        await action();
+        const actionCompletedAtMs = Date.now();
+        await poll(
+          async () => {
+            const displayedRowsText = await page
+              .locator(".MuiTablePagination-displayedRows")
+              .first()
+              .innerText()
+              .catch(() => "");
+            const gridLoadingIndicators = await countGridLoadingIndicators();
+            const afterSig = await readMountedRowSignature();
+            return isEventTableTransitionSettled({
+              displayedRowsText,
+              expectedDisplayedRows: options.expectedDisplayedRows,
+              seenObsRequests: seenObsRequests - baselineObsRequests,
+              inFlightObsRequests,
+              lastObsEventMs,
+              actionCompletedAtMs,
+              nowMs: Date.now(),
+              gridLoadingIndicators,
+              rowsChanged: afterSig !== beforeSig,
+            });
+          },
+          Boolean,
+          {
+            timeoutMs: options.timeoutMs ?? 20_000,
+            intervalMs: 150,
+            description: options.description,
+          },
+        );
+      };
+
+      const readVisiblePageRows = async (): Promise<Array<{rowId: string; laneId: string; occupancyCount: string}>> => {
+        const readBatch = () =>
+          page.locator(".MuiDataGrid-row").evaluateAll((elements) =>
+            elements
+              .map((el) => {
+                const lanePrimary = el.querySelector('[data-field="laneId"] .alarm-cell-primary');
+                const laneCell = el.querySelector('[data-field="laneId"]');
+                const occPrimary = el.querySelector('[data-field="occupancyCount"] .alarm-cell-primary');
+                const occCell = el.querySelector('[data-field="occupancyCount"]');
+                return {
+                  rowId: el.getAttribute("data-id") ?? "",
+                  laneId: (lanePrimary?.textContent || laneCell?.textContent || "").trim(),
+                  occupancyCount: (occPrimary?.textContent || occCell?.textContent || "").trim(),
+                };
+              })
+              .filter((r) => Boolean(r.laneId && r.occupancyCount)),
+          );
+
+        const collected = new Map<string, {rowId: string; laneId: string; occupancyCount: string}>();
+        for (const row of await readBatch()) {
+          collected.set(row.rowId || `${row.laneId}#${row.occupancyCount}`, row);
+        }
+        const scrollerGeom = await page.evaluate(() => {
+          const scroller = document.querySelector<HTMLElement>(".MuiDataGrid-virtualScroller");
+          if (!scroller) return null;
+          return {
+            scrollTop: scroller.scrollTop,
+            scrollHeight: scroller.scrollHeight,
+            clientHeight: scroller.clientHeight,
+          };
+        });
+        if (scrollerGeom && scrollerGeom.scrollHeight > scrollerGeom.clientHeight + 4) {
+          const maxScroll = Math.max(0, scrollerGeom.scrollHeight - scrollerGeom.clientHeight);
+          const step = Math.max(120, Math.floor(scrollerGeom.clientHeight * 0.75));
+          const offsets: number[] = [];
+          for (let top = step; top < maxScroll; top += step) offsets.push(top);
+          offsets.push(maxScroll);
+          for (const top of offsets) {
+            await page.evaluate((pos) => {
+              const scroller = document.querySelector<HTMLElement>(".MuiDataGrid-virtualScroller");
+              if (scroller) {
+                scroller.scrollTop = pos;
+                scroller.dispatchEvent(new Event("scroll", {bubbles: true}));
+              }
+            }, top);
+            await sleep(50);
+            for (const row of await readBatch()) {
+              collected.set(row.rowId || `${row.laneId}#${row.occupancyCount}`, row);
+            }
+          }
+          await page.evaluate((savedTop) => {
+            const scroller = document.querySelector<HTMLElement>(".MuiDataGrid-virtualScroller");
+            if (scroller) {
+              scroller.scrollTop = savedTop;
+              scroller.dispatchEvent(new Event("scroll", {bubbles: true}));
+            }
+          }, scrollerGeom.scrollTop);
+        }
+        return [...collected.values()];
+      };
+
+      const locateTargetRow = (obsId: string): Locator => {
+        const escapedObsId = obsId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+        return page.locator(`.MuiDataGrid-row[data-id$="\u001f${escapedObsId}"]`).first();
+      };
+
+      const checkTargetRow = async (obsId: string): Promise<void> => {
+        await poll(
+          async () => (await countGridLoadingIndicators()) === 0,
+          Boolean,
+          {timeoutMs: 10_000, intervalMs: 150, description: "Dashboard Alarm Table loading clear before checkbox selection"},
+        );
+        const row = locateTargetRow(obsId);
+        const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
+        await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
+        await checkbox.check({timeout: 10_000});
+      };
+
+      page.on("request", onRequest);
+      page.on("requestfinished", onDone);
+      page.on("requestfailed", onDone);
+      try {
+        await runSettledGridAction(
+          async () => {
+            await this.goto(page, "/");
+            await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.eventTimeoutMs});
+          },
+          {description: "Dashboard Alarm Table initial hydration settle", timeoutMs: 30_000},
+        );
+
+        let paginationStatus = "skipped(<=15 rows)";
+        const initialTotalCount = await readTotalRowCount();
+        if (initialTotalCount > UI_ENDURANCE_PAGE_SIZE) {
+          const nextPageBtn = page.getByRole("button", {name: /go to next page/i}).first();
+          const prevPageBtn = page.getByRole("button", {name: /go to previous page/i}).first();
+          if (await nextPageBtn.isEnabled().catch(() => false)) {
+            await runSettledGridAction(
+              async () => {
+                await nextPageBtn.click();
+              },
+              {expectedDisplayedRows: /^16[–-]/, description: "Dashboard Alarm Table Page 0 -> Page 1 settle"},
+            );
+            await runSettledGridAction(
+              async () => {
+                await prevPageBtn.click();
+              },
+              {expectedDisplayedRows: /^1[–-]/, description: "Dashboard Alarm Table Page 1 -> Page 0 settle"},
+            );
+            paginationStatus = `verified(total=${initialTotalCount})`;
+          }
+        }
+
+        // Scope Dashboard Alarm Table to the designated test lane and switch to Newest first
+        // so both freshly triggered test-lane alarms appear at the top of Page 0 cleanly.
+        await runSettledGridAction(
+          async () => {
+            await this.applyLaneEventFilter(page);
+          },
+          {description: `Dashboard Alarm Table filter to ${this.config.testLaneLabel} settle`},
+        );
+
+        const newestSortBtn = page.getByTestId("toolbar-sort-time-only").first();
+        await newestSortBtn.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        if ((await newestSortBtn.getAttribute("aria-pressed")) !== "true") {
+          await runSettledGridAction(
+            async () => {
+              await newestSortBtn.click();
+            },
+            {expectedDisplayedRows: /^1[–-]/, description: "Dashboard Alarm Table Newest first settle"},
+          );
+        }
+
+        await poll(
+          async () => {
+            if ((await countGridLoadingIndicators()) > 0) return false;
+            const visible1 = await locateTargetRow(first.obsId).isVisible().catch(() => false);
+            const visible2 = await locateTargetRow(second.obsId).isVisible().catch(() => false);
+            return visible1 && visible2;
+          },
+          Boolean,
+          {
+            timeoutMs: 25_000,
+            intervalMs: 400,
+            description: `both bulk targets (${first.obsId}, ${second.obsId}) visible on Dashboard Page 0`,
+          },
+        );
+
+        const bulkOpenBtn = page.getByRole("button", {name: "Adjudicate 2 selected", exact: true});
+        const clearSelectionBtn = page.getByRole("button", {name: /clear selection/i});
+
+        // Select exactly 2 rows (NEVER Select all filtered alarms!), verify Clear selection, then re-select.
+        await checkTargetRow(first.obsId);
+        await checkTargetRow(second.obsId);
+        await bulkOpenBtn.waitFor({timeout: 10_000});
+
+        await clearSelectionBtn.click();
+        await bulkOpenBtn.waitFor({state: "hidden", timeout: 10_000});
+        const clearSelectionVerified = true;
+
+        await checkTargetRow(first.obsId);
+        await checkTargetRow(second.obsId);
+        await bulkOpenBtn.waitFor({timeout: 10_000});
+        await bulkOpenBtn.click();
+
+        const dialog = page.getByRole("dialog", {name: /Bulk adjudication/i});
+        await dialog.waitFor({timeout: 10_000});
+        await dialog
+          .getByText("This will adjudicate the 2 individually selected events.", {exact: true})
+          .waitFor({timeout: 10_000});
+
+        const submitBulkBtn = dialog.getByRole("button", {name: "Adjudicate 2", exact: true});
+        const submitDisabledBeforeCode = await submitBulkBtn.isDisabled();
+
+        await this.selectMui(dialog, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
+        await this.selectMui(dialog, "Secondary Inspection", "REQUESTED");
+        await dialog.getByLabel("Notes").fill(`Bulk regression ${this.reporter.runId.slice(-12)}`);
+
+        const totalBeforeBulkSubmit = await readTotalRowCount();
+        await submitBulkBtn.click();
+        await dialog.getByText("2 succeeded; 0 failed.", {exact: true}).waitFor({timeout: 30_000});
+        await dialog.getByRole("button", {name: "Close", exact: true}).click();
+        await dialog.waitFor({state: "hidden", timeout: 10_000});
+
+        const uiRemovedAndRefilled = await poll(
+          async () => {
+            if ((await countGridLoadingIndicators()) > 0 || inFlightObsRequests > 0) return false;
+            const rows = await readVisiblePageRows();
+            // Match strictly by unique observation UUID (`\u001f${obsId}`), never by non-unique
+            // occupancyCount which resets to 1, 2, 3... whenever an emulator restarts.
+            const removed = !rows.some(
+              (r) =>
+                r.rowId.endsWith(`\u001f${first.obsId}`) ||
+                r.rowId.endsWith(`\u001f${second.obsId}`),
+            );
+            if (!removed) return false;
+            const refill = assessPageZeroRefillAfterAdjudication({
+              totalCountBefore: totalBeforeBulkSubmit,
+              adjudicatedCount: 2,
+              visibleRowsAfter: rows.length,
+            });
+            return refill.passed;
+          },
+          Boolean,
+          {
+            timeoutMs: 25_000,
+            intervalMs: 350,
+            description: "live removal of both bulk-adjudicated rows and Page 0 auto-refill",
+          },
+        ).then(() => true, () => false);
+
+        const [obs1State, obs2State] = await Promise.all([
+          poll(
+            () => readObservationAdjudicatedIds(first.obsId),
+            (state) => state.count >= 1 && state.ids.includes("code:9"),
+            {timeoutMs: 20_000, intervalMs: 500, description: `ConSys code:9 persistence on ${first.obsId}`},
+          ).catch(() => readObservationAdjudicatedIds(first.obsId)),
+          poll(
+            () => readObservationAdjudicatedIds(second.obsId),
+            (state) => state.count >= 1 && state.ids.includes("code:9"),
+            {timeoutMs: 20_000, intervalMs: 500, description: `ConSys code:9 persistence on ${second.obsId}`},
+          ).catch(() => readObservationAdjudicatedIds(second.obsId)),
+        ]);
+        const consysVerified =
+          obs1State.count >= 1 &&
+          obs1State.ids.includes("code:9") &&
+          obs2State.count >= 1 &&
+          obs2State.ids.includes("code:9");
+
+        const passed =
+          submitDisabledBeforeCode &&
+          clearSelectionVerified &&
+          uiRemovedAndRefilled &&
+          consysVerified;
+        const evidence = passed
+          ? ""
+          : await this.screenshotOnFailure(page, "bounded-bulk-adjudication-failed");
+        return {
+          passed,
+          observed:
+            `targets=${first.obsId}(#${first.occupancyCount})+${second.obsId}(#${second.occupancyCount}); ` +
+            `pagination=${paginationStatus}; disabledBeforeCode=${submitDisabledBeforeCode}; ` +
+            `clearSelection=${clearSelectionVerified}; uiRemovedAndRefilled=${uiRemovedAndRefilled}; ` +
+            `consys=${consysVerified} (${obs1State.ids.join(",")}|${obs2State.ids.join(",")})`,
+          evidence,
+        };
+      } finally {
+        page.off("request", onRequest);
+        page.off("requestfinished", onDone);
+        page.off("requestfailed", onDone);
+      }
+    });
   }
 
   private async emlAutoAdjudication(): Promise<void> {
