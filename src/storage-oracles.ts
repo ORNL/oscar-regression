@@ -1781,3 +1781,19 @@ export function parseCollectionIds(value: unknown): string[] {
     : Array.isArray(record.results) ? record.results : [];
   return parseCollectionIds(items);
 }
+
+export function assessNodeFormHttpsState(input: {
+  httpsNoticeVisible: boolean;
+  legacyCheckboxVisible: boolean;
+  legacyCheckboxChecked: boolean;
+  expectedRelease?: string;
+}): {valid: boolean; mode: "enforced-https" | "legacy-checkbox" | "invalid"} {
+  const requireEnforced = Boolean(input.expectedRelease) && isReleaseAtLeast(input.expectedRelease!, 4, 0, 4);
+  if (input.httpsNoticeVisible && !input.legacyCheckboxVisible) {
+    return {valid: true, mode: "enforced-https"};
+  }
+  if (!requireEnforced && input.legacyCheckboxVisible && input.legacyCheckboxChecked) {
+    return {valid: true, mode: "legacy-checkbox"};
+  }
+  return {valid: false, mode: "invalid"};
+}

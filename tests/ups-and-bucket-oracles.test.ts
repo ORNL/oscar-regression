@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {isReleaseAtLeast, validateUpsStatusPayload} from "../src/storage-oracles.js";
+import {assessNodeFormHttpsState, isReleaseAtLeast, validateUpsStatusPayload} from "../src/storage-oracles.js";
 
 test("isReleaseAtLeast compares semantic release versions accurately", () => {
   assert.equal(isReleaseAtLeast("4.0.4", 4, 0, 4), true);
@@ -31,4 +31,52 @@ test("validateUpsStatusPayload rejects malformed or inconsistent UPS payloads", 
   assert.equal(validateUpsStatusPayload({configured: false, status: "ONLINE"}).valid, false);
   assert.equal(validateUpsStatusPayload({configured: true, status: "ONLINE"}).valid, false);
   assert.equal(validateUpsStatusPayload({configured: true, available: true, status: "UNKNOWN"}).valid, false);
+});
+
+test("assessNodeFormHttpsState enforces HTTPS-only notice on 4.0.4+ while supporting legacy <=4.0.3 checkbox", () => {
+  assert.deepEqual(
+    assessNodeFormHttpsState({
+      httpsNoticeVisible: true,
+      legacyCheckboxVisible: false,
+      legacyCheckboxChecked: false,
+      expectedRelease: "4.0.4",
+    }),
+    {valid: true, mode: "enforced-https"},
+  );
+  assert.deepEqual(
+    assessNodeFormHttpsState({
+      httpsNoticeVisible: false,
+      legacyCheckboxVisible: true,
+      legacyCheckboxChecked: true,
+      expectedRelease: "4.0.4",
+    }),
+    {valid: false, mode: "invalid"},
+  );
+  assert.deepEqual(
+    assessNodeFormHttpsState({
+      httpsNoticeVisible: true,
+      legacyCheckboxVisible: true,
+      legacyCheckboxChecked: true,
+      expectedRelease: "4.0.4",
+    }),
+    {valid: false, mode: "invalid"},
+  );
+  assert.deepEqual(
+    assessNodeFormHttpsState({
+      httpsNoticeVisible: false,
+      legacyCheckboxVisible: true,
+      legacyCheckboxChecked: true,
+      expectedRelease: "4.0.3",
+    }),
+    {valid: true, mode: "legacy-checkbox"},
+  );
+  assert.deepEqual(
+    assessNodeFormHttpsState({
+      httpsNoticeVisible: false,
+      legacyCheckboxVisible: true,
+      legacyCheckboxChecked: false,
+      expectedRelease: "4.0.3",
+    }),
+    {valid: false, mode: "invalid"},
+  );
 });
