@@ -104,6 +104,7 @@ import {
   assessImmutableStageHealth,
   assessJpeg,
   assessMediaMetadataHealth,
+  assessNodeFormHttpsState,
   assessRetainedMediaResponse,
   assessRetentionRuntimeHealth,
   assessStoragePlatform,
@@ -2543,7 +2544,19 @@ export class RegressionScenarios {
           const tokenInput = page.getByTestId("node-federation-token-input");
           const tokenInputVisible = await tokenInput.waitFor({state: "visible", timeout: 15_000}).then(() => true, () => false);
           const portVal = await page.getByLabel(/^Port$/i).first().inputValue().catch(() => "");
-          const httpsChecked = await page.getByLabel(/Use a secure connection/i).first().isChecked().catch(() => false);
+          const httpsNoticeVisible = await page.getByTestId("https-enforcement-notice").first().isVisible().catch(() => false);
+          const legacySecureCheckbox = page.getByLabel(/Use a secure connection/i).first();
+          const legacyCheckboxVisible = await legacySecureCheckbox.isVisible().catch(() => false);
+          const legacyCheckboxChecked = legacyCheckboxVisible
+            ? await legacySecureCheckbox.isChecked().catch(() => false)
+            : false;
+          const httpsState = assessNodeFormHttpsState({
+            httpsNoticeVisible,
+            legacyCheckboxVisible,
+            legacyCheckboxChecked,
+            expectedRelease: this.config.storageExpectedRelease,
+          });
+          const httpsChecked = httpsState.valid;
 
           if (createdTokenId) {
             const delRes = await page.context().request.delete(
@@ -13459,9 +13472,12 @@ export class RegressionScenarios {
           }
           await page.getByLabel(/^Address$/i).first().fill(peerHost);
           await page.getByLabel(/^Port$/i).first().fill(peerPort);
-          const secureCheckbox = page.getByLabel(/Use a secure connection/i).first();
-          if (!(await secureCheckbox.isChecked())) {
-            await secureCheckbox.check();
+          const httpsNoticeVisible = await page.getByTestId("https-enforcement-notice").first().isVisible().catch(() => false);
+          if (!httpsNoticeVisible) {
+            const secureCheckbox = page.getByLabel(/Use a secure connection/i).first();
+            if (!(await secureCheckbox.isChecked())) {
+              await secureCheckbox.check();
+            }
           }
           await tokenInput.fill(mintedRawToken);
 
