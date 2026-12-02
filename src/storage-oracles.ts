@@ -1797,3 +1797,22 @@ export function assessNodeFormHttpsState(input: {
   }
   return {valid: false, mode: "invalid"};
 }
+
+export function selectTopOcrContainerCandidate<T extends {
+  idType: string;
+  normalizedValue: string;
+  checksumValid: boolean;
+  confidence: number;
+  readCount: number;
+}>(
+  candidates: readonly T[],
+  matchesExpected: (normalizedValue: string) => boolean,
+): T | undefined {
+  const valid = candidates.filter(
+    c => c.idType === "container" && c.checksumValid && matchesExpected(c.normalizedValue),
+  );
+  if (valid.length === 0) return undefined;
+  return [...valid].sort((a, b) =>
+    (b.confidence - a.confidence) || (b.readCount - a.readCount),
+  )[0];
+}
