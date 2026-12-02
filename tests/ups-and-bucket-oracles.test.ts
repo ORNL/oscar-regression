@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {assessNodeFormHttpsState, isReleaseAtLeast, validateUpsStatusPayload} from "../src/storage-oracles.js";
+import {
+  assessNodeFormHttpsState,
+  isReleaseAtLeast,
+  selectTopOcrContainerCandidate,
+  validateUpsStatusPayload,
+} from "../src/storage-oracles.js";
 
 test("isReleaseAtLeast compares semantic release versions accurately", () => {
   assert.equal(isReleaseAtLeast("4.0.4", 4, 0, 4), true);
@@ -79,4 +84,23 @@ test("assessNodeFormHttpsState enforces HTTPS-only notice on 4.0.4+ while suppor
     }),
     {valid: false, mode: "invalid"},
   );
+});
+
+test("selectTopOcrContainerCandidate prefers highest-confidence and highest-readCount checksum-valid container", () => {
+  const candidates = [
+    {idType: "plate", normalizedValue: "EPT12", checksumValid: false, confidence: 0.99, readCount: 5},
+    {idType: "container", normalizedValue: "TLLU8185437", checksumValid: true, confidence: 0.82, readCount: 2},
+    {idType: "container", normalizedValue: "CMAU0803861", checksumValid: true, confidence: 0.94, readCount: 4},
+    {idType: "container", normalizedValue: "BAD00000000", checksumValid: false, confidence: 0.99, readCount: 10},
+  ];
+  const top = selectTopOcrContainerCandidate(candidates, v => v === "TLLU8185437" || v === "CMAU0803861");
+  assert.equal(top?.normalizedValue, "CMAU0803861");
+  const tie = selectTopOcrContainerCandidate(
+    [
+      {idType: "container", normalizedValue: "TLLU8185437", checksumValid: true, confidence: 0.91, readCount: 1},
+      {idType: "container", normalizedValue: "CMAU0803861", checksumValid: true, confidence: 0.91, readCount: 3},
+    ],
+    () => true,
+  );
+  assert.equal(tie?.normalizedValue, "CMAU0803861");
 });
