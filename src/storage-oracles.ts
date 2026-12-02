@@ -1568,6 +1568,55 @@ export function isOsc40PlusRelease(release: string): boolean {
   return /^4\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(release.trim());
 }
 
+export function isReleaseAtLeast(release: string, minMajor: number, minMinor: number, minPatch: number): boolean {
+  const m = release.trim().match(/^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
+export const VALID_UPS_STATUS_CODES = new Set([
+  "UNCONFIGURED",
+  "ONLINE",
+  "ON_BATTERY",
+  "LOW_BATTERY",
+  "SHUTTING_DOWN",
+  "COMMS_LOST",
+  "STALE",
+]);
+
+export interface UpsStatusPayloadCheck {
+  valid: boolean;
+  configured: boolean;
+  status: string;
+  reason?: string;
+}
+
+export function validateUpsStatusPayload(value: unknown): UpsStatusPayloadCheck {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {valid: false, configured: false, status: "INVALID", reason: "payload is not a JSON object"};
+  }
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.configured !== "boolean") {
+    return {valid: false, configured: false, status: "INVALID", reason: "missing boolean configured field"};
+  }
+  const status = typeof obj.status === "string" ? obj.status : "";
+  if (!VALID_UPS_STATUS_CODES.has(status)) {
+    return {valid: false, configured: obj.configured, status: status || "MISSING", reason: `unexpected status '${status}'`};
+  }
+  if (!obj.configured && status !== "UNCONFIGURED") {
+    return {valid: false, configured: false, status, reason: `configured=false must report UNCONFIGURED (got '${status}')`};
+  }
+  if (obj.configured && typeof obj.available !== "boolean") {
+    return {valid: false, configured: true, status, reason: "missing boolean available field"};
+  }
+  return {valid: true, configured: obj.configured, status};
+}
+
 export interface Foundation40HealthProbe {
   pgMajorVersion: number;
   pgDataDir: string;

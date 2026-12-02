@@ -432,7 +432,7 @@ public final class EventAndBucketsGenerator {
                                         double lat = 35.880 + (l % 10) * 0.001;
                                         double lon = -84.160 + (l / 10) * 0.002;
                                         String locJson = String.format(Locale.ROOT,
-                                                "{\"samplingTime\":\"%s\",\"location\":{\"lat\":%.5f,\"lon\":%.5f,\"alt\":260.0}}",
+                                                "{\"time\":\"%s\",\"location\":{\"lat\":%.5f,\"lon\":%.5f,\"alt\":260.0}}",
                                                 pc.end(), lat, lon);
                                         mutableObsLines.add(mutId + "\t" + locDs + "\t\\N\t" + formatPgTs(pc.end()) + "\t" + formatPgTs(pc.end()) + "\t" + CatalogMetadata.pgCopyEscape(locJson) + "\t\\N");
                                     }

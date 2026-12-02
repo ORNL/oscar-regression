@@ -210,18 +210,54 @@ async function main() {
     rFault.res.ok && Number(faultBody.count || 0) > 50 && rFault.ms < 3000, rFault.ms,
     `HTTP ${rFault.res.status}, count=${faultBody.count}`);
 
-  // 8. Support Bundle Generation & 12,000-file reports/ Bucket Listing at Year-10 Scale
+  // 8. Support Bundle Generation & Bounded 12,000-file reports/ Bucket Listing at Year-10 Scale
   const rSb = await apiFetch("/sensorhub/buckets/reports/support-bundle?tailLines=200", { headers: { Accept: "application/zip" } });
   const sbBuf = Buffer.from(await rSb.res.arrayBuffer());
-  record("SupportBundleHandler download at Year-10 scale",
-    rSb.res.ok && sbBuf.length > 2000 && rSb.ms < 30000, rSb.ms,
-    `HTTP ${rSb.res.status}, bytes=${sbBuf.length}`);
+  const sbHasUpsEntry = sbBuf.includes(Buffer.from("backend/ups-status.json"));
+  record("SupportBundleHandler download at Year-10 scale (with backend/ups-status.json)",
+    rSb.res.ok && sbBuf.length > 2000 && rSb.ms < 30000 && sbHasUpsEntry, rSb.ms,
+    `HTTP ${rSb.res.status}, bytes=${sbBuf.length}, hasUpsEntry=${sbHasUpsEntry}`);
 
-  const rRep = await apiFetch("/sensorhub/buckets/reports");
-  const repBody = rRep.res.ok ? await safeJson(rRep.res) : [];
-  record("Year-10 reports/ bucket listing (12,000 files)",
-    rRep.res.ok && Array.isArray(repBody) && repBody.length >= 10000, rRep.ms,
-    `HTTP ${rRep.res.status}, entries=${Array.isArray(repBody) ? repBody.length : 0}`);
+  const rRepDefault = await apiFetch("/sensorhub/buckets/reports");
+  const repDefaultBody = rRepDefault.res.ok ? await safeJson(rRepDefault.res) : [];
+  const repTrunc = rRepDefault.res.headers.get("x-oscar-truncated");
+  const repCursor = rRepDefault.res.headers.get("x-oscar-next-cursor");
+  const repLimit = rRepDefault.res.headers.get("x-oscar-limit");
+  let page2Ok = false;
+  let page2Len = 0;
+  let page2Ms = 0;
+  if (repCursor) {
+    const rPage2 = await apiFetch(`/sensorhub/buckets/reports?limit=500&cursor=${encodeURIComponent(repCursor)}`);
+    const page2Body = rPage2.res.ok ? await safeJson(rPage2.res) : [];
+    page2Ok = rPage2.res.ok && Array.isArray(page2Body) && page2Body.length === 500 &&
+      page2Body[0] !== repDefaultBody[0];
+    page2Len = Array.isArray(page2Body) ? page2Body.length : 0;
+    page2Ms = rPage2.ms;
+  }
+  record("Year-10 reports/ bounded cursor pagination (12,000 files)",
+    rRepDefault.res.ok && Array.isArray(repDefaultBody) && repDefaultBody.length === 1000 &&
+      repTrunc === "true" && Boolean(repCursor) && page2Ok,
+    rRepDefault.ms + page2Ms,
+    `HTTP ${rRepDefault.res.status}, page1=${Array.isArray(repDefaultBody) ? repDefaultBody.length : 0}, limit=${repLimit}, truncated=${repTrunc}, page2=${page2Len}`);
+
+  const rRepLarge = await apiFetch("/sensorhub/buckets/reports?limit=10000");
+  const repLargeBody = rRepLarge.res.ok ? await safeJson(rRepLarge.res) : [];
+  record("Year-10 reports/ explicit ?limit=10000 listing",
+    rRepLarge.res.ok && Array.isArray(repLargeBody) && repLargeBody.length === 10000, rRepLarge.ms,
+    `HTTP ${rRepLarge.res.status}, entries=${Array.isArray(repLargeBody) ? repLargeBody.length : 0}`);
+
+  // 8a. High-cardinality internal buckets (videos/dailyfiles) must fail fast without ?prefix= and succeed bounded with ?prefix=
+  const rVidUnscoped = await apiFetch("/sensorhub/buckets/videos/");
+  const rDfUnscoped = await apiFetch("/sensorhub/buckets/dailyfiles");
+  const rVidScoped = await apiFetch("/sensorhub/buckets/videos/?prefix=retained-media/v1/events/&limit=25");
+  const vidScopedBody = rVidScoped.res.ok ? await safeJson(rVidScoped.res) : [];
+  record("High-cardinality internal bucket guard (videos/dailyfiles unscoped 400 + prefix-scoped 200)",
+    rVidUnscoped.res.status === 400 && rDfUnscoped.res.status === 400 &&
+      rVidUnscoped.ms < 1000 && rDfUnscoped.ms < 1000 &&
+      rVidScoped.res.ok && Array.isArray(vidScopedBody) && vidScopedBody.length > 0 && vidScopedBody.length <= 25 &&
+      rVidScoped.ms < 2000,
+    rVidUnscoped.ms + rDfUnscoped.ms + rVidScoped.ms,
+    `videos=${rVidUnscoped.res.status} (${rVidUnscoped.ms.toFixed(0)}ms), dailyfiles=${rDfUnscoped.res.status} (${rDfUnscoped.ms.toFixed(0)}ms), scoped=${rVidScoped.res.status} (n=${Array.isArray(vidScopedBody) ? vidScopedBody.length : 0}, ${rVidScoped.ms.toFixed(0)}ms)`);
 
   // 8b. Active Year-10 unresolved PMT drift on Lane 09 (same-season YoY: 2025-11-25 baseline vs 2026-11-25 drifting)
   const lane09G = findDs(9, "gammaCounts");
@@ -252,7 +288,7 @@ async function main() {
       `Y6 baseline (H1 2022)=${cPre} alarms -> Y7 X-ray shine (H1 2023)=${cXray} alarms`);
   }
 
-  // 8d. Mobile RS-350 WGS-84 GPS patrol query (day-scoped spatial CQL filter; multi-year wide RAW_TELEMETRY scan is a tracked Year-10 gap)
+  // 8d. Mobile RS-350 WGS-84 GPS patrol queries: day-scoped + 6-year wide datastream CQL + 6-year unscoped ?bbox=
   const rs350Loc = items.find((d) => d.outputName === "location" && (d["system@link"]?.uid || "").includes("rs350"));
   if (rs350Loc) {
     const gpsFilter = encodeURIComponent("lat >= 35.85 AND lat <= 35.92 AND lon >= -84.20 AND lon <= -84.10");
@@ -261,7 +297,34 @@ async function main() {
     record("Year 9 Mobile RS-350 WGS-84 GPS patrol query (2025-07-15)",
       rMob.res.ok && (mobBody.items || []).length > 0, rMob.ms,
       `HTTP ${rMob.res.status}, items=${(mobBody.items || []).length}`);
+
+    const rMobWide = await apiFetch(`/sensorhub/api/datastreams/${rs350Loc.id}/observations?phenomenonTime=2021-01-01T00:00:00Z/2026-12-02T00:00:00Z&filter=${gpsFilter}&limit=20&f=json`);
+    const mobWideBody = rMobWide.res.ok ? await safeJson(rMobWide.res) : {};
+    record("6-year wide RAW_TELEMETRY RS-350 GPS CQL query (limit=20)",
+      rMobWide.res.ok && (mobWideBody.items || []).length > 0 && rMobWide.ms < 5000, rMobWide.ms,
+      `HTTP ${rMobWide.res.status}, items=${(mobWideBody.items || []).length}`);
+
+    const rBboxWide = await apiFetch("/sensorhub/api/observations?phenomenonTime=2021-01-01T00:00:00Z/2026-12-02T00:00:00Z&bbox=-84.20,35.85,-84.10,35.92&limit=20&f=json");
+    const bboxWideBody = rBboxWide.res.ok ? await safeJson(rBboxWide.res) : {};
+    record("6-year wide unscoped ?bbox= spatial observation query (limit=20)",
+      rBboxWide.res.ok && (bboxWideBody.items || []).length > 0 && rBboxWide.ms < 5000, rBboxWide.ms,
+      `HTTP ${rBboxWide.res.status}, items=${(bboxWideBody.items || []).length}`);
   }
+
+  // 8e. Native UPS Diagnostics API check
+  const rUps = await apiFetch("/sensorhub/oscar/diagnostics/ups-status");
+  const upsBody = rUps.res.ok ? await safeJson(rUps.res) : {};
+  const upsCache = (rUps.res.headers.get("cache-control") || "").toLowerCase();
+  const expectedUpsStatus = process.env.EXPECT_UPS_STATUS || "";
+  const validStatuses = new Set(["UNCONFIGURED", "ONLINE", "ON_BATTERY", "LOW_BATTERY", "SHUTTING_DOWN", "COMMS_LOST", "STALE"]);
+  const upsOk = rUps.res.ok &&
+    upsCache.includes("no-store") &&
+    typeof upsBody.configured === "boolean" &&
+    validStatuses.has(upsBody.status) &&
+    (!expectedUpsStatus || upsBody.status === expectedUpsStatus);
+  record("Native UPS diagnostics API (/sensorhub/oscar/diagnostics/ups-status)",
+    upsOk, rUps.ms,
+    `HTTP ${rUps.res.status}, configured=${upsBody.configured}, status=${upsBody.status}, cache=${upsCache}`);
 
   // 9. Optional 12,000-file Cargo UFF SMBv3 Indexing, Fuzzy ±1 Search & 16-bit Radiograph Streaming
   if (UFF_SMB_HOST && UFF_SMB_PASS) {
@@ -282,29 +345,28 @@ async function main() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cfgPayload),
     });
-    record("Cargo UFF SMBv3 config save (12k-file share)", rCfg.res.ok, rCfg.ms, `HTTP ${rCfg.res.status}`);
+    const cfgBody = rCfg.res.ok ? await safeJson(rCfg.res) : {};
+    record("Cargo UFF SMBv3 async config save (12k-file share, <3s non-blocking)",
+      rCfg.res.ok && rCfg.ms < 3000, rCfg.ms,
+      `HTTP ${rCfg.res.status}, indexing=${cfgBody.indexing ?? cfgBody.refreshInProgress ?? "?"}`);
 
     const tIdx0 = performance.now();
-    const rIdx = await apiFetch("/sensorhub/oscar/extensions/uff/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "refresh" }),
-    });
-    // Poll /uff/active until indexing finishes (max 180s)
+    // Poll /uff/active until async indexing finishes (max 180s)
     let activeInfo = {};
     for (let p = 0; p < 90; p++) {
       const rAct = await apiFetch("/sensorhub/oscar/extensions/uff/active");
       if (rAct.res.ok) {
         activeInfo = await safeJson(rAct.res);
-        if (!activeInfo.indexing && Number(activeInfo.indexedCount || activeInfo.indexCount || 0) > 0) break;
+        const countNow = Number(activeInfo.indexedCount ?? activeInfo.indexCount ?? 0);
+        if (!activeInfo.indexing && countNow >= 12000) break;
       }
       await new Promise((r) => setTimeout(r, 2000));
     }
     const idxMs = performance.now() - tIdx0;
     const idxCount = Number(activeInfo.indexedCount ?? activeInfo.indexCount ?? activeInfo.totalIndexed ?? 0);
-    record("Cargo UFF 12,000-file SMBv3 cold Tail-Seek index",
-      rIdx.res.ok && idxCount >= 5000, idxMs,
-      `HTTP ${rIdx.res.status}, indexed=${idxCount}, info=${JSON.stringify(activeInfo).slice(0, 180)}`);
+    record("Cargo UFF 12,000-file SMBv3 full newest-first index (zero silent 10k truncation)",
+      idxCount >= 12000 && activeInfo.truncated === false, idxMs,
+      `indexed=${idxCount}, truncated=${activeInfo.truncated}, discoveredTotal=${activeInfo.discoveredTotal}, maxIndexedFiles=${activeInfo.maxIndexedFiles}`);
 
     const rSearch = await apiFetch("/sensorhub/oscar/extensions/uff/search?vehicleId=EGHU3972694&fuzzy=true&limit=25");
     const sBody = rSearch.res.ok ? await safeJson(rSearch.res) : {};
