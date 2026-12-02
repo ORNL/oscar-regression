@@ -32,3 +32,6 @@ spectroscopic-files/*
 *.n42
 *.n42.xml
 *.spc
+
+__pycache__/
+*.pyc

@@ -1,0 +1,152 @@
+name: oscar-10yr
+
+services:
+  postgres:
+    image: oscar-postgis:${OSCAR_VERSION:-4.0.4}
+    restart: unless-stopped
+    user: postgres
+    shm_size: 256m
+    mem_limit: 2g
+    networks:
+      - database
+    secrets:
+      - source: postgres_bootstrap_password
+        target: postgres_bootstrap_password
+      - source: oscar_db_password
+        target: oscar_db_password
+    environment:
+      POSTGRES_DB: gis
+      POSTGRES_USER: oscar_bootstrap
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_bootstrap_password
+      OSCAR_DB_PASSWORD_FILE: /run/secrets/oscar_db_password
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=64
+      - -c
+      - io_method=worker
+      - -c
+      - io_max_workers=6
+      - -c
+      - io_combine_limit=256kB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=lz4
+      - -c
+      - archive_mode=off
+      - -c
+      - track_io_timing=on
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+    volumes:
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@postgres:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:15432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --host=127.0.0.1 --username=oscar_bootstrap --dbname=gis"]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  oscar:
+    image: oscar:${OSCAR_VERSION:-4.0.4}
+    restart: unless-stopped
+    init: true
+    mem_limit: 8g
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - frontend
+      - database
+    secrets:
+      - source: oscar_admin_password
+        target: oscar_admin_password
+      - source: oscar_db_password
+        target: oscar_db_password
+      - source: tls_certificate
+        target: tls_certificate.pem
+    environment:
+      TZ: UTC
+      INITIAL_ADMIN_PASSWORD_FILE: /run/secrets/oscar_admin_password
+      OSCAR_DB_PASSWORD_FILE: /run/secrets/oscar_db_password
+      JAVA_OPTS: "-Xms1g -Xmx6g -Xss256k -XX:ReservedCodeCacheSize=512m -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:G1PeriodicGCInterval=300000 -XX:+G1PeriodicGCInvokesConcurrent -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=35 -Dosh.config.maxBackups=25"
+    volumes:
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@oscar_state:/var/lib/oscar
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@archive:/var/lib/oscar/archive
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev
+      - /run/oscar-native:rw,exec,nosuid,nodev,size=256m,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/oscar-ready && curl --silent --show-error --output /dev/null http://127.0.0.1:8282/"]
+      start_period: 90s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  gateway:
+    image: nginx/nginx-unprivileged:1.30.8-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      oscar:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18443:8443"
+    networks:
+      - frontend
+    secrets:
+      - source: tls_certificate
+        target: tls_certificate.pem
+      - source: tls_private_key
+        target: tls_private_key.pem
+    environment:
+      OSCAR_HTTPS_PORT: "18443"
+      NGINX_ENVSUBST_FILTER: "^OSCAR_HTTPS_PORT$"
+    volumes:
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/gateway/default.conf:/etc/nginx/templates/default.conf.template:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,mode=0755,uid=101,gid=101
+      - /etc/nginx/conf.d:rw,noexec,nosuid,nodev,mode=0755,uid=101,gid=101
+
+  uff-smb:
+    image: oscar-lab-uff-samba:local
+    restart: unless-stopped
+    mem_limit: 512m
+    networks:
+      - frontend
+    volumes:
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@uff_share:/uff:ro
+      - ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/secrets/uff-smb-password.txt:/run/smb-pass:ro
+
+networks:
+  frontend:
+  database:
+    internal: true
+
+secrets:
+  oscar_admin_password:
+    file: ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/secrets/oscar-admin-password.txt
+  oscar_db_password:
+    file: ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/secrets/oscar-db-password.txt
+  postgres_bootstrap_password:
+    file: ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/secrets/postgres-bootstrap-password.txt
+  tls_certificate:
+    file: ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/tls/server.crt
+  tls_private_key:
+    file: ${OSCAR_10YR_MNT:-/mnt/oscar-10yr}/@work/tls/server.key

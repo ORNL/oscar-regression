@@ -56,3 +56,60 @@ To keep the 10-year dataset isolated from a host's primary Docker/ZFS regression
 - **Save immutable golden baseline:** `sudo ./snapshot-10yr.sh save baseline` (`< 1 s` CoW snapshots)
 - **Reset after destructive regression runs:** `sudo ./snapshot-10yr.sh restore baseline` (`< 2 s` instant rollback)
 - **Cold-cache boot test:** `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches && docker compose -f compose.ten-year.yaml up -d`
+
+## Round-2 Dataset Expansion & Full Torture Certification Harness (`v4.0.4+`)
+
+Four additional scripts extend the 10-year fixture and automate end-to-end Round-2 release certification across Expansions #1–#5 plus optional 2-node federation against a portable Btrfs fixture (`--fixture-dir` / `OSCAR_10YR_FIXTURE_DIR`, with optional `OSCAR_10YR_CONFINE_ROOT` + `OSCAR_10YR_CONFINE_PREFIX` safety confinement) and loopback endpoints (`127.0.0.1:18443` / `127.0.0.1:28443`):
+
+| Script | Scope | Key Verifications |
+| :--- | :--- | :--- |
+| `expand_round2_uff_and_adj.py` | **Expansion #1** (55k UFF + multi-MB `.n42` & secondary attachments) | Zero-copy Btrfs `FICLONE` (`ioctl 0x40049409`) of 4 KiB-aligned stored-entry ZIP prefixes (`+43,000` valid `.uff` across `2020..2026` -> **`55,000` total**, `< 4 GiB` physical Btrfs delta) from any authorized WCO UFF 2.0/3.0.0 template directory (`--templates-dir`) with `--verify-sample 100` `ZipFile.testzip()` check; `120` genuine `2–10 MiB` 2,048-channel multi-interval ANSI N42.42 spectra (`Cs-137`, `K-40`, `Ra-226`, `Th-232`, `Co-60`, `I-131`) + `250` PDF/JPEG/`.uffref.json` attachments (`10001:10001`, `0644`); `--link-pg` links `24` Year-1..Year-10 escalation drills in `oscar.cmd` and emits `round2-ground-truth.json`. |
+| `verify-round2-reports-and-ui.mjs` | **Expansion #2** (All 6 reports × 1yr/10yr × 4 formats + Playwright UI) | Exercises `RDS_SITE`, `LANE`, `EVENT`, `ADJUDICATION`, `ADJUDICATION_DETAILS`, and `VEHICLE_INCIDENT` across `1yr`/`10yr` and `PDF`/`CSV`/`JSON`/`XLSX` via ConSys `requestReport`; proves 100% CSV/JSON/XLSX row & KPI parity (zero truncation on `>10,000`-row `ADJUDICATION_DETAILS`, global 10k cap + callout in PDF, `3,652` daily rows vs `<15`-page monthly-rollup `EVENT` PDF, `spectroscopicSecondaries > 0`, multi-year `EGHU3972694`); runs full Playwright browser torture across `/login`, `/event-log`, `/event-details`, `/national-view`, `/map`, `/health`, `/report`, and `/extensions` + Cargo UFF 16-bit X-ray canvas & `.uffref.json` link with 0 console/page errors and 0 HTTP 5xx. |
+| `sim_50lane_rapiscan.py` | **Expansion #4** (Live 50-lane Rapiscan loopback traffic simulator) | Pure-Python stdlib `asyncio` TCP simulator (`python:3.14-alpine` sharing `oscar`'s loopback namespace) binding `127.0.0.1:10001..10050`, emitting authentic `SG1`–`SG3`/`SN1`–`SN2`/`TC` handshakes, 1 Hz `GB`/`NB`, staggered transits (`SP`/`GS`/`GA`/`NA`/`NS`/`GX`, ~2–3 occ/sec across 50 lanes, ~10% gamma, ~1% neutron), periodic `TT`/`TC` tampers, and clean `SIGTERM`/`SIGINT` JSON summary. |
+| `run-round2-torture.sh` | **Master Orchestrator** (Phases `1,2,3,4,5,fed`) | Enforces host volume collision guard (refuses if `oscar_oscar_state` or `oscar_postgres_data` exist), manages sparse `250 GiB` Btrfs scratch image at `/mnt/oscar-10yr-scratch` (`@release`, `@backups`, `@usb_carrier`, `@restore_*`, `@peer_*`), runs Phases 1–5 + optional 2-node federation (`oscar_fed_` token, cross-node `vehicle-search`, dedup `VEHICLE_INCIDENT`, fail-closed revocation), guarantees zero-residue `EXIT` cleanup, and writes `round2-certification-scorecard.{json,md}`. |
+| `snapshot-10yr.sh` & `compose.ten-year.yaml` | **Portable Fixture Helpers** | Reusable Btrfs `< 2 s` copy-on-write snapshot/restore helper (`save`/`restore`/`list`) and isolated loopback-only Docker Compose stack (`127.0.0.1:18443` + `127.0.0.1:15432`) for booting the 10-year fixture on any Linux host without touching host deployments. |
+
+### Example Usage
+
+```bash
+# Run full Round-2 certification suite (Phases 1, 2, 3, 4, 5, fed) against oscar:4.0.4
+sudo bash run-round2-torture.sh \
+  --all \
+  --fixture-dir /path/to/oscar-10yr-fixture \
+  --release-src /path/to/oscar/dist/release \
+  --templates-dir /path/to/authorized-wco-uff-samples \
+  --image oscar:4.0.4 \
+  --postgis-image oscar-postgis:4.0.4 \
+  --churn-minutes 40
+
+# Re-run selected phases after round2-baseline snapshot is saved
+sudo bash run-round2-torture.sh \
+  --phases 2,3,5,fed \
+  --skip-expand \
+  --fixture-dir /path/to/oscar-10yr-fixture \
+  --release-src /path/to/oscar/dist/release \
+  --image oscar:4.0.4 \
+  --postgis-image oscar-postgis:4.0.4
+
+# Standalone Reports + Playwright UI suite against a running loopback 10-year stack
+NODE_OPTIONS="--max-old-space-size=4096" OSCAR_PASSWORD="<admin-password>" \
+  node verify-round2-reports-and-ui.mjs \
+    --base-url https://127.0.0.1:18443 \
+    --part all \
+    --report-json /mnt/oscar-10yr/@work/round2-phase2-scorecard.json
+```
+
+## Mandatory Maintenance Checklist for New OSCAR Features & Releases
+
+Whenever OSCAR introduces a new feature, schema change, operational workflow, or storage format, contributors and release engineers **must** update this seeder and refresh the golden 10-year Btrfs dataset before release sign-off so 10-year scale certification never drifts behind the live product:
+
+1. **PostgreSQL & Parquet Archive Schema Changes (`osh-addons`):**
+   - Update `OscarTenYearSeeder`, `PostgresLoaderAndChurn`, `EventAndBucketsGenerator`, `TelemetryGenerator`, and `SeederArchiveBridge` to populate any new tables, columns, triggers, indexes, archive profiles, or sidecar metadata across Years 1–10 (including backward-compatible Year-1 legacy slices).
+2. **New Datastreams, Controlstreams, Sensors, or Command Result Payloads (`osh-oakridge-modules`):**
+   - Emit authentic multi-year historical and recent observations, command inputs, and `commandstatus.result` JSON matching exact production field order and parent/root system relationships (`parentid = 0` for standalone mobile systems), including realistic hardware faults and electronics drift.
+3. **New Filesystem Buckets, Extensions, Sidecars, or Host Config (`osh-oakridge-modules`, `oscar`):**
+   - Seed Year-1..Year-10 bucket files matching production directory hierarchies, runtime ownership (`10001:10001`), and permissions (`0600`/`0700` for secrets/config, distinct `nlink = 1` Btrfs `copy_file_range`/`FICLONE` reflinks — **never** POSIX hardlinks `Files.createLink`, which fail `validate-storage-archive.sh`).
+4. **New Reports, Viewer Pages, Filters, Banners, or Operational Scripts (`oscar-viewer`, `oscar`):**
+   - Extend `verify-ten-year-torture.mjs`, `verify-round2-reports-and-ui.mjs`, and `run-round2-torture.sh` with scale latency, truncation/cap-transparency, backup/restore, UPS, or federation assertions covering the new feature.
+5. **Refresh the Golden Portable Btrfs Snapshot:**
+   - Re-seed or migrate the golden 10-year fixture, verify `0` hardlinks and full Round-2 pass, save a fresh read-only Btrfs baseline via `sudo ./snapshot-10yr.sh save <baseline-name>`, and update any portable SSD mirrors with extent-preserving copy (`FIEMAP + FICLONERANGE`).
