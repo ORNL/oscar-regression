@@ -404,22 +404,8 @@ public final class EventAndBucketsGenerator {
                     }
                     double dayFraction = (winEndSec - winStartSec) / 86400.0;
 
-                    // Daily siteStatistics summary row
-                    if (meta.siteStatsStreamId > 0 && !task.isOverlappingBackfill() && (task.partIndex() == 0 || task.profile().equals("MONTHLY_EVENTS") || task.profile().equals("DAILY_EVENTS"))) {
-                        Instant statTs = Instant.ofEpochSecond(winEndSec - 1);
-                        long sid = nextId++;
-                        String statJson = String.format(Locale.ROOT,
-                                "{\"samplingTime\":\"%s\",\"totalOccupancies\":%d,\"gammaAlarms\":%d,\"neutronAlarms\":%d,\"activeLanes\":%d}",
-                                statTs, activeLanes * 62, activeLanes * 4, Math.max(1, activeLanes / 10), activeLanes);
-                        appendRow(app, projectedV2, sid, meta.siteStatsStreamId, null, statTs, statTs, statJson,
-                                task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
-                                latestByStream, genId, meta);
-                        minId = Math.min(minId, sid);
-                        maxId = Math.max(maxId, sid);
-                        rowCount++;
-                        if (minResTime == null || statTs.isBefore(minResTime)) minResTime = statTs;
-                        if (maxResTime == null || statTs.isAfter(maxResTime)) maxResTime = statTs;
-                    }
+                    // Leave siteStatistics for live StatisticsOutput to compute exact allTime/monthly/weekly/daily
+                    // observations matching RADHelper.createSiteStatistics() on startup.
 
                     // Power-cut Sensor Location restart rows in ONLY oscar.obs (if power cut occurred today)
                     if (!task.isOverlappingBackfill()) {
@@ -669,10 +655,14 @@ public final class EventAndBucketsGenerator {
                                             stepFeedback, stepCode, isotope, secStatus,
                                             (s == steps - 1) ? filePaths : List.of(),
                                             occObsIdStr, containerNum);
+                                    String resultJson = buildAdjudicationResultJson(
+                                            sender, stepFeedback, stepCode, isotope, secStatus,
+                                            (s == steps - 1) ? filePaths : List.of(),
+                                            occObsIdStr, containerNum);
                                     cmdRows.add(cid + "\t" + adjCmdDs + "\t" + sender + "\t" + (foiId == null ? "\\N" : foiId)
                                             + "\t" + formatPgTs(issueTs) + "\t\\N\t\\N\t" + CatalogMetadata.pgCopyEscape(paramsJson));
                                     cmdStatusRows.add(csid + "\t" + cid + "\t100\t" + formatPgTs(issueTs.plusSeconds(1))
-                                            + "\tCOMPLETED\t\\N\t\\N\t\\N");
+                                            + "\tCOMPLETED\t\\N\t\\N\t" + CatalogMetadata.pgCopyEscape(resultJson));
                                     totalAdjudications.incrementAndGet();
                                 }
                                 adjIds.add("code:" + adjCode);
@@ -756,14 +746,22 @@ public final class EventAndBucketsGenerator {
                                 groundTruthEvents.add(rec);
                             }
 
-                            // Companion emlAnalysis row (Years 3-10)
+                            // Companion emlAnalysis row (Years 3-10) matching EMLAnalysisOutput SWE DataRecord schema
                             if (ocrOn && emlDs != null && rng.nextDouble() < 0.70) {
                                 long emlId = nextId++;
-                                String emlResult = (gammaAlarm && !xrayShine && !isCalibration && rng.nextDouble() < 0.4) ? "ALARM" : "RELEASE";
+                                String emlResult = (gammaAlarm && !xrayShine && !isCalibration && rng.nextDouble() < 0.4) ? "INVESTIGATE" : "RELEASE";
+                                double relProb = gammaAlarm ? 0.35 : 0.995;
+                                double invProb = 1.0 - relProb;
+                                String overallType = gammaAlarm ? "NORM" : "NonEmitting";
                                 String emlJson = String.format(Locale.ROOT,
-                                        "{\"result\":\"%s\",\"sources\":[],\"gammaAlert\":%s,\"sourceCount\":0,\"neutronAlert\":%s,\"vehicleClass\":1.0,\"vehicleLength\":%.2f,\"overallSourceType\":\"%s\",\"releaseProbability\":%.4f,\"samplingTime\":\"%s\"}",
-                                        emlResult, gammaAlarm, neutronAlarm, 6.5 + rng.nextDouble() * 11.5,
-                                        gammaAlarm ? "NORM" : "NonEmitting", gammaAlarm ? 0.35 : 0.995, occEnd);
+                                        "{\"result\":\"%s\",\"investigativeProbability\":%.4f,\"releaseProbability\":%.4f," +
+                                        "\"gammaAlert\":%s,\"neutronAlert\":%s,\"vehicleClass\":1.0,\"vehicleLength\":%.2f," +
+                                        "\"sourceCount\":0,\"sources\":[]," +
+                                        "\"overallSourceType\":\"%s\",\"overallClassifierUsed\":\"ERNIE-VM250\"," +
+                                        "\"overallXLocation1\":0.0,\"overallXLocation2\":0.0,\"overallYLocation\":0.0,\"overallZLocation\":0.0," +
+                                        "\"overallProbabilityNonEmitting\":%.4f,\"overallProbabilityNORM\":%.4f,\"overallProbabilityThreat\":0.0}",
+                                        emlResult, invProb, relProb, gammaAlarm, neutronAlarm, 6.5 + rng.nextDouble() * 11.5,
+                                        overallType, gammaAlarm ? 0.10 : 0.995, gammaAlarm ? 0.90 : 0.005);
                                 appendRow(app, projectedV2, emlId, emlDs, foiId, occEnd, occEnd, emlJson,
                                         task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
                                         latestByStream, genId, meta);
@@ -1117,6 +1115,26 @@ public final class EventAndBucketsGenerator {
         return CatalogMetadata.GSON.toJson(m);
     }
 
+    private static String buildAdjudicationResultJson(
+            String username, String feedback, int code, String isotope, String secStatus,
+            List<String> filePaths, String occObsIdStr, String containerNum) {
+        Map<String, Object> rec = new LinkedHashMap<>();
+        rec.put("username", (username == null || username.isEmpty()) ? "Unknown" : username);
+        rec.put("feedback", feedback == null ? "" : feedback);
+        rec.put("adjudicationCode", code);
+        List<String> iso = (isotope == null) ? List.of() : List.of(isotope);
+        rec.put("isotopesCount", iso.size());
+        rec.put("isotopes", iso);
+        rec.put("secondaryInspectionStatus", secStatus == null ? "NONE" : secStatus);
+        rec.put("filePathCount", filePaths.size());
+        rec.put("filePaths", filePaths);
+        rec.put("occupancyObsId", occObsIdStr == null ? "" : occObsIdStr);
+        rec.put("vehicleId", containerNum == null ? "" : containerNum);
+        Map<String, Object> wrapper = new LinkedHashMap<>();
+        wrapper.put("inlineRecords", List.of(rec));
+        return CatalogMetadata.GSON.toJson(wrapper);
+    }
+
     private static void writeUffRef(
             Path out, String uffUuid, String version, String relPath, String scannerId,
             Instant scanTs, String containerNum) throws IOException {
@@ -1366,14 +1384,15 @@ public final class EventAndBucketsGenerator {
                 StandardCharsets.UTF_8);
     }
 
-    /** Zero-copy btrfs hardlink/reflink (instant & zero extra extent bytes while preserving distinct filenames/inodes). */
+    /**
+     * Zero-copy Btrfs/XFS reflink copy via standard {@link Files#copy} (which uses Linux
+     * {@code copy_file_range(2)} on modern kernels to share extents with distinct {@code nlink=1}
+     * inodes). Never use {@code Files.createLink} (POSIX hardlinks): hardlinks emit tar type 'h'
+     * which {@code validate-storage-archive.sh} intentionally rejects.
+     */
     private static void reflinkOrCopy(Path src, Path dst) throws IOException {
         if (Files.exists(dst)) return;
-        try {
-            Files.createLink(dst, src);
-        } catch (IOException | UnsupportedOperationException e) {
-            Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
-        }
+        Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private static String formatPgTs(Instant ts) {
