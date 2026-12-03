@@ -35,3 +35,4 @@ spectroscopic-files/*
 
 __pycache__/
 *.pyc
+tools/ten-year-seeder/.enrich-build/

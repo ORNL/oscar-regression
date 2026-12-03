@@ -33,7 +33,38 @@ export const DIAGNOSTIC_DTC_CODES = [
   "DIAG-NET-CORRELATED-DROP",
   "DIAG-HOST-STORAGE-THERMAL",
   "DIAG-UPS-POWER-QUALITY",
+  "DIAG-CONFIG-OR-REBOOT",
 ] as const;
+
+export const VALID_BACKFILL_STATES = [
+  "IDLE",
+  "RUNNING",
+  "PAUSED",
+  "COMPLETED",
+  "FAILED",
+  "DISABLED",
+] as const;
+
+export type BackfillState = (typeof VALID_BACKFILL_STATES)[number];
+export type BackfillControlAction = "start" | "pause" | "resume" | "rebuild";
+
+export interface BackfillStatus {
+  state: BackfillState;
+  enabled: boolean;
+  newestFirst: boolean;
+  currentMonth: string | null;
+  oldestArchiveMonth: string | null;
+  newestArchiveMonth: string | null;
+  monthsCompleted: number;
+  monthsTotal: number;
+  percentComplete: number;
+  observationsScanned: number;
+  rollupsWritten: number;
+  startedAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+  lastError: string | null;
+}
 
 export const DIAGNOSTICS_ENDPOINTS = {
   subsystems: "/sensorhub/oscar/diagnostics/subsystems",
@@ -45,6 +76,7 @@ export const DIAGNOSTICS_ENDPOINTS = {
   serviceAnnotations: "/sensorhub/oscar/diagnostics/service-annotations",
   fleetExportPreview: "/sensorhub/oscar/diagnostics/fleet-export/preview",
   fleetExportDownload: "/sensorhub/oscar/diagnostics/fleet-export/download",
+  backfill: "/sensorhub/oscar/diagnostics/backfill",
 } as const;
 
 /**
@@ -93,15 +125,19 @@ export interface SubsystemDiagnosticsRbacObservation {
   unauthGetSubsystemsStatus: number;
   unauthPostAnnotationStatus: number;
   unauthPostFleetExportStatus: number;
+  unauthPostBackfillStatus?: number;
   adminPostAnnotationStatus: number;
   adminPostFleetExportStatus: number;
+  adminPostBackfillStatus?: number;
   viewerChecksExecuted: boolean;
   viewerGetSubsystemsStatus?: number;
   viewerPostAnnotationStatus?: number;
   viewerPostFleetExportStatus?: number;
+  viewerPostBackfillStatus?: number;
   operatorChecksExecuted: boolean;
   operatorPostAnnotationStatus?: number;
   operatorPostFleetExportStatus?: number;
+  operatorPostBackfillStatus?: number;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -120,6 +156,109 @@ function isNonEmptyString(value: unknown): value is string {
 
 function isIsoTimestamp(value: unknown): boolean {
   return isNonEmptyString(value) && Number.isFinite(Date.parse(value));
+}
+
+function isYearMonthString(value: unknown): boolean {
+  return typeof value === "string" && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(value);
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return isNonNegativeNumber(value) && Number.isInteger(value);
+}
+
+/** Extract a BackfillStatus record from either a direct response or a `{backfill: ...}` wrapper. */
+export function extractBackfillStatus(payload: unknown): BackfillStatus | null {
+  if (!isRecord(payload)) return null;
+  const candidate = isRecord(payload.backfill) ? payload.backfill : payload;
+  if (typeof candidate.state !== "string") return null;
+  return candidate as unknown as BackfillStatus;
+}
+
+/** Validate Historical Rollup Backfill status payload from GET /subsystems or POST /backfill. */
+export function validateBackfillStatus(payload: unknown): ContractValidationResult {
+  if (!isRecord(payload)) return {valid: false, reason: "backfill status must be an object"};
+  const status = isRecord(payload.backfill) ? payload.backfill : payload;
+
+  if (!isNonEmptyString(status.state) || !(VALID_BACKFILL_STATES as readonly string[]).includes(status.state)) {
+    return {valid: false, reason: `invalid backfill.state: ${String(status.state)}`};
+  }
+  if (typeof status.enabled !== "boolean") {
+    return {valid: false, reason: "backfill.enabled must be a boolean"};
+  }
+  if (typeof status.newestFirst !== "boolean") {
+    return {valid: false, reason: "backfill.newestFirst must be a boolean"};
+  }
+  if (!isNonNegativeInteger(status.monthsCompleted)) {
+    return {valid: false, reason: `backfill.monthsCompleted must be a non-negative integer, got ${String(status.monthsCompleted)}`};
+  }
+  if (!isNonNegativeInteger(status.monthsTotal)) {
+    return {valid: false, reason: `backfill.monthsTotal must be a non-negative integer, got ${String(status.monthsTotal)}`};
+  }
+  if (status.monthsTotal > 0 && status.monthsCompleted > status.monthsTotal) {
+    return {
+      valid: false,
+      reason: `backfill.monthsCompleted (${status.monthsCompleted}) exceeds monthsTotal (${status.monthsTotal})`,
+    };
+  }
+  if (!isNonNegativeNumber(status.percentComplete) || status.percentComplete > 100) {
+    return {valid: false, reason: `backfill.percentComplete out of range [0, 100]: ${String(status.percentComplete)}`};
+  }
+  if (!isNonNegativeNumber(status.observationsScanned)) {
+    return {valid: false, reason: "backfill.observationsScanned must be a non-negative number"};
+  }
+  if (!isNonNegativeNumber(status.rollupsWritten)) {
+    return {valid: false, reason: "backfill.rollupsWritten must be a non-negative number"};
+  }
+  for (const monthField of ["currentMonth", "oldestArchiveMonth", "newestArchiveMonth"] as const) {
+    const val = status[monthField];
+    if (val !== null && val !== undefined && !isYearMonthString(val)) {
+      return {valid: false, reason: `backfill.${monthField} must be null or YYYY-MM, got ${String(val)}`};
+    }
+  }
+  for (const tsField of ["startedAt", "updatedAt", "completedAt"] as const) {
+    const val = status[tsField];
+    if (val !== null && val !== undefined && !isIsoTimestamp(val)) {
+      return {valid: false, reason: `backfill.${tsField} must be null or ISO-8601 timestamp`};
+    }
+  }
+  if (status.lastError !== null && status.lastError !== undefined && typeof status.lastError !== "string") {
+    return {valid: false, reason: "backfill.lastError must be null or string"};
+  }
+  return {valid: true};
+}
+
+/** Return the expected /health UI data-testid rendered for a given backfill status (or null when hidden). */
+export function expectedBackfillUiTestId(
+  backfill: unknown,
+): "subsystem-health-backfill-banner" | "subsystem-health-backfill-complete" | null {
+  const status = extractBackfillStatus(backfill);
+  if (!status) return null;
+  if (status.state === "RUNNING" || status.state === "PAUSED" || status.state === "FAILED") {
+    return "subsystem-health-backfill-banner";
+  }
+  if (status.state === "COMPLETED" && status.monthsTotal > 0) {
+    return "subsystem-health-backfill-complete";
+  }
+  return null;
+}
+
+/**
+ * Choose a non-destructive admin control action sequence for POST /sensorhub/oscar/diagnostics/backfill
+ * that exercises control transitions without issuing a destructive `rebuild`.
+ */
+export function pickSafeBackfillControlSequence(initialState: BackfillState): BackfillControlAction[] {
+  switch (initialState) {
+    case "RUNNING":
+      return ["pause", "resume"];
+    case "PAUSED":
+      return ["resume", "pause"];
+    case "IDLE":
+    case "FAILED":
+    case "COMPLETED":
+      return ["start"];
+    case "DISABLED":
+      return [];
+  }
 }
 
 export function hasNoStoreCacheControl(
@@ -157,7 +296,11 @@ function validateAdvisorEntry(item: unknown, index: number): {id: string | null;
 }
 
 /** Validate GET /sensorhub/oscar/diagnostics/subsystems response against v4.1.0 schemaVersion 1. */
-export function validateSubsystemsPayload(payload: unknown): ContractValidationResult {
+export function validateSubsystemsPayload(
+  payload: unknown,
+  options?: {requireBackfill?: boolean},
+): ContractValidationResult {
+  const requireBackfill = options?.requireBackfill ?? true;
   if (!isRecord(payload)) return {valid: false, reason: "subsystems payload is not an object"};
   if (payload.schemaVersion !== 1) {
     return {valid: false, reason: `expected schemaVersion=1, got ${String(payload.schemaVersion)}`};
@@ -224,6 +367,12 @@ export function validateSubsystemsPayload(payload: unknown): ContractValidationR
   for (let i = 0; i < payload.advisors.length; i++) {
     const {error} = validateAdvisorEntry(payload.advisors[i], i);
     if (error) return {valid: false, reason: error};
+  }
+  if (payload.backfill !== undefined && payload.backfill !== null) {
+    const backfillCheck = validateBackfillStatus(payload.backfill);
+    if (!backfillCheck.valid) return backfillCheck;
+  } else if (requireBackfill) {
+    return {valid: false, reason: "backfill status missing from subsystems payload"};
   }
   return {valid: true};
 }
@@ -723,29 +872,49 @@ export function isStrictAuthDeniedStatus(status: number): boolean {
 export function assessSubsystemDiagnosticsRbac(
   obs: SubsystemDiagnosticsRbacObservation,
 ): {passed: boolean; summary: string} {
+  const unauthBackfillOk = obs.unauthPostBackfillStatus === undefined ||
+    isAuthRejectedStatus(obs.unauthPostBackfillStatus);
   const unauthOk = isAuthRejectedStatus(obs.unauthGetSubsystemsStatus) &&
     isAuthRejectedStatus(obs.unauthPostAnnotationStatus) &&
-    isAuthRejectedStatus(obs.unauthPostFleetExportStatus);
+    isAuthRejectedStatus(obs.unauthPostFleetExportStatus) &&
+    unauthBackfillOk;
+
+  const adminBackfillOk = obs.adminPostBackfillStatus === undefined ||
+    obs.adminPostBackfillStatus === 200;
   const adminOk = (obs.adminPostAnnotationStatus === 200 || obs.adminPostAnnotationStatus === 201) &&
-    obs.adminPostFleetExportStatus === 200;
+    obs.adminPostFleetExportStatus === 200 &&
+    adminBackfillOk;
+
+  const viewerBackfillOk = obs.viewerPostBackfillStatus === undefined ||
+    isStrictAuthDeniedStatus(obs.viewerPostBackfillStatus);
   const viewerOk = !obs.viewerChecksExecuted || (
     obs.viewerGetSubsystemsStatus === 200 &&
     isStrictAuthDeniedStatus(obs.viewerPostAnnotationStatus ?? 0) &&
-    isStrictAuthDeniedStatus(obs.viewerPostFleetExportStatus ?? 0)
+    isStrictAuthDeniedStatus(obs.viewerPostFleetExportStatus ?? 0) &&
+    viewerBackfillOk
   );
+
+  const operatorBackfillOk = obs.operatorPostBackfillStatus === undefined ||
+    isStrictAuthDeniedStatus(obs.operatorPostBackfillStatus);
   const operatorOk = !obs.operatorChecksExecuted || (
     (obs.operatorPostAnnotationStatus === 200 || obs.operatorPostAnnotationStatus === 201) &&
-    isStrictAuthDeniedStatus(obs.operatorPostFleetExportStatus ?? 0)
+    isStrictAuthDeniedStatus(obs.operatorPostFleetExportStatus ?? 0) &&
+    operatorBackfillOk
   );
+
   const passed = unauthOk && adminOk && viewerOk && operatorOk;
   const summary = [
-    `unauth(get=${obs.unauthGetSubsystemsStatus},ann=${obs.unauthPostAnnotationStatus},export=${obs.unauthPostFleetExportStatus})`,
-    `admin(ann=${obs.adminPostAnnotationStatus},export=${obs.adminPostFleetExportStatus})`,
+    `unauth(get=${obs.unauthGetSubsystemsStatus},ann=${obs.unauthPostAnnotationStatus},export=${obs.unauthPostFleetExportStatus}` +
+      `${obs.unauthPostBackfillStatus !== undefined ? `,backfill=${obs.unauthPostBackfillStatus}` : ""})`,
+    `admin(ann=${obs.adminPostAnnotationStatus},export=${obs.adminPostFleetExportStatus}` +
+      `${obs.adminPostBackfillStatus !== undefined ? `,backfill=${obs.adminPostBackfillStatus}` : ""})`,
     obs.viewerChecksExecuted
-      ? `viewer(get=${obs.viewerGetSubsystemsStatus},ann=${obs.viewerPostAnnotationStatus},export=${obs.viewerPostFleetExportStatus})`
+      ? `viewer(get=${obs.viewerGetSubsystemsStatus},ann=${obs.viewerPostAnnotationStatus},export=${obs.viewerPostFleetExportStatus}` +
+        `${obs.viewerPostBackfillStatus !== undefined ? `,backfill=${obs.viewerPostBackfillStatus}` : ""})`
       : "viewer=skipped(local-user-api-unavailable)",
     obs.operatorChecksExecuted
-      ? `operator(ann=${obs.operatorPostAnnotationStatus},export=${obs.operatorPostFleetExportStatus})`
+      ? `operator(ann=${obs.operatorPostAnnotationStatus},export=${obs.operatorPostFleetExportStatus}` +
+        `${obs.operatorPostBackfillStatus !== undefined ? `,backfill=${obs.operatorPostBackfillStatus}` : ""})`
       : "operator=skipped",
   ].join("; ");
   return {passed, summary};

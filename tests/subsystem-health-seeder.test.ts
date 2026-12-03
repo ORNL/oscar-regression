@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import {mkdtempSync, readdirSync, readFileSync, rmSync, statSync} from "node:fs";
+import {execFileSync} from "node:child_process";
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname, join, resolve} from "node:path";
 import test from "node:test";
+import {fileURLToPath} from "node:url";
 import {gunzipSync} from "node:zlib";
 import {
   generateTenYearSubsystemHealth,
@@ -226,5 +228,95 @@ test("10-year subsystem health seeder generates deterministic 0600 monthly shard
   } finally {
     rmSync(rootA, {recursive: true, force: true});
     rmSync(rootB, {recursive: true, force: true});
+  }
+});
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SEEDER_DIR = join(REPO_ROOT, "tools/ten-year-seeder");
+const ENRICHER_JAVA = join(SEEDER_DIR, "src/org/ornl/oscar/seeder/HealthSignalEnricher.java");
+const ENRICHER_SH = join(SEEDER_DIR, "enrich-health-signals.sh");
+
+function discoverLocalOscarLibDir(): string | null {
+  const candidates = [
+    process.env.OSCAR_LIB_DIR,
+    "/opt/oscar/lib",
+  ].filter((p): p is string => Boolean(p && existsSync(p)));
+  for (const dir of candidates) {
+    const entries = readdirSync(dir);
+    const hasDuck = entries.some((f) => f.startsWith("duckdb_jdbc") && f.endsWith(".jar"));
+    const hasPg = entries.some((f) => f.startsWith("postgresql") && f.endsWith(".jar"));
+    const hasPostgis = entries.some((f) => f.startsWith("sensorhub-datastore-postgis") && f.endsWith(".jar"));
+    if (hasDuck && hasPg && hasPostgis) return dir;
+  }
+  return null;
+}
+
+test("HealthSignalEnricher.java and enrich-health-signals.sh satisfy idempotent, reversible, and DTC contract invariants", () => {
+  assert.ok(existsSync(ENRICHER_JAVA), "HealthSignalEnricher.java must exist");
+  assert.ok(existsSync(ENRICHER_SH), "enrich-health-signals.sh must exist");
+  assert.ok((statSync(ENRICHER_SH).mode & 0o111) !== 0, "enrich-health-signals.sh must be executable");
+
+  // Shell script syntax validation
+  execFileSync("bash", ["-n", ENRICHER_SH], {stdio: "pipe"});
+
+  const javaSrc = readFileSync(ENRICHER_JAVA, "utf8");
+  const shSrc = readFileSync(ENRICHER_SH, "utf8");
+
+  // Idempotent marker, revision isolation, and safe revert contract
+  assert.ok(javaSrc.includes('MARKER_PREFIX = "oscar-10yr-health-enrich-v1:"'));
+  assert.ok(javaSrc.includes("ENRICHMENT_REVISION = 9101"));
+  assert.ok(javaSrc.includes("ID_SAFETY_HEADROOM = 10_000_000L"));
+  assert.ok(javaSrc.includes("buildRevertSqlStatements"));
+  assert.ok(javaSrc.includes("DELETE FROM oscar.oscar_archive_generation WHERE id = ANY(?)"));
+  assert.ok(javaSrc.includes("DELETE FROM oscar.oscar_archive_job WHERE id = ANY(?)"));
+
+  // Adaptive density shift + exact study-lane & site physics coverage
+  assert.ok(javaSrc.includes("computeAdaptiveShift"));
+  assert.ok(javaSrc.includes("Fault - Gamma High"));
+  assert.ok(javaSrc.includes("Fault - Neutron High"));
+  assert.ok(javaSrc.includes('\\"detectorsOnLine\\":\\"%s\\"') && javaSrc.includes('"1101"'));
+  assert.ok(javaSrc.includes('\\"speedKPH\\":142.5'));
+  assert.ok(javaSrc.includes('\\"tamperStatus\\":true'));
+  assert.ok(javaSrc.includes('\\"isConnected\\":false'));
+  assert.ok(javaSrc.includes('\\"estimatedFullRuntimeMin\\"'));
+  assert.ok(javaSrc.includes("seedHostHistoryShards"));
+  assert.ok(javaSrc.includes("rollups/host"));
+
+  // Wrapper flags & portability across Ubuntu / Staging / WSL 2
+  for (const flag of [
+    "--container",
+    "--oscar-lib",
+    "--anchor-date",
+    "--seed-host-history",
+    "--force",
+    "--revert",
+    "--self-test",
+  ]) {
+    assert.ok(shSrc.includes(flag), `enrich-health-signals.sh should support ${flag}`);
+  }
+});
+
+test("HealthSignalEnricher compiles under javac --release 21 and passes DuckDB Parquet V2 + SHA-256 self-test", (t) => {
+  const oscarLibDir = discoverLocalOscarLibDir();
+  if (!oscarLibDir) {
+    t.skip("No local OSCAR runtime lib directory (duckdb_jdbc + postgresql + postgis) available");
+    return;
+  }
+  const scratch = mkdtempSync(join(tmpdir(), "oscar-enrich-selftest-"));
+  try {
+    const out = execFileSync(
+      ENRICHER_SH,
+      ["--oscar-lib", oscarLibDir, "--self-test", join(scratch, "run")],
+      {
+        env: {...process.env, OSCAR_ENRICH_CACHE_DIR: join(scratch, "cache")},
+        encoding: "utf8",
+        timeout: 60_000,
+      },
+    );
+    assert.ok(out.includes("[SelfTest] PASS:"), `expected [SelfTest] PASS output, got:\n${out}`);
+    assert.ok(out.includes("RAW_TELEMETRY") && out.includes("RAW_EVENTS"));
+    assert.ok(out.includes("SHA-256 + DuckDB + revert verified"));
+  } finally {
+    rmSync(scratch, {recursive: true, force: true});
   }
 });

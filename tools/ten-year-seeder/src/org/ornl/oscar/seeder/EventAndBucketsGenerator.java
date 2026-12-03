@@ -447,7 +447,7 @@ public final class EventAndBucketsGenerator {
                             continue;
                         }
 
-                        // Broken / flapping tamper indicator events
+                        // Broken / flapping tamper indicator events + v4.1.0 diagnostic study tampers
                         TenYearTimeline.FaultWindow tamperFw = timeline.activeTamperFault(lane, curDate);
                         if (tamperFw != null && tamperDs != null) {
                             int flips = Math.max(1, (int) Math.round(("TAMPER_STUCK".equals(tamperFw.kind()) ? 4 : 18) * dayFraction));
@@ -466,6 +466,117 @@ public final class EventAndBucketsGenerator {
                                 rowCount++;
                                 if (minResTime == null || tTs.isBefore(minResTime)) minResTime = tTs;
                                 if (maxResTime == null || tTs.isAfter(maxResTime)) maxResTime = tTs;
+                            }
+                        }
+                        if (!task.isOverlappingBackfill() && tamperDs != null) {
+                            // Lane19 <30s chattering tamper pairs (DIAG-TAMPER-FLAP)
+                            if (timeline.isLane19DiagnosticStudyDay(lane, curDate)) {
+                                int pairs = isFinalDay ? 12 : 6;
+                                for (int k = 0; k < pairs; k++) {
+                                    Instant tOpen = curDate.atTime((k * 2) % 23, 11, (k % 4) * 10).toInstant(ZoneOffset.UTC);
+                                    if (tOpen.getEpochSecond() < winStartSec || tOpen.getEpochSecond() >= winEndSec) continue;
+                                    Instant tClose = tOpen.plusSeconds(9 + (k % 10));
+                                    for (int stIdx = 0; stIdx < 2; stIdx++) {
+                                        Instant tTs = stIdx == 0 ? tOpen : tClose;
+                                        long tid = nextId++;
+                                        appendRow(app, projectedV2, tid, tamperDs, foiId, tTs, tTs,
+                                                String.format(Locale.ROOT, "{\"samplingTime\":\"%s\",\"tamperStatus\":%s}", tTs, stIdx == 0),
+                                                task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                                latestByStream, genId, meta);
+                                        minId = Math.min(minId, tid); maxId = Math.max(maxId, tid); rowCount++;
+                                        if (minResTime == null || tTs.isBefore(minResTime)) minResTime = tTs;
+                                        if (maxResTime == null || tTs.isAfter(maxResTime)) maxResTime = tTs;
+                                    }
+                                }
+                            }
+                            // Lanes 01-05 simultaneous AC power-loss tamper onset (<=30s) on Day -3 (DIAG-POWER-LOSS-TAMPER)
+                            if (timeline.isPowerLossTamperStudyDay(lane, curDate)) {
+                                Instant onset = curDate.atTime(3, 0, 0).toInstant(ZoneOffset.UTC).plusMillis((lane - 1) * 900L);
+                                Instant clear = (lane <= 2)
+                                        ? curDate.atTime(4, 30, lane * 2).toInstant(ZoneOffset.UTC)
+                                        : curDate.atTime(4, 1, 5 + lane).toInstant(ZoneOffset.UTC);
+                                if (onset.getEpochSecond() >= winStartSec && onset.getEpochSecond() < winEndSec) {
+                                    long tid1 = nextId++;
+                                    appendRow(app, projectedV2, tid1, tamperDs, foiId, onset, onset,
+                                            "{\"samplingTime\":\"" + onset + "\",\"tamperStatus\":true}",
+                                            task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                            latestByStream, genId, meta);
+                                    minId = Math.min(minId, tid1); maxId = Math.max(maxId, tid1); rowCount++;
+                                }
+                                if (clear.getEpochSecond() >= winStartSec && clear.getEpochSecond() < winEndSec) {
+                                    long tid2 = nextId++;
+                                    appendRow(app, projectedV2, tid2, tamperDs, foiId, clear, clear,
+                                            "{\"samplingTime\":\"" + clear + "\",\"tamperStatus\":false}",
+                                            task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                            latestByStream, genId, meta);
+                                    minId = Math.min(minId, tid2); maxId = Math.max(maxId, tid2); rowCount++;
+                                }
+                            }
+                            // Lane07 pre-alignment tamper on Day -1 22:10Z
+                            if (lane == 7 && ChronoUnit.DAYS.between(curDate, TenYearTimeline.END_DATE_EXCLUSIVE) == 1) {
+                                Instant openTs = curDate.atTime(22, 10, 0).toInstant(ZoneOffset.UTC);
+                                if (openTs.getEpochSecond() >= winStartSec && openTs.getEpochSecond() < winEndSec) {
+                                    long tid1 = nextId++;
+                                    long tid2 = nextId++;
+                                    appendRow(app, projectedV2, tid1, tamperDs, foiId, openTs, openTs,
+                                            "{\"samplingTime\":\"" + openTs + "\",\"tamperStatus\":true}",
+                                            task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                            latestByStream, genId, meta);
+                                    Instant closeTs = openTs.plusSeconds(180);
+                                    appendRow(app, projectedV2, tid2, tamperDs, foiId, closeTs, closeTs,
+                                            "{\"samplingTime\":\"" + closeTs + "\",\"tamperStatus\":false}",
+                                            task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                            latestByStream, genId, meta);
+                                    minId = Math.min(minId, tid1); maxId = Math.max(maxId, tid2); rowCount += 2;
+                                }
+                            }
+                        }
+
+                        // Lane19 ghost <1s occupancies (36 on final day vs 2/d baseline) & mid-day GX reset (DIAG-OCC-SPEED-ANOMALY / DIAG-CONFIG-OR-REBOOT)
+                        if (!task.isOverlappingBackfill() && timeline.isLane19DiagnosticStudyDay(lane, curDate)) {
+                            int ghostCount = isFinalDay ? 36 : 2;
+                            double bgG19 = timeline.gammaBackground(lane, curDate, Instant.ofEpochSecond(winStartSec));
+                            double bgN19 = timeline.neutronBackground(lane, curDate);
+                            for (int g = 0; g < ghostCount; g++) {
+                                Instant gStart = curDate.atTime(6 + (g % 15), (g * 3) % 55, 5).toInstant(ZoneOffset.UTC);
+                                if (gStart.getEpochSecond() < winStartSec || gStart.getEpochSecond() >= winEndSec) continue;
+                                Instant gEnd = gStart.plusMillis(400);
+                                long gid = nextId++;
+                                String gJson = buildOccupancyJson(gStart, gEnd, bgG19 * 1.04, bgN19, false, false,
+                                        bgN19, 10 + g, List.of(), List.of(), List.of(), null);
+                                appendRow(app, projectedV2, gid, occDs, foiId, gEnd, gEnd, gJson,
+                                        task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                        latestByStream, genId, meta);
+                                minId = Math.min(minId, gid); maxId = Math.max(maxId, gid); rowCount++;
+                            }
+                            Instant resetStart = curDate.atTime(14, 5, 0).toInstant(ZoneOffset.UTC);
+                            if (resetStart.getEpochSecond() >= winStartSec && resetStart.getEpochSecond() < winEndSec) {
+                                long rid = nextId++;
+                                Instant rEnd = resetStart.plusSeconds(9);
+                                String rJson = buildOccupancyJson(resetStart, rEnd, bgG19 * 1.05, bgN19, false, false,
+                                        bgN19, 1, List.of(), List.of(), List.of(), null);
+                                appendRow(app, projectedV2, rid, occDs, foiId, rEnd, rEnd, rJson,
+                                        task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                        latestByStream, genId, meta);
+                                minId = Math.min(minId, rid); maxId = Math.max(maxId, rid); rowCount++;
+                            }
+                        }
+
+                        // Lane12 sub-threshold gamma alarms paired with suppression dips (DIAG-GAMMA-SUPPRESSION)
+                        if (!task.isOverlappingBackfill() && lane == 12 && timeline.isHealthStudyWindow(curDate)) {
+                            for (int sh : new int[]{10, 14}) {
+                                Instant sStart = curDate.atTime(sh, 16, 0).toInstant(ZoneOffset.UTC);
+                                if (sStart.getEpochSecond() < winStartSec || sStart.getEpochSecond() >= winEndSec) continue;
+                                double bg12 = timeline.gammaBackground(lane, curDate, sStart);
+                                double subMaxG = Math.round((bg12 + 2.2 * Math.sqrt(Math.max(10.0, bg12))) * 10.0) / 10.0;
+                                long sid = nextId++;
+                                Instant sEnd = sStart.plusSeconds(11);
+                                String sJson = buildOccupancyJson(sStart, sEnd, subMaxG, 2.0, true, false,
+                                        timeline.neutronBackground(lane, curDate), sh, List.of(), List.of(), List.of(), null);
+                                appendRow(app, projectedV2, sid, occDs, foiId, sEnd, sEnd, sJson,
+                                        task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, false,
+                                        latestByStream, genId, meta);
+                                minId = Math.min(minId, sid); maxId = Math.max(maxId, sid); rowCount++;
                             }
                         }
 
@@ -782,11 +893,15 @@ public final class EventAndBucketsGenerator {
                                     reflinkOrCopy(ocrCropPool.get((int) (Math.abs(ocrId) % ocrCropPool.size())), cropDir.resolve(cropName));
                                     cropRel = "ocr/crops/" + curDate + "/" + cropName;
                                 }
+                                boolean degradedLane31Ocr = timeline.isLane31DegradedCameraDay(lane, curDate) && isFinalDay;
+                                double ocrConf = degradedLane31Ocr
+                                        ? (0.50 + rng.nextDouble() * 0.14)
+                                        : (ocrObserved.equals(containerNum) ? (0.89 + rng.nextDouble() * 0.10) : (0.72 + rng.nextDouble() * 0.12));
                                 String ocrJson = String.format(Locale.ROOT,
                                         "{\"value\":\"%s\",\"idType\":\"container\",\"cameraUid\":\"%s\",\"frameTime\":\"%s\",\"readCount\":%d,\"confidence\":%.4f,\"sampleTime\":\"%s\",\"checksumValid\":%s,\"occupancyObsId\":\"%s\",\"normalizedValue\":\"%s\",\"evidenceImagePath\":\"%s\"}",
                                         ocrObserved, cam0Uid, occStart.plusSeconds(2), 1 + rng.nextInt(4),
-                                        ocrObserved.equals(containerNum) ? (0.89 + rng.nextDouble() * 0.10) : (0.72 + rng.nextDouble() * 0.12),
-                                        occEnd, ocrObserved.equals(containerNum), occObsIdStr, ocrObserved, cropRel);
+                                        ocrConf,
+                                        occEnd, !degradedLane31Ocr && ocrObserved.equals(containerNum), occObsIdStr, ocrObserved, cropRel);
                                 appendRow(app, projectedV2, ocrId, ocrDs, foiId, occEnd, occEnd, ocrJson,
                                         task.archiveVersion(), task.profile(), accByStream, eventLocators, seenStreams, true,
                                         latestByStream, genId, meta);

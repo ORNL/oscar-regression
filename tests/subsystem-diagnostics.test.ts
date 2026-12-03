@@ -7,17 +7,43 @@ import {
   buildAdversarialPrivacyAnnotation,
   countDuckDbOpenLogLines,
   DIAGNOSTIC_DTC_CODES,
+  DIAGNOSTICS_ENDPOINTS,
+  expectedBackfillUiTestId,
+  extractBackfillStatus,
   extractDuckDbOpenCounter,
   hasNoStoreCacheControl,
+  pickSafeBackfillControlSequence,
   REQUIRED_DIAGNOSTIC_ADVISOR_IDS,
   SYNTHETIC_PRIVACY_SENTINELS,
+  VALID_BACKFILL_STATES,
   validateAdvisorsPayload,
+  validateBackfillStatus,
   validateFleetExportPreviewPayload,
   validateHostTrendsPayload,
   validateLaneTrendsPayload,
   validateNationalSummaryPayload,
   validateSubsystemsPayload,
 } from "../src/subsystem-diagnostics.js";
+
+function validBackfillFixture() {
+  return {
+    state: "RUNNING" as const,
+    enabled: true,
+    newestFirst: true,
+    currentMonth: "2026-11",
+    oldestArchiveMonth: "2016-12",
+    newestArchiveMonth: "2026-12",
+    monthsCompleted: 14,
+    monthsTotal: 121,
+    percentComplete: 11.6,
+    observationsScanned: 482_100,
+    rollupsWritten: 16_800,
+    startedAt: "2026-12-03T01:55:00Z",
+    updatedAt: "2026-12-03T02:00:00Z",
+    completedAt: null,
+    lastError: null,
+  };
+}
 
 function validSubsystemsFixture() {
   return {
@@ -87,6 +113,7 @@ function validSubsystemsFixture() {
       displayName: `${advisorId} Advisor`,
       supportedFamilies: ["GENERIC"],
     })),
+    backfill: validBackfillFixture(),
   };
 }
 
@@ -128,8 +155,11 @@ function validFleetExportPreviewFixture() {
   };
 }
 
-test("subsystem diagnostics catalog includes all 18 DTC codes and all 6 modular advisors", () => {
-  assert.equal(DIAGNOSTIC_DTC_CODES.length, 18);
+test("subsystem diagnostics catalog includes all 19 DTC codes, backfill endpoint, and all 6 modular advisors", () => {
+  assert.equal(DIAGNOSTIC_DTC_CODES.length, 19);
+  assert.ok(DIAGNOSTIC_DTC_CODES.includes("DIAG-CONFIG-OR-REBOOT"));
+  assert.equal(DIAGNOSTICS_ENDPOINTS.backfill, "/sensorhub/oscar/diagnostics/backfill");
+  assert.deepEqual([...VALID_BACKFILL_STATES], ["IDLE", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "DISABLED"]);
   assert.deepEqual([...REQUIRED_DIAGNOSTIC_ADVISOR_IDS], [
     "rapiscan-rpm",
     "aspect-yantar",
@@ -142,12 +172,21 @@ test("subsystem diagnostics catalog includes all 18 DTC codes and all 6 modular 
   assert.equal(hasNoStoreCacheControl({"cache-control": "private, max-age=60"}), false);
 });
 
-test("validateSubsystemsPayload enforces v4.1.0 schemaVersion 1 and evidence-first indicator fields", () => {
+test("validateSubsystemsPayload enforces v4.1.0 schemaVersion 1, backfill status, and evidence-first indicator fields", () => {
   const valid = validSubsystemsFixture();
   assert.deepEqual(validateSubsystemsPayload(valid), {valid: true});
 
   assert.equal(validateSubsystemsPayload({...valid, schemaVersion: 2}).valid, false);
   assert.equal(validateSubsystemsPayload({...valid, generatedAt: "not-a-date"}).valid, false);
+  assert.equal(validateSubsystemsPayload({...valid, backfill: null}).valid, false);
+  assert.equal(validateSubsystemsPayload({...valid, backfill: null}, {requireBackfill: false}).valid, true);
+  assert.equal(
+    validateSubsystemsPayload({
+      ...valid,
+      backfill: {...valid.backfill, percentComplete: 105},
+    }).valid,
+    false,
+  );
   assert.equal(
     validateSubsystemsPayload({
       ...valid,
@@ -162,6 +201,46 @@ test("validateSubsystemsPayload enforces v4.1.0 schemaVersion 1 and evidence-fir
     }).valid,
     false,
   );
+});
+
+test("validateBackfillStatus, expectedBackfillUiTestId, and pickSafeBackfillControlSequence cover all backfill states", () => {
+  const running = validBackfillFixture();
+  assert.deepEqual(validateBackfillStatus(running), {valid: true});
+  assert.deepEqual(validateBackfillStatus({backfill: running}), {valid: true});
+  assert.equal(extractBackfillStatus({backfill: running})?.state, "RUNNING");
+
+  assert.equal(validateBackfillStatus({...running, state: "BOGUS"}).valid, false);
+  assert.equal(validateBackfillStatus({...running, monthsCompleted: 130, monthsTotal: 120}).valid, false);
+  assert.equal(validateBackfillStatus({...running, currentMonth: "2026/11"}).valid, false);
+  assert.equal(validateBackfillStatus({...running, observationsScanned: -1}).valid, false);
+  assert.equal(validateBackfillStatus({...running, rollupsWritten: -5}).valid, false);
+  assert.equal(validateBackfillStatus({...running, newestFirst: "yes"}).valid, false);
+
+  // UI testid mapping across all 6 states
+  assert.equal(expectedBackfillUiTestId({...running, state: "RUNNING"}), "subsystem-health-backfill-banner");
+  assert.equal(expectedBackfillUiTestId({...running, state: "PAUSED"}), "subsystem-health-backfill-banner");
+  assert.equal(expectedBackfillUiTestId({...running, state: "FAILED", lastError: "disk full"}), "subsystem-health-backfill-banner");
+  assert.equal(
+    expectedBackfillUiTestId({...running, state: "COMPLETED", monthsCompleted: 121, monthsTotal: 121, percentComplete: 100}),
+    "subsystem-health-backfill-complete",
+  );
+  assert.equal(
+    expectedBackfillUiTestId({...running, state: "COMPLETED", monthsCompleted: 0, monthsTotal: 0, percentComplete: 100}),
+    null,
+  );
+  assert.equal(expectedBackfillUiTestId({...running, state: "IDLE"}), null);
+  assert.equal(expectedBackfillUiTestId({...running, state: "DISABLED", enabled: false}), null);
+
+  // Safe non-destructive control sequence never includes "rebuild"
+  assert.deepEqual(pickSafeBackfillControlSequence("RUNNING"), ["pause", "resume"]);
+  assert.deepEqual(pickSafeBackfillControlSequence("PAUSED"), ["resume", "pause"]);
+  assert.deepEqual(pickSafeBackfillControlSequence("IDLE"), ["start"]);
+  assert.deepEqual(pickSafeBackfillControlSequence("COMPLETED"), ["start"]);
+  assert.deepEqual(pickSafeBackfillControlSequence("FAILED"), ["start"]);
+  assert.deepEqual(pickSafeBackfillControlSequence("DISABLED"), []);
+  for (const state of VALID_BACKFILL_STATES) {
+    assert.ok(!pickSafeBackfillControlSequence(state).includes("rebuild"));
+  }
 });
 
 test("validateNationalSummaryPayload, validateAdvisorsPayload, validateHostTrendsPayload, and validateLaneTrendsPayload enforce exact contracts", () => {
@@ -327,23 +406,70 @@ test("zero interactive DuckDB opens oracle passes bounded UI loads and catches c
   );
 });
 
-test("assessSubsystemDiagnosticsRbac enforces unauth/viewer/operator/admin authorization matrix", () => {
+test("assessSubsystemDiagnosticsRbac enforces unauth/viewer/operator/admin authorization matrix including backfill control", () => {
   assert.equal(
     assessSubsystemDiagnosticsRbac({
       unauthGetSubsystemsStatus: 401,
       unauthPostAnnotationStatus: 401,
       unauthPostFleetExportStatus: 401,
+      unauthPostBackfillStatus: 401,
       adminPostAnnotationStatus: 200,
       adminPostFleetExportStatus: 200,
+      adminPostBackfillStatus: 200,
       viewerChecksExecuted: true,
       viewerGetSubsystemsStatus: 200,
       viewerPostAnnotationStatus: 403,
       viewerPostFleetExportStatus: 403,
+      viewerPostBackfillStatus: 403,
       operatorChecksExecuted: true,
       operatorPostAnnotationStatus: 200,
       operatorPostFleetExportStatus: 403,
+      operatorPostBackfillStatus: 403,
     }).passed,
     true,
+  );
+
+  // Operator allowed to trigger admin-only backfill control fails RBAC
+  assert.equal(
+    assessSubsystemDiagnosticsRbac({
+      unauthGetSubsystemsStatus: 401,
+      unauthPostAnnotationStatus: 401,
+      unauthPostFleetExportStatus: 401,
+      unauthPostBackfillStatus: 401,
+      adminPostAnnotationStatus: 200,
+      adminPostFleetExportStatus: 200,
+      adminPostBackfillStatus: 200,
+      viewerChecksExecuted: true,
+      viewerGetSubsystemsStatus: 200,
+      viewerPostAnnotationStatus: 403,
+      viewerPostFleetExportStatus: 403,
+      viewerPostBackfillStatus: 403,
+      operatorChecksExecuted: true,
+      operatorPostAnnotationStatus: 200,
+      operatorPostFleetExportStatus: 403,
+      operatorPostBackfillStatus: 200,
+    }).passed,
+    false,
+  );
+
+  // Viewer allowed to trigger admin-only backfill control fails RBAC
+  assert.equal(
+    assessSubsystemDiagnosticsRbac({
+      unauthGetSubsystemsStatus: 401,
+      unauthPostAnnotationStatus: 401,
+      unauthPostFleetExportStatus: 401,
+      unauthPostBackfillStatus: 401,
+      adminPostAnnotationStatus: 200,
+      adminPostFleetExportStatus: 200,
+      adminPostBackfillStatus: 200,
+      viewerChecksExecuted: true,
+      viewerGetSubsystemsStatus: 200,
+      viewerPostAnnotationStatus: 403,
+      viewerPostFleetExportStatus: 403,
+      viewerPostBackfillStatus: 200,
+      operatorChecksExecuted: false,
+    }).passed,
+    false,
   );
 
   // Viewer allowed to write annotation fails RBAC

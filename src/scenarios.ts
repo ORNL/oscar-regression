@@ -98,9 +98,13 @@ import {
   assessZeroInteractiveDuckDbOpens,
   buildAdversarialPrivacyAnnotation,
   DIAGNOSTICS_ENDPOINTS,
+  expectedBackfillUiTestId,
+  extractBackfillStatus,
   extractDuckDbOpenCounter,
   hasNoStoreCacheControl,
+  pickSafeBackfillControlSequence,
   validateAdvisorsPayload,
+  validateBackfillStatus,
   validateFleetExportPreviewPayload,
   validateHostTrendsPayload,
   validateLaneTrendsPayload,
@@ -3931,16 +3935,20 @@ export class RegressionScenarios {
         if (matchedRow?.targetUid) resolvedLaneUid = matchedRow.targetUid;
       }
 
-      // 1. Core REST API contracts & registered modular advisors
+      // 1. Core REST API contracts, backfill status contract, & registered modular advisors
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "api-contract",
-        action: "validate v4.1.0 diagnostics REST contracts and all 6 modular advisors",
+        action: "validate v4.1.0 diagnostics REST contracts, historical backfill status, and all 6 modular advisors",
         target: "/sensorhub/oscar/diagnostics/{subsystems,national-summary,advisors,host/trends,lanes/*/trends}",
-        expected: "all 5 endpoints return HTTP 200, Cache-Control: no-store, schemaVersion: 1, valid contracts, and all 6 modular advisors",
+        expected: "all 5 endpoints return HTTP 200, Cache-Control: no-store, schemaVersion: 1, valid backfill status & contracts, and all 6 modular advisors",
       }, async () => {
         const subsCheck = validateSubsystemsPayload(probeJson);
         const subsNoStore = hasNoStoreCacheControl(probeHeaders);
+        const initialBackfill = extractBackfillStatus(probeJson);
+        const backfillSummary = initialBackfill
+          ? `${initialBackfill.state}(${initialBackfill.monthsCompleted}/${initialBackfill.monthsTotal},${initialBackfill.percentComplete}%)`
+          : "missing";
 
         const fetchJson = async (path: string) => {
           const res = await page.context().request.get(this.viewerUrl(path), {
@@ -3974,7 +3982,7 @@ export class RegressionScenarios {
         return {
           passed,
           observed: [
-            `subsystems=${probeStatus}/noStore=${subsNoStore}/valid=${subsCheck.valid}${subsCheck.reason ? `(${subsCheck.reason})` : ""}`,
+            `subsystems=${probeStatus}/noStore=${subsNoStore}/valid=${subsCheck.valid}${subsCheck.reason ? `(${subsCheck.reason})` : ""}/backfill=${backfillSummary}`,
             `national=${national.status}/noStore=${national.noStore}/valid=${nationalCheck.valid}${nationalCheck.reason ? `(${nationalCheck.reason})` : ""}`,
             `advisors=${advisors.status}/noStore=${advisors.noStore}/valid=${advisorsCheck.valid}/ids=[${advisorsCheck.advisorIds.join(",")}]${advisorsCheck.missingRequired.length ? `/missing=[${advisorsCheck.missingRequired.join(",")}]` : ""}`,
             `hostTrends=${hostTrends.status}/noStore=${hostTrends.noStore}/valid=${hostCheck.valid}${hostCheck.reason ? `(${hostCheck.reason})` : ""}`,
@@ -3983,7 +3991,7 @@ export class RegressionScenarios {
         };
       });
 
-      // 2. RBAC on write & export endpoints (unauthenticated, ephemeral viewer/operator, admin)
+      // 2. RBAC on write, export, and historical backfill control endpoints
       let adversarialSentinels: string[] = [];
       let adminPreviewPayload: unknown = null;
       let adminPreviewNoStore = false;
@@ -3991,9 +3999,9 @@ export class RegressionScenarios {
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "security",
-        action: "enforce RBAC on subsystem diagnostics write and fleet export endpoints",
-        target: "POST /service-annotations and POST /fleet-export/preview",
-        expected: "unauthenticated and viewer requests are rejected (401/403), operator may post annotations but not export, and admin succeeds with HTTP 200 + Cache-Control: no-store",
+        action: "enforce RBAC on subsystem diagnostics write, fleet export, and historical backfill control endpoints",
+        target: "POST /service-annotations, POST /fleet-export/preview, and POST /backfill",
+        expected: "unauthenticated and viewer requests are rejected (401/403), operator may post annotations but receives 403 on export and backfill control, and admin succeeds with HTTP 200 + Cache-Control: no-store",
       }, async () => {
         const exportReqBody = {
           windowDays: 90,
@@ -4008,10 +4016,11 @@ export class RegressionScenarios {
         );
         adversarialSentinels = [...sentinels, this.config.targetHost];
 
-        const [unauthGet, unauthAnn, unauthExport] = await Promise.all([
+        const [unauthGet, unauthAnn, unauthExport, unauthBackfill] = await Promise.all([
           this.browser.unauthenticatedOscarGet(DIAGNOSTICS_ENDPOINTS.subsystems),
           this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.serviceAnnotations, canaryAnnotation),
           this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.fleetExportPreview, exportReqBody),
+          this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.backfill, {action: "pause"}),
         ]);
 
         const shortId = randomUUID().slice(0, 8);
@@ -4023,8 +4032,10 @@ export class RegressionScenarios {
         let viewerGetSubsystemsStatus: number | undefined;
         let viewerPostAnnotationStatus: number | undefined;
         let viewerPostFleetExportStatus: number | undefined;
+        let viewerPostBackfillStatus: number | undefined;
         let operatorPostAnnotationStatus: number | undefined;
         let operatorPostFleetExportStatus: number | undefined;
+        let operatorPostBackfillStatus: number | undefined;
 
         const createEphemeralUser = async (username: string, role: "viewer" | "operator"): Promise<boolean> => {
           const res = await page.context().request.post(
@@ -4077,6 +4088,13 @@ export class RegressionScenarios {
               });
               viewerPostFleetExportStatus = eRes.status();
               await eRes.dispose();
+
+              const bRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.backfill), {
+                headers: csrfHeaders,
+                data: {action: "pause"},
+              });
+              viewerPostBackfillStatus = bRes.status();
+              await bRes.dispose();
             });
           }
 
@@ -4108,6 +4126,13 @@ export class RegressionScenarios {
               });
               operatorPostFleetExportStatus = eRes.status();
               await eRes.dispose();
+
+              const bRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.backfill), {
+                headers: csrfHeaders,
+                data: {action: "pause"},
+              });
+              operatorPostBackfillStatus = bRes.status();
+              await bRes.dispose();
             });
           }
         } finally {
@@ -4115,7 +4140,8 @@ export class RegressionScenarios {
           if (operatorCreated) await deleteEphemeralUser(ephemeralOperator);
         }
 
-        // Admin writes the adversarial canary service annotation and previews fleet export
+        // Admin writes the adversarial canary service annotation, previews fleet export,
+        // and exercises safe non-destructive historical backfill control actions
         const adminAnnRes = await page.context().request.post(
           this.viewerUrl(DIAGNOSTICS_ENDPOINTS.serviceAnnotations),
           {headers: csrfHeaders, data: canaryAnnotation},
@@ -4143,24 +4169,56 @@ export class RegressionScenarios {
           : null;
         await adminExportRes.dispose();
 
+        const initialBackfill = extractBackfillStatus(probeJson);
+        const safeActions = initialBackfill
+          ? pickSafeBackfillControlSequence(initialBackfill.state)
+          : [];
+        let adminPostBackfillStatus: number | undefined;
+        let adminBackfillNoStore = true;
+        let adminBackfillValid = true;
+        const adminBackfillLog: string[] = [];
+
+        for (const action of safeActions) {
+          const bRes = await page.context().request.post(
+            this.viewerUrl(DIAGNOSTICS_ENDPOINTS.backfill),
+            {headers: csrfHeaders, data: {action}},
+          );
+          const status = bRes.status();
+          const noStore = hasNoStoreCacheControl(bRes.headers());
+          const body: unknown = status === 200 ? await bRes.json().catch(() => null) : null;
+          await bRes.dispose();
+          adminPostBackfillStatus = status;
+          adminBackfillNoStore = adminBackfillNoStore && noStore;
+          const check = status === 200 ? validateBackfillStatus(body) : {valid: false, reason: `HTTP ${status}`};
+          adminBackfillValid = adminBackfillValid && check.valid;
+          const nextState = extractBackfillStatus(body)?.state ?? "invalid";
+          adminBackfillLog.push(`${action}->${status}/${nextState}`);
+          if (status !== 200) break;
+        }
+
         const rbac = assessSubsystemDiagnosticsRbac({
           unauthGetSubsystemsStatus: unauthGet.status,
           unauthPostAnnotationStatus: unauthAnn.status,
           unauthPostFleetExportStatus: unauthExport.status,
+          unauthPostBackfillStatus: unauthBackfill.status,
           adminPostAnnotationStatus,
           adminPostFleetExportStatus,
+          ...(adminPostBackfillStatus !== undefined ? {adminPostBackfillStatus} : {}),
           viewerChecksExecuted: viewerCreated,
           ...(viewerGetSubsystemsStatus !== undefined ? {viewerGetSubsystemsStatus} : {}),
           ...(viewerPostAnnotationStatus !== undefined ? {viewerPostAnnotationStatus} : {}),
           ...(viewerPostFleetExportStatus !== undefined ? {viewerPostFleetExportStatus} : {}),
+          ...(viewerPostBackfillStatus !== undefined ? {viewerPostBackfillStatus} : {}),
           operatorChecksExecuted: operatorCreated,
           ...(operatorPostAnnotationStatus !== undefined ? {operatorPostAnnotationStatus} : {}),
           ...(operatorPostFleetExportStatus !== undefined ? {operatorPostFleetExportStatus} : {}),
+          ...(operatorPostBackfillStatus !== undefined ? {operatorPostBackfillStatus} : {}),
         });
 
         return {
-          passed: rbac.passed && adminAnnNoStore && adminPreviewNoStore,
-          observed: `${rbac.summary}; adminAnnNoStore=${adminAnnNoStore}; adminPreviewNoStore=${adminPreviewNoStore}`,
+          passed: rbac.passed && adminAnnNoStore && adminPreviewNoStore && adminBackfillNoStore && adminBackfillValid,
+          observed: `${rbac.summary}; adminAnnNoStore=${adminAnnNoStore}; adminPreviewNoStore=${adminPreviewNoStore}; ` +
+            `backfillActions=[${adminBackfillLog.join(",") || "disabled"}]; backfillNoStore=${adminBackfillNoStore}; backfillValid=${adminBackfillValid}`,
         };
       });
 
@@ -4291,6 +4349,43 @@ export class RegressionScenarios {
             .then(() => true)
             .catch(() => false);
 
+          // Verify historical backfill progress banner or quiet completion footer when active/completed
+          const liveSubsRes = await page.context().request.get(
+            this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems),
+            {headers: {Accept: "application/json"}},
+          ).catch(() => null);
+          let liveBackfill = extractBackfillStatus(probeJson);
+          if (liveSubsRes) {
+            try {
+              if (liveSubsRes.ok()) {
+                const body: unknown = await liveSubsRes.json().catch(() => null);
+                liveBackfill = extractBackfillStatus(body) ?? liveBackfill;
+              }
+            } finally {
+              await liveSubsRes.dispose();
+            }
+          }
+          const expectedBackfillTestId = expectedBackfillUiTestId(liveBackfill);
+          let backfillUiOk = true;
+          let backfillUiDetail = `state=${liveBackfill?.state ?? "none"}(expected=none)`;
+          if (expectedBackfillTestId) {
+            const bannerVisible = await page.getByTestId("subsystem-health-backfill-banner")
+              .waitFor({state: "visible", timeout: 8_000})
+              .then(() => true)
+              .catch(() => false);
+            const completeVisible = await page.getByTestId("subsystem-health-backfill-complete")
+              .waitFor({state: "visible", timeout: bannerVisible ? 500 : 8_000})
+              .then(() => true)
+              .catch(() => false);
+            if (expectedBackfillTestId === "subsystem-health-backfill-banner") {
+              // Accept immediate transition from RUNNING -> COMPLETED during render without flaking
+              backfillUiOk = bannerVisible || completeVisible;
+            } else {
+              backfillUiOk = completeVisible;
+            }
+            backfillUiDetail = `state=${liveBackfill?.state ?? "unknown"}(expected=${expectedBackfillTestId},banner=${bannerVisible},complete=${completeVisible})`;
+          }
+
           let exportDialogVisible = false;
           let checklistVisible = false;
           let previewJsonVisible = false;
@@ -4323,12 +4418,13 @@ export class RegressionScenarios {
 
           const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
           const zeroPageErrors = afterPageErrors === beforePageErrors;
-          const passed = consoleVisible && tabsVisible && matrixVisible &&
+          const passed = consoleVisible && tabsVisible && matrixVisible && backfillUiOk &&
             exportDialogVisible && checklistVisible && previewJsonVisible && previewJsonClean && zeroPageErrors;
           const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-health-console");
           return {
             passed,
             observed: `console=${consoleVisible}; tabs=${tabsVisible}; matrix=${matrixVisible}; ` +
+              `backfillUi=${backfillUiDetail}; ` +
               `exportDialog=${exportDialogVisible}; checklist=${checklistVisible}; previewJson=${previewJsonVisible}; ` +
               `previewClean=${previewJsonClean}; newPageErrors=${afterPageErrors - beforePageErrors}`,
             evidence,

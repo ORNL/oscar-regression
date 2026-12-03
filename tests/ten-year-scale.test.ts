@@ -444,6 +444,7 @@ function createMockConfig(overrides: Partial<SuiteConfig> = {}): SuiteConfig {
     trainingSandboxWorkflow: "auto",
     laneWebRelayWorkflow: "auto",
     federationWorkflow: "auto",
+    subsystemDiagnosticsWorkflow: "auto",
     storageWorkflow: "disabled",
     storageExpectedRelease: "4.0.4",
     storageBackupWorkflow: "disabled",

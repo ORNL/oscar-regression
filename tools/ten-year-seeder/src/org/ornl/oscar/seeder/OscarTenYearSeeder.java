@@ -46,6 +46,10 @@ public final class OscarTenYearSeeder {
                     stage, (System.currentTimeMillis() - t0) / 1000.0);
             return;
         }
+        if ("enrich-health".equals(stage)) {
+            HealthSignalEnricher.main(args);
+            return;
+        }
 
         TenYearTimeline timeline = new TenYearTimeline(seed);
         CatalogMetadata meta = CatalogMetadata.load(pgUrl, pgUser, pgPass);
