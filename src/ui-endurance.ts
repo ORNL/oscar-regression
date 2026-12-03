@@ -35,23 +35,30 @@ import {
   collectConSysPaginatedItems,
   deriveAlarmStatusFromResult,
   discoverTlsSpkiHashes,
+  extractAdjudicationCommandOccupancyObsId,
+  filterOperatorViewsForAdjudicateLanes,
   formatSpacedVehicleQueryVariant,
   isAlarmGridHydrationSettled,
   isBenignViewerConsoleError,
   isEventTableTransitionSettled,
+  isSameRenderedEventRow,
   isTransientRowSelectionError,
   isUnadjudicatedAlarm,
   MAX_BULK_ADJUDICATION_ROWS,
   normalizeEnduranceVehicleId,
+  parseEventTimestampMs,
   parseUiEnduranceCliArgs,
+  resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
   selectAdjudicationCandidates,
+  selectBestObservationForLaneOccupancy,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_PAGE_SIZE,
   type AlarmEventSummary,
   type ConSysPaginatedResponse,
   type CycleExecutionPlan,
+  type ObservationDisambiguators,
   type RenderedEventRow,
   type UiEnduranceCliOptions,
 } from "./ui-endurance-oracles.js";
@@ -566,6 +573,25 @@ class UiEnduranceRunner {
     }
   }
 
+  private rememberAdjudicatedObservation(
+    laneId: string,
+    occupancyCount: string,
+    observationId?: string,
+  ): void {
+    const trimmedObsId = observationId?.trim() ?? "";
+    if (trimmedObsId.length > 0) {
+      this.rememberAdjudicatedKey(`obs:${trimmedObsId}`);
+    } else if (laneId.trim() && occupancyCount.trim()) {
+      this.rememberAdjudicatedKey(`${laneId.trim()}#${occupancyCount.trim()}`);
+    }
+  }
+
+  private getAdjudicationAllowedLanes(
+    viewAllowedLanes?: ReadonlySet<string>,
+  ): ReadonlySet<string> | undefined {
+    return resolveAdjudicationLanes(viewAllowedLanes, this.options.adjudicateLanes);
+  }
+
   private rememberNotificationTag(tag: string): void {
     if (!this.seenWallboardNotificationTags.has(tag)) {
       this.uniqueNotificationTagCount += 1;
@@ -1009,6 +1035,7 @@ class UiEnduranceRunner {
     request: APIRequestContext,
     laneId: string,
     occupancyCount: string,
+    disambiguators?: ObservationDisambiguators,
   ): Promise<string> {
     let streamIds = this.catalog?.laneToStreamIds.get(laneId) ?? [];
     if (streamIds.length === 0) {
@@ -1022,26 +1049,63 @@ class UiEnduranceRunner {
     const filter = Number.isFinite(numericCount)
       ? `(gammaAlarm=true OR neutronAlarm=true) AND occupancyCount=${numericCount}`
       : "(gammaAlarm=true OR neutronAlarm=true)";
-    const params = new URLSearchParams({
-      dataStream: streamIds.join(","),
-      filter,
-      order: "desc",
-      limit: "50",
-    });
-    const res = await request.get(this.viewerUrl(`/sensorhub/api/observations?${params}`));
-    try {
-      if (!res.ok()) {
-        throw new Error(`Failed querying observations for ${laneId} (HTTP ${res.status()})`);
+
+    const fetchCandidates = async (phenomenonTime?: string): Promise<AlarmEventSummary[]> => {
+      const params = new URLSearchParams({
+        dataStream: streamIds.join(","),
+        ...(phenomenonTime ? {phenomenonTime} : {}),
+        filter,
+        order: "desc",
+        limit: "50",
+      });
+      const res = await request.get(this.viewerUrl(`/sensorhub/api/observations?${params}`));
+      try {
+        if (!res.ok()) {
+          throw new Error(`Failed querying observations for ${laneId} (HTTP ${res.status()})`);
+        }
+        const body = (await res.json()) as {items?: unknown[]};
+        return (body.items ?? [])
+          .map((raw) => this.parseObservationSummary(raw))
+          .filter((parsed): parsed is AlarmEventSummary => parsed !== null);
+      } finally {
+        await res.dispose();
       }
-      const body = (await res.json()) as {items?: unknown[]};
-      for (const raw of body.items ?? []) {
-        const parsed = this.parseObservationSummary(raw);
-        if (parsed && String(parsed.occupancyCount) === String(occupancyCount).trim()) {
-          return parsed.observationId;
+    };
+
+    const collected = new Map<string, AlarmEventSummary>();
+    const expectedMs = parseEventTimestampMs(disambiguators?.expectedStartTime);
+    if (Number.isFinite(expectedMs)) {
+      // Narrow phenomenonTime window first so multi-year rows (even with >50 newer
+      // occupancyCount collisions) resolve quickly without scanning multi-year archives.
+      // [-5m, +2h] covers extended occupancies (up to 90m) where phenomenonTime = endTime.
+      const windowStartIso = new Date(expectedMs - 5 * 60_000).toISOString();
+      const windowEndIso = new Date(expectedMs + 120 * 60_000).toISOString();
+      const windowed = await fetchCandidates(`${windowStartIso}/${windowEndIso}`);
+      for (const item of windowed) collected.set(item.observationId, item);
+      const windowedBest = selectBestObservationForLaneOccupancy({
+        candidates: [...collected.values()],
+        laneId,
+        occupancyCount,
+        ...disambiguators,
+      });
+      if (windowedBest) {
+        const bestMs = parseEventTimestampMs(windowedBest.startTime);
+        if (Number.isFinite(bestMs) && Math.abs(bestMs - expectedMs) <= 60_000) {
+          return windowedBest.observationId;
         }
       }
-    } finally {
-      await res.dispose();
+    }
+
+    const latest = await fetchCandidates();
+    for (const item of latest) collected.set(item.observationId, item);
+    const best = selectBestObservationForLaneOccupancy({
+      candidates: [...collected.values()],
+      laneId,
+      occupancyCount,
+      ...disambiguators,
+    });
+    if (best) {
+      return best.observationId;
     }
     throw new Error(`Could not resolve observationId for ${laneId} Occupancy ID ${occupancyCount}`);
   }
@@ -1159,6 +1223,16 @@ class UiEnduranceRunner {
           const occCell = row.querySelector('[data-field="occupancyCount"]');
           const statusCell = row.querySelector('[data-field="status"]');
           const startCell = row.querySelector('[data-field="startTime"]');
+          const startSpans = startCell
+            ? Array.from(startCell.querySelectorAll("span"))
+                .map((el) => (el.textContent ?? "").trim())
+                .filter(Boolean)
+            : [];
+          const startTimeText = startSpans.length === 2
+            ? (startSpans[0]!.includes(":") && !startSpans[1]!.includes(":")
+                ? `${startSpans[1]}, ${startSpans[0]}`
+                : `${startSpans[0]} ${startSpans[1]}`)
+            : (startCell?.textContent ?? "").trim();
           const idxAttr = Number(row.getAttribute("data-rowindex"));
           return {
             rowIndex: Number.isFinite(idxAttr) ? idxAttr : fallbackIdx + 10_000,
@@ -1172,7 +1246,7 @@ class UiEnduranceRunner {
               ).trim(),
               occupancyCount: (occPrimary?.textContent || occCell?.textContent || "").trim(),
               status: (statusCell?.textContent ?? "").trim(),
-              startTimeText: (startCell?.textContent ?? "").trim(),
+              startTimeText,
             },
           };
         })
@@ -2428,7 +2502,8 @@ class UiEnduranceRunner {
               pObsId.length > 0 &&
               pObsId !== observationId &&
               pLane.length > 0 &&
-              pLane !== this.config.testLaneLabel
+              pLane !== this.config.testLaneLabel &&
+              (!this.options.adjudicateLanes || this.options.adjudicateLanes.has(pLane))
             );
           });
           const batchPanel = compDialog.getByTestId("vehicle-batch-adjudication-panel");
@@ -2495,8 +2570,8 @@ class UiEnduranceRunner {
                 Boolean,
                 {timeoutMs: 30_000, intervalMs: 750, description: `linked adjudication for ${targetObsId}`},
               );
-              if (targetCount) {
-                this.rememberAdjudicatedKey(`${targetLane}#${targetCount}`);
+              if (targetObsId || targetCount) {
+                this.rememberAdjudicatedObservation(targetLane, targetCount, targetObsId);
               }
               linkedAdjTag = `linkedAdj=${targetLane}#${targetCount || targetObsId}`;
             }
@@ -2601,9 +2676,10 @@ class UiEnduranceRunner {
     const scopePath = plan.operatorViewKey
       ? `/?view=${encodeURIComponent(plan.operatorViewKey)}`
       : "/";
-    const allowedLanes = plan.operatorViewKey
+    const viewAllowedLanes = plan.operatorViewKey
       ? new Set(this.config.laneConfigOracle?.lanesByView.get(plan.operatorViewKey) ?? [])
       : undefined;
+    const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
     await this.gotoOperator(page, scopePath);
     if (plan.operatorViewKey) {
@@ -2633,7 +2709,9 @@ class UiEnduranceRunner {
               Boolean(n.eventId) &&
               Boolean(n.laneId) &&
               n.laneId !== this.config.testLaneLabel &&
-              (!allowedLanes || allowedLanes.has(n.laneId)) &&
+              (!candidateAllowedLanes || candidateAllowedLanes.has(n.laneId)) &&
+              !this.recentlyAdjudicatedKeys.has(`obs:${n.eventId}`) &&
+              !this.recentlyAdjudicatedKeys.has(n.eventId) &&
               !this.recentlyAdjudicatedKeys.has(`${n.laneId}#${n.occupancyCount}`),
           ) ?? null;
         },
@@ -2653,13 +2731,13 @@ class UiEnduranceRunner {
       );
       const rows = await this.maybeEnableNewestFirstForCandidates(page, {
         rows: initialRows,
-        ...(allowedLanes ? {allowedLanes} : {}),
+        ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
         requiredCount: 1,
       });
       const candidates = selectAdjudicationCandidates({
         rows,
         reservedLaneLabel: this.config.testLaneLabel,
-        ...(allowedLanes ? {allowedLanes} : {}),
+        ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
         recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
         count: 1,
       });
@@ -2669,6 +2747,11 @@ class UiEnduranceRunner {
         this.operatorContext.request,
         chosen.laneId,
         chosen.occupancyCount,
+        {
+          expectedStartTime: chosen.startTimeText,
+          expectedStatus: chosen.status,
+          preferUnadjudicated: true,
+        },
       );
       const fallbackTag = `alarm-notification-endurance-${plan.cycleIndex + 1}`;
       await page.evaluate(
@@ -2768,11 +2851,13 @@ class UiEnduranceRunner {
       page,
       plan,
       targetNotification.eventId,
-      allowedLanes,
+      viewAllowedLanes,
     );
 
-    this.rememberAdjudicatedKey(
-      `${targetNotification.laneId}#${targetNotification.occupancyCount}`,
+    this.rememberAdjudicatedObservation(
+      targetNotification.laneId,
+      targetNotification.occupancyCount,
+      targetNotification.eventId,
     );
 
     return {
@@ -2800,12 +2885,13 @@ class UiEnduranceRunner {
     const started = Date.now();
     const page = this.operatorPage;
     const viewKey = plan.operatorViewKey ?? REQUIRED_OPERATIONAL_VIEW_KEYS[0];
-    const allowedLanes = new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? []);
+    const viewAllowedLanes = new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? []);
+    const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
     await this.navigateAndWaitForAlarmGridHydration(
       page,
       this.viewerUrl(`/?view=${encodeURIComponent(viewKey)}`),
-      allowedLanes.size > 0 ? allowedLanes.size : undefined,
+      viewAllowedLanes.size > 0 ? viewAllowedLanes.size : undefined,
       "operator",
     );
     await this.scopedViewIndicator(page, viewKey).waitFor({
@@ -2813,7 +2899,7 @@ class UiEnduranceRunner {
     });
     const renderedCards = await poll(
       () => this.readCardLanes(page),
-      (cards) => cards.length === allowedLanes.size,
+      (cards) => cards.length === viewAllowedLanes.size,
       {timeoutMs: this.config.uiTimeoutMs, intervalMs: 300, description: `scoped ${viewKey} cards`},
     );
     const rows = await poll(
@@ -2837,13 +2923,13 @@ class UiEnduranceRunner {
 
     const candidateRows = await this.maybeEnableNewestFirstForCandidates(page, {
       rows,
-      allowedLanes,
+      ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
       requiredCount: 1,
     });
     const candidates = selectAdjudicationCandidates({
       rows: candidateRows,
       reservedLaneLabel: this.config.testLaneLabel,
-      allowedLanes,
+      ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
       count: 1,
     });
@@ -2857,6 +2943,11 @@ class UiEnduranceRunner {
       this.operatorContext.request,
       target.laneId,
       target.occupancyCount,
+      {
+        expectedStartTime: target.startTimeText,
+        expectedStatus: target.status,
+        preferUnadjudicated: true,
+      },
     );
 
     const scrollGridTop = async () => {
@@ -2879,7 +2970,7 @@ class UiEnduranceRunner {
       const freshCandidates = selectAdjudicationCandidates({
         rows: freshRows,
         reservedLaneLabel: this.config.testLaneLabel,
-        allowedLanes,
+        ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
         recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
         count: 1,
       });
@@ -2892,6 +2983,11 @@ class UiEnduranceRunner {
         this.operatorContext!.request,
         target.laneId,
         target.occupancyCount,
+        {
+          expectedStartTime: target.startTimeText,
+          expectedStatus: target.status,
+          preferUnadjudicated: true,
+        },
       );
       loc = page.locator(buildEventRowCssSelector(target.rowKey, observationId)).first();
       return loc;
@@ -2957,15 +3053,35 @@ class UiEnduranceRunner {
     await this.selectMui(page, "Adjudicate", CODE_9_LABEL);
     await this.selectMui(page, "Secondary Inspection", plan.secondaryInspection);
     await page.getByLabel("Notes").fill(plan.notes);
+
+    // Capture the authoritative occupancyObsId from QuickView's POST /controlstreams/.../commands
+    // request so ConSys verification & recentlyAdjudicatedKeys match the exact row submitted even
+    // across 10-year (laneId, occupancyCount) collisions or live alarm table shifts.
+    const submittedAdjReqPromise = page
+      .waitForRequest(
+        (req) =>
+          extractAdjudicationCommandOccupancyObsId(req.url(), req.method(), req.postData()) !== null,
+        {timeout: 20_000},
+      )
+      .catch(() => null);
     await submitBtn.click();
+    const submittedAdjReq = await submittedAdjReqPromise;
+    const submittedObsId = submittedAdjReq
+      ? extractAdjudicationCommandOccupancyObsId(
+          submittedAdjReq.url(),
+          submittedAdjReq.method(),
+          submittedAdjReq.postData(),
+        )
+      : null;
+    if (submittedObsId) {
+      observationId = submittedObsId;
+    }
 
     // Verify live row removal and Page 0 auto-refill from scoped alarmtable without reload!
     const uiRemovedLive = await poll(
       async () => {
         const currentRows = await this.readRenderedRows(page);
-        const removed = !currentRows.some(
-          (r) => r.laneId === target.laneId && r.occupancyCount === target.occupancyCount,
-        );
+        const removed = !currentRows.some((r) => isSameRenderedEventRow(r, target, observationId));
         if (!removed) return false;
         const refill = assessPageZeroRefillAfterAdjudication({
           totalCountBefore,
@@ -2982,7 +3098,7 @@ class UiEnduranceRunner {
       this.operatorContext.request,
       observationId,
     );
-    this.rememberAdjudicatedKey(`${target.laneId}#${target.occupancyCount}`);
+    this.rememberAdjudicatedObservation(target.laneId, target.occupancyCount, observationId);
 
     const passed = uiRemovedLive && consysVerified;
     return {
@@ -3010,22 +3126,23 @@ class UiEnduranceRunner {
     const started = Date.now();
     const page = this.operatorPage;
     const viewKey = plan.operatorViewKey;
-    const allowedLanes = viewKey
+    const viewAllowedLanes = viewKey
       ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
+    const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
     // Pick a fresh non-reserved unadjudicated alarm from ConSys (excluding reserved lane from
     // early tier-saturation cutoff so reserved Neutron alarms never hide non-reserved Gamma alarms)
     const topCandidates = await this.fetchTopPrioritySnapshot(
       this.operatorContext.request,
-      allowedLanes,
+      candidateAllowedLanes,
       undefined,
       this.config.testLaneLabel,
     );
     const chosenList = selectAdjudicationCandidates({
       rows: topCandidates,
       reservedLaneLabel: this.config.testLaneLabel,
-      ...(allowedLanes ? {allowedLanes} : {}),
+      ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
       count: 1,
     });
@@ -3045,9 +3162,9 @@ class UiEnduranceRunner {
     }
     await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.eventTimeoutMs});
 
-    if (viewKey && allowedLanes) {
+    if (viewKey && viewAllowedLanes) {
       const initialRows = await this.readRenderedRows(page);
-      const leaked = initialRows.filter((r) => !allowedLanes.has(r.laneId));
+      const leaked = initialRows.filter((r) => !viewAllowedLanes.has(r.laneId));
       if (leaked.length > 0) {
         throw new Error(`Scoped /event-log?view=${viewKey} leaked lanes: ${leaked.map((l) => l.laneId).join(",")}`);
       }
@@ -3124,7 +3241,7 @@ class UiEnduranceRunner {
       page,
       plan,
       target.observationId,
-      allowedLanes,
+      viewAllowedLanes,
     );
 
     // Click "Back to Filtered Events" and verify the Lane ID query restores cleanly,
@@ -3182,7 +3299,7 @@ class UiEnduranceRunner {
             const lane = String(p.laneName ?? "").trim();
             const vid = String(p.vehicleId ?? p.normalizedVehicleId ?? "").trim();
             if (normalizeEnduranceVehicleId(vid).length < 4) return false;
-            return !allowedLanes || allowedLanes.has(lane);
+            return !viewAllowedLanes || viewAllowedLanes.has(lane);
           });
           if (inScopeOcrPass) {
             searchTargetVehicleId = String(
@@ -3295,7 +3412,7 @@ class UiEnduranceRunner {
       {timeoutMs: 25_000, intervalMs: 400, description: "Event Log Adjudicated=Yes column verification"},
     ).then(() => true, () => false);
 
-    this.rememberAdjudicatedKey(`${target.laneId}#${target.occupancyCount}`);
+    this.rememberAdjudicatedObservation(target.laneId, target.occupancyCount, target.observationId);
     const passed = detailOutcome.consysVerified && verifiedAdjudicatedYes;
 
     return {
@@ -3324,11 +3441,12 @@ class UiEnduranceRunner {
     const page = this.operatorPage;
     const viewKey = plan.operatorViewKey;
     const dashPath = viewKey ? `/?view=${encodeURIComponent(viewKey)}` : "/";
-    const allowedLanes = viewKey
+    const viewAllowedLanes = viewKey
       ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
-    const expectedCardCount = allowedLanes && allowedLanes.size > 0
-      ? allowedLanes.size
+    const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
+    const expectedCardCount = viewAllowedLanes && viewAllowedLanes.size > 0
+      ? viewAllowedLanes.size
       : this.config.expectedLaneCount;
 
     await this.navigateAndWaitForAlarmGridHydration(
@@ -3412,13 +3530,13 @@ class UiEnduranceRunner {
           const initialRows = await this.readRenderedRows(page);
           const rows = await this.maybeEnableNewestFirstForCandidates(page, {
             rows: initialRows,
-            ...(allowedLanes ? {allowedLanes} : {}),
+            ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
             requiredCount: MAX_BULK_ADJUDICATION_ROWS,
           });
           return selectAdjudicationCandidates({
             rows,
             reservedLaneLabel: this.config.testLaneLabel,
-            ...(allowedLanes ? {allowedLanes} : {}),
+            ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
             recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
             count: MAX_BULK_ADJUDICATION_ROWS,
           });
@@ -3437,11 +3555,21 @@ class UiEnduranceRunner {
         this.operatorContext.request,
         first.laneId,
         first.occupancyCount,
+        {
+          expectedStartTime: first.startTimeText,
+          expectedStatus: first.status,
+          preferUnadjudicated: true,
+        },
       );
       obsId2 = await this.resolveObservationIdForLaneOccupancy(
         this.operatorContext.request,
         second.laneId,
         second.occupancyCount,
+        {
+          expectedStartTime: second.startTimeText,
+          expectedStatus: second.status,
+          preferUnadjudicated: true,
+        },
       );
 
       try {
@@ -3504,8 +3632,8 @@ class UiEnduranceRunner {
         const rows = await this.readRenderedRows(page, {includeVirtualizedPageRows: true});
         const removed = !rows.some(
           (r) =>
-            (r.laneId === first.laneId && r.occupancyCount === first.occupancyCount) ||
-            (r.laneId === second.laneId && r.occupancyCount === second.occupancyCount),
+            isSameRenderedEventRow(r, first, obsId1) ||
+            isSameRenderedEventRow(r, second, obsId2),
         );
         if (!removed) return false;
         const refill = assessPageZeroRefillAfterAdjudication({
@@ -3525,8 +3653,8 @@ class UiEnduranceRunner {
     ]);
     const consysVerified = ok1 && ok2;
 
-    this.rememberAdjudicatedKey(`${first.laneId}#${first.occupancyCount}`);
-    this.rememberAdjudicatedKey(`${second.laneId}#${second.occupancyCount}`);
+    this.rememberAdjudicatedObservation(first.laneId, first.occupancyCount, obsId1);
+    this.rememberAdjudicatedObservation(second.laneId, second.occupancyCount, obsId2);
 
     const passed = uiRemovedLive && consysVerified;
     return {
@@ -3588,6 +3716,9 @@ class UiEnduranceRunner {
         skipped: skippedCycles,
         workflowsVerified: workflowsCovered,
         reservedLaneExcluded: this.config.testLaneLabel,
+        ...(this.options.adjudicateLanes && this.options.adjudicateLanes.size > 0
+          ? {adjudicateLanesFilter: [...this.options.adjudicateLanes]}
+          : {}),
         spectroscopicCatalogDir: this.spectroscopicCatalog.directory,
         spectroscopicCatalogSampleCount: this.spectroscopicCatalog.samples.length,
         spectroscopicUploadsCompleted: this.spectroscopicUploadsCompleted,
@@ -3704,6 +3835,12 @@ class UiEnduranceRunner {
       const configuredViews = nonEmptyOracleViews.length > 0
         ? nonEmptyOracleViews
         : ["east-gate"];
+      const operatorViews = filterOperatorViewsForAdjudicateLanes({
+        configuredViews,
+        lanesByView: this.config.laneConfigOracle?.lanesByView,
+        adjudicateLanes: this.options.adjudicateLanes,
+        reservedLaneLabel: this.config.testLaneLabel,
+      });
 
       for (let cycleIndex = 0; !this.stopRequested; cycleIndex++) {
         if (this.options.maxCycles !== undefined && cycleIndex >= this.options.maxCycles) break;
@@ -3725,6 +3862,7 @@ class UiEnduranceRunner {
           cycleIndex,
           runTag: this.runId.slice(-6).toUpperCase(),
           configuredViews,
+          operatorViews,
           scopedHoldCycles: this.options.scopedHoldCycles,
           operatorRecycleCycles: this.options.operatorRecycleCycles,
         });
@@ -3902,8 +4040,8 @@ class UiEnduranceRunner {
 }
 
 async function main(): Promise<void> {
-  const options = parseUiEnduranceCliArgs(process.argv.slice(2));
   const config = loadConfig(["--profile", "smoke"]);
+  const options = parseUiEnduranceCliArgs(process.argv.slice(2));
   const runner = new UiEnduranceRunner(config, options);
 
   const onSignal = () => {

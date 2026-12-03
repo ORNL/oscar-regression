@@ -756,7 +756,7 @@ public final class EventAndBucketsGenerator {
                                 String emlJson = String.format(Locale.ROOT,
                                         "{\"result\":\"%s\",\"investigativeProbability\":%.4f,\"releaseProbability\":%.4f," +
                                         "\"gammaAlert\":%s,\"neutronAlert\":%s,\"vehicleClass\":1.0,\"vehicleLength\":%.2f," +
-                                        "\"sourceCount\":0,\"sources\":[]," +
+                                        "\"yellowLightMessage\":\"\",\"sourceCount\":0,\"sources\":[]," +
                                         "\"overallSourceType\":\"%s\",\"overallClassifierUsed\":\"ERNIE-VM250\"," +
                                         "\"overallXLocation1\":0.0,\"overallXLocation2\":0.0,\"overallYLocation\":0.0,\"overallZLocation\":0.0," +
                                         "\"overallProbabilityNonEmitting\":%.4f,\"overallProbabilityNORM\":%.4f,\"overallProbabilityThreat\":0.0}",
@@ -1203,10 +1203,13 @@ public final class EventAndBucketsGenerator {
         mf.put("cameraUid", camUid);
         mf.put("createdAt", createdAt.toString());
         mf.put("jpegQuality", 85);
-        mf.put("lifecycleState", "AVAILABLE");
+        mf.put("lifecycleState", holdActive ? "HELD" : "AVAILABLE");
         Map<String, Object> hold = new LinkedHashMap<>();
         hold.put("active", holdActive);
         hold.put("reason", holdActive ? "Active evidentiary retention hold" : "");
+        if (holdActive) {
+            hold.put("placedAt", createdAt.plusSeconds(600).toString());
+        }
         mf.put("hold", hold);
         Map<String, Object> src = new LinkedHashMap<>();
         src.put("objectKey", clipKey);
@@ -1215,7 +1218,7 @@ public final class EventAndBucketsGenerator {
         src.put("codec", "h264");
         src.put("durationMicros", 9_375_000L);
         src.put("rollbackDeleteAfter", createdAt.plus(24, ChronoUnit.HOURS).toString());
-        src.put("state", keepMp4Source ? "AVAILABLE" : "DELETED");
+        src.put("state", keepMp4Source ? "PRESERVED_FOR_ROLLBACK" : "DELETED");
         mf.put("source", src);
         mf.put("assets", assets);
         Files.writeString(dir.resolve("manifest.json"), CatalogMetadata.GSON.toJson(mf), StandardCharsets.UTF_8);

@@ -89,6 +89,12 @@ export interface SuiteConfig {
   storageArchiveTimeoutMs: number;
   storageProbeTimeoutMs: number;
   storageRestoreProbeTimeoutMs: number;
+  tenYearScaleWorkflow: CapabilityMode;
+  tenYearVehicleSearchMaxMs: number;
+  tenYearReportPollTimeoutMs: number;
+  tenYearExpectUffMin: number;
+  tenYearOfflineLaneName: string;
+  tenYearRunMultiYearReports: boolean;
   resultsRoot: string;
   scenarioFilter: Set<string>;
 }
@@ -260,6 +266,7 @@ export interface RunMetadata {
   storageEventNodeId?: string;
   reservedRpmConfigSha256?: string;
   remoteMetricsExpected: boolean;
+  tenYearScaleWorkflow?: CapabilityMode;
   restoreDrillCertification?: RestoreDrillCertification;
 }
 

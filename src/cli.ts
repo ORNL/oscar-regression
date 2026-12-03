@@ -134,6 +134,7 @@ async function main(): Promise<number> {
     ...(config.storageEventNodeId
       ? {storageEventNodeId: config.storageEventNodeId} : {}),
     remoteMetricsExpected: Boolean(config.oscarSshTarget),
+    tenYearScaleWorkflow: config.tenYearScaleWorkflow,
   });
   const emulator = new RpmEmulatorClient(config.rpmEmulatorUrl);
   const browser = new BrowserHarness(config, reporter);

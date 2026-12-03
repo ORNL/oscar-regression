@@ -236,6 +236,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
     "runtime-extensions",
     "storage-health", "storage-lifecycle",
+    "ten-year-scale",
     "storage-restore-drill",
   ]);
   const unknownScenarios = scenarioValues.filter((value) => !knownScenarios.has(value));
@@ -372,6 +373,16 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   if (retainedEventId) publicObservationId(retainedEventId, "STORAGE_RETAINED_EVENT_ID");
   if (legacyEventId) publicObservationId(legacyEventId, "STORAGE_LEGACY_EVENT_ID");
 
+  const tenYearScaleWorkflow = capabilityMode("TEN_YEAR_SCALE_WORKFLOW", "auto");
+  const tenYearVehicleSearchMaxMs = integer("TEN_YEAR_VEHICLE_SEARCH_MAX_MS", 25_000, 1_000);
+  const tenYearReportPollTimeoutMs = integer("TEN_YEAR_REPORT_POLL_TIMEOUT_MS", 320_000, 10_000);
+  const tenYearExpectUffMin = integer("TEN_YEAR_EXPECT_UFF_MIN", 0, 0);
+  const tenYearOfflineLaneName = process.env.TEN_YEAR_OFFLINE_LANE_NAME?.trim() || "Lane42";
+  if (/[\0\r\n]/.test(tenYearOfflineLaneName)) {
+    throw new Error("TEN_YEAR_OFFLINE_LANE_NAME must not contain control characters");
+  }
+  const tenYearRunMultiYearReports = boolean("TEN_YEAR_RUN_MULTI_YEAR_REPORTS", true);
+
   return {
     profile,
     oscarBaseUrl,
@@ -461,6 +472,12 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
       600_000,
       28_800_000,
     ),
+    tenYearScaleWorkflow,
+    tenYearVehicleSearchMaxMs,
+    tenYearReportPollTimeoutMs,
+    tenYearExpectUffMin,
+    tenYearOfflineLaneName,
+    tenYearRunMultiYearReports,
     resultsRoot,
     scenarioFilter: new Set(scenarioValues),
   };

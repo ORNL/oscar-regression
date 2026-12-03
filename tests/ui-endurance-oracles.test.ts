@@ -15,19 +15,27 @@ import {
   DEFAULT_OPERATOR_RECYCLE_CYCLES,
   deriveAlarmStatusFromResult,
   ENDURANCE_RECURRING_VEHICLE_IDS,
+  extractAdjudicationCommandOccupancyObsId,
   extractConSysNextPath,
+  extractDurableObservationIdFromRowKey,
+  filterOperatorViewsForAdjudicateLanes,
   formatSpacedVehicleQueryVariant,
   INCIDENT_REPORT_FORMATS,
   isAlarmGridHydrationSettled,
   isBenignViewerConsoleError,
   isEventTableTransitionSettled,
+  isSameRenderedEventRow,
   isTransientRowSelectionError,
   MAX_BULK_ADJUDICATION_ROWS,
   normalizeEnduranceVehicleId,
+  parseAdjudicateLanes,
+  parseEventTimestampMs,
   parseUiEnduranceCliArgs,
+  resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
   SECONDARY_INSPECTION_STATUSES,
   selectAdjudicationCandidates,
+  selectBestObservationForLaneOccupancy,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_WORKFLOWS,
@@ -818,8 +826,8 @@ test("full regression adjudication scenario exercises Dashboard bounded 2-row bu
   assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);
 
   const bulkBody = scenarios.slice(bulkStart, nextMethod);
-  assert.match(bulkBody, /triggerAlarm\("gamma", "adjudication"\)/);
-  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "gamma"/);
+  assert.match(bulkBody, /triggerAlarm\("neutron", "adjudication"\)/);
+  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "neutron"/);
   assert.match(bulkBody, /isEventTableTransitionSettled/);
   assert.match(bulkBody, /toolbar-sort-time-only/);
   assert.match(bulkBody, /Adjudicate 2 selected/);
@@ -828,4 +836,282 @@ test("full regression adjudication scenario exercises Dashboard bounded 2-row bu
   assert.match(bulkBody, /2 succeeded; 0 failed\./);
   assert.match(bulkBody, /assessPageZeroRefillAfterAdjudication/);
   assert.match(bulkBody, /state\.ids\.includes\("code:9"\)/);
+});
+
+test("parseEventTimestampMs parses ISO-8601, US locale, and compact two-span EventTable timestamps", () => {
+  const iso = "2026-11-21T14:32:10.456Z";
+  assert.equal(parseEventTimestampMs(iso), Date.parse(iso));
+
+  const localDate = new Date(2026, 10, 21, 9, 32, 10).getTime();
+  assert.equal(parseEventTimestampMs("11/21/2026, 9:32:10 AM"), localDate);
+  assert.equal(parseEventTimestampMs("11/21/2026, 9:32:10\u202fAM"), localDate);
+  assert.equal(parseEventTimestampMs("9:32:10 AM11/21/2026"), localDate);
+  assert.equal(parseEventTimestampMs("9:32:10\u202fAM11/21/2026"), localDate);
+  assert.equal(parseEventTimestampMs("9:32:10 AM 11/21/2026"), localDate);
+  assert.equal(parseEventTimestampMs("09:32:1011/21/2026"), localDate);
+  assert.equal(Number.isNaN(parseEventTimestampMs("")), true);
+  assert.equal(Number.isNaN(parseEventTimestampMs("not-a-date")), true);
+});
+
+test("selectBestObservationForLaneOccupancy disambiguates 10-year duplicate (laneId, occupancyCount) rows by startTime, status, and unadjudicated state", () => {
+  // Real Ubuntu 10-year soak Cycle 5 collision: Lane37#46 has a newer Gamma (2026-11-23) returned
+  // first by order=desc and an older Neutron (2026-11-21) rendered first by priority sort on Page 0.
+  const newerGamma = makeAlarm({
+    observationId: "0is9hhthec",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    startTime: "2026-11-23T18:10:05.250Z",
+    status: "Gamma",
+    adjudicatedIdsCount: 0,
+  });
+  const olderNeutron = makeAlarm({
+    observationId: "0itsped9ec",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    startTime: "2026-11-21T14:32:10.456Z",
+    status: "Neutron",
+    adjudicatedIdsCount: 0,
+  });
+  const year2021Gamma = makeAlarm({
+    observationId: "0old2021gm",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    startTime: "2021-06-15T10:00:00.000Z",
+    status: "Gamma",
+    adjudicatedIdsCount: 1,
+  });
+
+  // 1. Rendered local startTime + Neutron status selects 0itsped9ec instead of newest 0is9hhthec.
+  const localNeutronDate = new Date(olderNeutron.startTime);
+  const renderedLocalStart = `${localNeutronDate.toLocaleDateString("en-US")}, ${localNeutronDate.toLocaleTimeString("en-US")}`;
+  const matchedByLocaleAndStatus = selectBestObservationForLaneOccupancy({
+    candidates: [newerGamma, olderNeutron, year2021Gamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStartTime: renderedLocalStart,
+    expectedStatus: "Neutron",
+    preferUnadjudicated: true,
+  });
+  assert.equal(matchedByLocaleAndStatus?.observationId, "0itsped9ec");
+
+  // 2. Compact two-span timestamp text (no whitespace between time and date) also selects 0itsped9ec.
+  const compactStart = `${localNeutronDate.toLocaleTimeString("en-US")}${localNeutronDate.toLocaleDateString("en-US")}`;
+  const matchedByCompactStart = selectBestObservationForLaneOccupancy({
+    candidates: [newerGamma, olderNeutron, year2021Gamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStartTime: compactStart,
+    expectedStatus: "Neutron",
+  });
+  assert.equal(matchedByCompactStart?.observationId, "0itsped9ec");
+
+  // 3. Even without startTime, expectedStatus="Neutron" disambiguates against newer Gamma.
+  const matchedByStatusOnly = selectBestObservationForLaneOccupancy({
+    candidates: [newerGamma, olderNeutron, year2021Gamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStatus: "Neutron",
+  });
+  assert.equal(matchedByStatusOnly?.observationId, "0itsped9ec");
+
+  // 4. Same status ("Gamma") across different years (2021 vs 2026): tight startTime tolerance wins
+  // even when the 2021 row is already adjudicated and the 2026 row is unadjudicated.
+  const matchedHistoricalYear = selectBestObservationForLaneOccupancy({
+    candidates: [newerGamma, olderNeutron, year2021Gamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStartTime: "2021-06-15T10:00:25.000Z",
+    expectedStatus: "Gamma",
+    preferUnadjudicated: true,
+  });
+  assert.equal(matchedHistoricalYear?.observationId, "0old2021gm");
+
+  // 5. Same status & no startTime: preferUnadjudicated=true prefers open alarm over newer adjudicated alarm.
+  const newerAdjudicatedGamma = makeAlarm({
+    observationId: "0newestadj",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    startTime: "2026-11-25T12:00:00.000Z",
+    status: "Gamma",
+    adjudicatedIdsCount: 1,
+  });
+  const matchedUnadjudicated = selectBestObservationForLaneOccupancy({
+    candidates: [newerAdjudicatedGamma, newerGamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStatus: "Gamma",
+    preferUnadjudicated: true,
+  });
+  assert.equal(matchedUnadjudicated?.observationId, "0is9hhthec");
+
+  // 6. When preferUnadjudicated=false and no startTime is given, falls back to newest.
+  const fallbackNewest = selectBestObservationForLaneOccupancy({
+    candidates: [newerAdjudicatedGamma, newerGamma],
+    laneId: "Lane37",
+    occupancyCount: "46",
+    expectedStatus: "Gamma",
+    preferUnadjudicated: false,
+  });
+  assert.equal(fallbackNewest?.observationId, "0newestadj");
+});
+
+test("extractAdjudicationCommandOccupancyObsId and row identity helpers handle QuickView POST commands and colliding counts", () => {
+  const cmdUrl = "https://portal.example.test/sensorhub/api/controlstreams/cs-lane37-adj/commands";
+  const body = JSON.stringify({
+    parameters: {
+      feedback: "Code 9 note",
+      adjudicationCode: 9,
+      occupancyObsId: "0itsped9ec",
+      vehicleId: "",
+    },
+  });
+  assert.equal(extractAdjudicationCommandOccupancyObsId(cmdUrl, "POST", body), "0itsped9ec");
+  assert.equal(extractAdjudicationCommandOccupancyObsId(cmdUrl, "GET", body), null);
+  assert.equal(
+    extractAdjudicationCommandOccupancyObsId("https://portal.example.test/sensorhub/api/observations", "POST", body),
+    null,
+  );
+  assert.equal(
+    extractAdjudicationCommandOccupancyObsId(cmdUrl, "POST", JSON.stringify({parameters: {occupancyObsId: ""}})),
+    null,
+  );
+  assert.equal(extractAdjudicationCommandOccupancyObsId(cmdUrl, "POST", "not-json"), null);
+
+  assert.equal(extractDurableObservationIdFromRowKey("Local Node\u001f0itsped9ec"), "0itsped9ec");
+  assert.equal(
+    extractDurableObservationIdFromRowKey("Local Node\u001fLane37\u001f2026-11-21T14:32:10Z\u001f2026-11-21T14:32:16Z"),
+    "",
+  );
+
+  const rowNeutron: RenderedEventRow = {
+    rowKey: "Local Node\u001f0itsped9ec",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    status: "Neutron",
+    startTimeText: "11/21/2026, 9:32:10 AM",
+  };
+  const rowGamma: RenderedEventRow = {
+    rowKey: "Local Node\u001f0is9hhthec",
+    laneId: "Lane37",
+    occupancyCount: "46",
+    status: "Gamma",
+    startTimeText: "11/23/2026, 1:10:05 PM",
+  };
+  assert.equal(isSameRenderedEventRow(rowNeutron, rowNeutron, "0itsped9ec"), true);
+  assert.equal(isSameRenderedEventRow(rowGamma, rowNeutron, "0itsped9ec"), false);
+
+  // Authoritative obs:<id> exclusion skips 0itsped9ec while keeping colliding Lane37#46 0is9hhthec eligible.
+  const remaining = selectAdjudicationCandidates({
+    rows: [rowNeutron, rowGamma],
+    reservedLaneLabel: "Lane50",
+    recentlyAdjudicatedKeys: new Set(["obs:0itsped9ec"]),
+    count: 1,
+  });
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0]?.rowKey, "Local Node\u001f0is9hhthec");
+});
+
+test("OSCAR_UI_ENDURANCE_ADJUDICATE_LANES filters adjudication candidates, triggers Newest first fallback, and narrows operator views without narrowing wallboard views", () => {
+  const parsed = parseUiEnduranceCliArgs([], {
+    OSCAR_UI_ENDURANCE_ADJUDICATE_LANES: "Lane45, Lane46 , Lane47,Lane48,Lane49,Lane50",
+  });
+  assert.deepEqual(
+    [...(parsed.adjudicateLanes ?? [])],
+    ["Lane45", "Lane46", "Lane47", "Lane48", "Lane49", "Lane50"],
+  );
+  assert.equal(parseAdjudicateLanes(" ,  , "), undefined);
+
+  // CLI flag overrides env var
+  const cliOverride = parseUiEnduranceCliArgs(["--adjudicate-lanes", "Lane48,Lane49"], {
+    OSCAR_UI_ENDURANCE_ADJUDICATE_LANES: "Lane45,Lane46",
+  });
+  assert.deepEqual([...(cliOverride.adjudicateLanes ?? [])], ["Lane48", "Lane49"]);
+
+  // Intersecting view lanes with active adjudicateLanes
+  const adjudicateLanes = parsed.adjudicateLanes!;
+  const entranceLanes = new Set(canonicalOracle.lanesByView.get("entrance") ?? []);
+  const eastLanes = new Set(canonicalOracle.lanesByView.get("east-gate") ?? []);
+  assert.deepEqual([...(resolveAdjudicationLanes(entranceLanes, adjudicateLanes) ?? [])], ["Lane45"]);
+  assert.deepEqual([...(resolveAdjudicationLanes(eastLanes, adjudicateLanes) ?? [])], []);
+  assert.deepEqual([...(resolveAdjudicationLanes(undefined, adjudicateLanes) ?? [])], [...adjudicateLanes]);
+
+  // Active operator views for Lane45..Lane50 on 50-lane topology exclude historical-only gate views.
+  const activeOperatorViews = filterOperatorViewsForAdjudicateLanes({
+    configuredViews: REQUIRED_OPERATIONAL_VIEW_KEYS,
+    lanesByView: canonicalOracle.lanesByView,
+    adjudicateLanes,
+    reservedLaneLabel: "Lane50",
+  });
+  assert.deepEqual(activeOperatorViews, ["pedestrian", "entrance", "exit"]);
+
+  // Views containing ONLY the reserved lane (Lane50) are excluded when non-reserved active views exist.
+  const onlyLane45And50 = new Set(["Lane45", "Lane50"]);
+  const activeWithoutReservedOnlyView = filterOperatorViewsForAdjudicateLanes({
+    configuredViews: REQUIRED_OPERATIONAL_VIEW_KEYS,
+    lanesByView: canonicalOracle.lanesByView,
+    adjudicateLanes: onlyLane45And50,
+    reservedLaneLabel: "Lane50",
+  });
+  assert.deepEqual(activeWithoutReservedOnlyView, ["pedestrian", "entrance"]);
+
+  // buildCycleExecutionPlan keeps scopedWatcherViewKey rotating through ALL 7 views while
+  // operatorViewKey rotates strictly through active views (or null on unscoped cycles).
+  const watcherViews = new Set<string>();
+  const operatorViewsSeen = new Set<string>();
+  for (let i = 0; i < 28; i++) {
+    const plan = buildCycleExecutionPlan({
+      cycleIndex: i,
+      runTag: "MIX10Y",
+      configuredViews: REQUIRED_OPERATIONAL_VIEW_KEYS,
+      operatorViews: activeOperatorViews,
+      scopedHoldCycles: 4,
+    });
+    watcherViews.add(plan.scopedWatcherViewKey);
+    if (plan.operatorViewKey !== null) {
+      assert.ok(
+        activeOperatorViews.includes(plan.operatorViewKey),
+        `Cycle ${i} (${plan.workflow}) selected historical-only operatorViewKey=${plan.operatorViewKey}`,
+      );
+      operatorViewsSeen.add(plan.operatorViewKey);
+    }
+  }
+  assert.deepEqual([...watcherViews].sort(), [...REQUIRED_OPERATIONAL_VIEW_KEYS].sort());
+  assert.deepEqual([...operatorViewsSeen].sort(), [...activeOperatorViews].sort());
+
+  // Historical-only rows crowding Page 0 trigger Newest first fallback when allowedLanes is narrowed
+  // to active lanes, even when zero reserved Lane50 rows appear on Page 0.
+  const fifteenHistoricalRows = Array.from({length: 15}, (_, idx) =>
+    makeRow(`Lane${String((idx % 35) + 1).padStart(2, "0")}`, String(500 + idx), "Neutron"),
+  );
+  assert.equal(
+    selectAdjudicationCandidates({
+      rows: fifteenHistoricalRows,
+      reservedLaneLabel: "Lane50",
+      allowedLanes: adjudicateLanes,
+      count: 1,
+    }).length,
+    0,
+  );
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fifteenHistoricalRows,
+      reservedLaneLabel: "Lane50",
+      allowedLanes: adjudicateLanes,
+      requiredCount: 1,
+      totalRowCount: 500,
+      newestFirstActive: false,
+    }),
+    true,
+  );
+});
+
+test("ten-year seeder EventAndBucketsGenerator emits yellowLightMessage between vehicleLength and sourceCount in emlAnalysis JSON", () => {
+  const generatorSource = readFileSync(
+    resolve("tools/ten-year-seeder/src/org/ornl/oscar/seeder/EventAndBucketsGenerator.java"),
+    "utf8",
+  );
+  assert.match(
+    generatorSource,
+    /\\"vehicleLength\\":%\.2f," \+\s*\n\s*"\\"yellowLightMessage\\":\\"\\",\\"sourceCount\\":0,\\"sources\\":\[\],/,
+  );
 });
