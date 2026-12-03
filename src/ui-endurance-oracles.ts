@@ -182,6 +182,288 @@ export interface UiEnduranceCliOptions {
   readonly wallboardSettleMs: number;
   readonly readOnlyWallboard: boolean;
   readonly spectraDir?: string;
+  readonly adjudicateLanes?: ReadonlySet<string>;
+}
+
+export interface ObservationDisambiguators {
+  readonly expectedStartTime?: string | undefined;
+  readonly expectedStatus?: string | undefined;
+  readonly preferUnadjudicated?: boolean | undefined;
+}
+
+function normalizeTimestampText(raw: string): string {
+  return raw
+    .replace(/[\u202f\u00a0]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Parses ISO-8601, US locale (`M/D/YYYY, h:mm:ss AM`), and compact two-span EventTable
+ * timestamps (for example `3:45:12 PM11/21/2026` or `15:45:12 11/21/2026`) into epoch ms.
+ */
+export function parseEventTimestampMs(raw: string | undefined): number {
+  if (!raw) return Number.NaN;
+  const normalized = normalizeTimestampText(raw);
+  if (!normalized) return Number.NaN;
+
+  // EventTable's renderCompactTimestamp stacks time span above date span without whitespace.
+  const twelveHourCompact = normalized.match(
+    /^(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\s*(\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})$/i,
+  );
+  if (twelveHourCompact) {
+    const parsedCompact = Date.parse(`${twelveHourCompact[2]}, ${twelveHourCompact[1]}`);
+    if (Number.isFinite(parsedCompact)) return parsedCompact;
+  }
+
+  const twentyFourHourCompact = normalized.match(
+    /^(\d{1,2}:\d{2}:\d{2})\s*(\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})$/,
+  );
+  if (twentyFourHourCompact) {
+    const parsedCompact = Date.parse(`${twentyFourHourCompact[2]}, ${twentyFourHourCompact[1]}`);
+    if (Number.isFinite(parsedCompact)) return parsedCompact;
+  }
+
+  return Date.parse(normalized);
+}
+
+/**
+ * Extracts the durable ConSys `occupancyObsId` from an EventTable `data-id` rowKey
+ * (`${parentNode}\u001f${occupancyObsId}`), returning `""` for pre-resolution 4-segment
+ * MQTT rowKeys (`${parentNode}\u001f${laneId}\u001f${startTime}\u001f${endTime}`).
+ */
+export function extractDurableObservationIdFromRowKey(rowKey: string | undefined): string {
+  if (!rowKey) return "";
+  const parts = rowKey.split("\u001f");
+  if (parts.length !== 2) return "";
+  return (parts[1] ?? "").trim();
+}
+
+/**
+ * Returns true when `row` represents the same EventTable occupancy as `target`, preventing
+ * a colliding historical `(laneId, occupancyCount)` row on Page 0 from masking live removal
+ * of the adjudicated observation.
+ */
+export function isSameRenderedEventRow(
+  row: RenderedEventRow,
+  target: RenderedEventRow,
+  observationId?: string,
+): boolean {
+  const rowObsId = extractDurableObservationIdFromRowKey(row.rowKey);
+  const targetObsId = (observationId ?? "").trim() || extractDurableObservationIdFromRowKey(target.rowKey);
+  if (rowObsId && targetObsId) {
+    return rowObsId === targetObsId;
+  }
+  if (row.rowKey && target.rowKey && row.rowKey === target.rowKey) {
+    return true;
+  }
+  if (
+    row.laneId.trim() !== target.laneId.trim() ||
+    String(row.occupancyCount).trim() !== String(target.occupancyCount).trim()
+  ) {
+    return false;
+  }
+  if (row.startTimeText && target.startTimeText) {
+    const rowMs = parseEventTimestampMs(row.startTimeText);
+    const targetMs = parseEventTimestampMs(target.startTimeText);
+    if (Number.isFinite(rowMs) && Number.isFinite(targetMs)) {
+      if (Math.abs(rowMs - targetMs) > 2_000) return false;
+    } else if (normalizeTimestampText(row.startTimeText) !== normalizeTimestampText(target.startTimeText)) {
+      return false;
+    }
+  }
+  if (row.status && target.status && row.status.trim().toLowerCase() !== target.status.trim().toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Extracts the authoritative `parameters.occupancyObsId` from a QuickView or Detail
+ * `POST /sensorhub/api/controlstreams/<id>/commands` adjudication submission payload.
+ */
+export function extractAdjudicationCommandOccupancyObsId(
+  url: string,
+  method: string,
+  postData: string | null | undefined,
+): string | null {
+  if (method.trim().toUpperCase() !== "POST" || !postData) return null;
+  try {
+    const parsedUrl = new URL(url, "https://oscar.invalid");
+    if (!/\/sensorhub\/api\/controlstreams\/[^/]+\/commands$/.test(parsedUrl.pathname)) {
+      return null;
+    }
+    const payload = JSON.parse(postData) as {parameters?: {occupancyObsId?: unknown}} | null;
+    const rawObsId = payload?.parameters?.occupancyObsId;
+    if (typeof rawObsId !== "string") return null;
+    const trimmed = rawObsId.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Disambiguates colliding `(laneId, occupancyCount)` observations across multi-year
+ * archives by scoring candidates against the rendered row's `startTime` (exact formatted
+ * match or within `startTimeToleranceMs`, default `60s`), alarm `status`, and unadjudicated
+ * state (`adjudicatedIdsCount === 0`) before falling back to newest.
+ */
+export function selectBestObservationForLaneOccupancy(params: {
+  readonly candidates: readonly AlarmEventSummary[];
+  readonly laneId?: string | undefined;
+  readonly occupancyCount: string;
+  readonly expectedStartTime?: string | undefined;
+  readonly expectedStatus?: string | undefined;
+  readonly preferUnadjudicated?: boolean | undefined;
+  readonly startTimeToleranceMs?: number | undefined;
+}): AlarmEventSummary | null {
+  const targetCount = String(params.occupancyCount).trim();
+  const targetLane = params.laneId?.trim();
+  const matching = params.candidates.filter((candidate) => {
+    if (String(candidate.occupancyCount).trim() !== targetCount) return false;
+    if (targetLane && candidate.laneId.trim() !== targetLane) return false;
+    return true;
+  });
+  if (matching.length === 0) return null;
+  if (matching.length === 1) return matching[0]!;
+
+  const toleranceMs = params.startTimeToleranceMs ?? 60_000;
+  const expectedStartNorm = params.expectedStartTime ? normalizeTimestampText(params.expectedStartTime) : "";
+  const expectedMs = parseEventTimestampMs(params.expectedStartTime);
+  const expectedStatusNorm = params.expectedStatus?.trim().toLowerCase() ?? "";
+  const preferUnadjudicated = params.preferUnadjudicated ?? true;
+
+  const scored = matching.map((candidate, index) => {
+    let score = 0;
+    const candidateMs = parseEventTimestampMs(candidate.startTime);
+    let timeDiffMs = Number.POSITIVE_INFINITY;
+
+    if (expectedStartNorm.length > 0) {
+      const candidateRawNorm = normalizeTimestampText(candidate.startTime);
+      let exactFormattedMatch = candidateRawNorm === expectedStartNorm;
+      if (!exactFormattedMatch && Number.isFinite(candidateMs)) {
+        const date = new Date(candidateMs);
+        const localeCombined = normalizeTimestampText(date.toLocaleString("en-US"));
+        const localeDateThenTime = normalizeTimestampText(
+          `${date.toLocaleDateString("en-US")}, ${date.toLocaleTimeString("en-US")}`,
+        );
+        const localeTimeThenDate = normalizeTimestampText(
+          `${date.toLocaleTimeString("en-US")} ${date.toLocaleDateString("en-US")}`,
+        );
+        exactFormattedMatch =
+          expectedStartNorm === localeCombined ||
+          expectedStartNorm === localeDateThenTime ||
+          expectedStartNorm === localeTimeThenDate;
+      }
+      if (Number.isFinite(expectedMs) && Number.isFinite(candidateMs)) {
+        timeDiffMs = Math.abs(candidateMs - expectedMs);
+      }
+      if (exactFormattedMatch || timeDiffMs <= 2_000) {
+        score += 1_000;
+      } else if (timeDiffMs <= toleranceMs) {
+        score += 800;
+      }
+    }
+
+    if (expectedStatusNorm.length > 0 && candidate.status.trim().toLowerCase() === expectedStatusNorm) {
+      score += 300;
+    }
+
+    if (preferUnadjudicated && candidate.adjudicatedIdsCount === 0) {
+      score += 100;
+    }
+
+    return {
+      candidate,
+      index,
+      score,
+      timeDiffMs,
+      candidateMs: Number.isFinite(candidateMs) ? candidateMs : Number.NEGATIVE_INFINITY,
+    };
+  });
+
+  scored.sort((left, right) => {
+    if (right.score !== left.score) return right.score - left.score;
+    const leftHasCloseTime = left.timeDiffMs <= toleranceMs;
+    const rightHasCloseTime = right.timeDiffMs <= toleranceMs;
+    if (leftHasCloseTime && rightHasCloseTime && left.timeDiffMs !== right.timeDiffMs) {
+      return left.timeDiffMs - right.timeDiffMs;
+    }
+    if (right.candidateMs !== left.candidateMs) {
+      return right.candidateMs - left.candidateMs;
+    }
+    return left.index - right.index;
+  });
+
+  return scored[0]?.candidate ?? null;
+}
+
+/**
+ * Parses a comma-separated list of active lanes eligible for operator adjudication
+ * (`OSCAR_UI_ENDURANCE_ADJUDICATE_LANES` / `--adjudicate-lanes`), returning `undefined`
+ * when unset or empty so full-fleet deployments remain unrestricted.
+ */
+export function parseAdjudicateLanes(raw: string | undefined): Set<string> | undefined {
+  if (!raw) return undefined;
+  const lanes = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return lanes.length > 0 ? new Set(lanes) : undefined;
+}
+
+/**
+ * Intersects an operational view's lane set (`viewLanes`) with optional active
+ * `adjudicateLanes` so mixed live + historical deployments only target lanes with active
+ * `LaneSystem` modules for adjudication while preserving full-fleet wallboard checks.
+ */
+export function resolveAdjudicationLanes(
+  viewLanes: ReadonlySet<string> | undefined,
+  adjudicateLanes: ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!adjudicateLanes || adjudicateLanes.size === 0) {
+    return viewLanes;
+  }
+  if (!viewLanes) {
+    return adjudicateLanes;
+  }
+  const intersected = new Set<string>();
+  for (const lane of viewLanes) {
+    if (adjudicateLanes.has(lane)) {
+      intersected.add(lane);
+    }
+  }
+  return intersected;
+}
+
+/**
+ * Selects operational views whose lanes intersect `adjudicateLanes` (preferring views with
+ * at least one non-reserved active lane) so operator workflows never rotate onto historical-only
+ * views with zero active lanes while `scopedWatcherViewKey` continues rotating across all views.
+ */
+export function filterOperatorViewsForAdjudicateLanes(params: {
+  readonly configuredViews: readonly string[];
+  readonly lanesByView?: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly adjudicateLanes?: ReadonlySet<string> | undefined;
+  readonly reservedLaneLabel?: string | undefined;
+}): string[] {
+  if (!params.adjudicateLanes || params.adjudicateLanes.size === 0 || !params.lanesByView) {
+    return [...params.configuredViews];
+  }
+  const reserved = params.reservedLaneLabel?.trim() ?? "";
+  const nonReservedActive = params.configuredViews.filter((viewKey) => {
+    const lanes = params.lanesByView!.get(viewKey) ?? [];
+    return lanes.some((lane) => params.adjudicateLanes!.has(lane) && lane !== reserved);
+  });
+  if (nonReservedActive.length > 0) {
+    return nonReservedActive;
+  }
+  const anyActive = params.configuredViews.filter((viewKey) => {
+    const lanes = params.lanesByView!.get(viewKey) ?? [];
+    return lanes.some((lane) => params.adjudicateLanes!.has(lane));
+  });
+  return anyActive.length > 0 ? anyActive : [...params.configuredViews];
 }
 
 const BENIGN_VIEWER_CONSOLE_FRAGMENTS = [
@@ -283,7 +565,7 @@ export function assessPageZeroAlarmVisibility(params: {
     // resolution. Add +999 ms upper-bound tolerance for DOM-only rows (`dom:*`) so a concurrent
     // live MQTT row sharing the same displayed second at the Page-0 boundary (row 15) cannot
     // falsely sort behind a millisecond-precision incoming alarm that it legitimately displaced.
-    const parsedDomStartMs = row.startTimeText ? Date.parse(row.startTimeText) : Number.NaN;
+    const parsedDomStartMs = parseEventTimestampMs(row.startTimeText);
     const domStartIso = Number.isFinite(parsedDomStartMs)
       ? new Date(parsedDomStartMs + 999).toISOString()
       : "1970-01-01T00:00:00.000Z";
@@ -452,7 +734,9 @@ export function assessScopedViewIsolation(params: {
  * Selects non-reserved unadjudicated alarm candidates for operator adjudication,
  * strictly excluding `reservedLaneLabel` (`Lane50`) and bounding bulk selection to `<= 2`.
  */
-export function selectAdjudicationCandidates<T extends {laneId: string; occupancyCount: string}>(params: {
+export function selectAdjudicationCandidates<
+  T extends {laneId: string; occupancyCount: string; observationId?: string; rowKey?: string},
+>(params: {
   readonly rows: readonly T[];
   readonly reservedLaneLabel: string;
   readonly allowedLanes?: ReadonlySet<string>;
@@ -470,10 +754,19 @@ export function selectAdjudicationCandidates<T extends {laneId: string; occupanc
     const lane = row.laneId.trim();
     if (!lane || lane === reserved) continue;
     if (params.allowedLanes && !params.allowedLanes.has(lane)) continue;
-    const identity = `${lane}#${String(row.occupancyCount).trim()}`;
-    if (seenKeys.has(identity)) continue;
-    if (params.recentlyAdjudicatedKeys?.has(identity)) continue;
-    seenKeys.add(identity);
+    const laneOccKey = `${lane}#${String(row.occupancyCount).trim()}`;
+    const obsId = (row.observationId ?? "").trim() || extractDurableObservationIdFromRowKey(row.rowKey);
+    const dedupKey = obsId ? `obs:${obsId}` : laneOccKey;
+    if (seenKeys.has(dedupKey)) continue;
+    if (
+      params.recentlyAdjudicatedKeys?.has(laneOccKey) ||
+      (obsId.length > 0 &&
+        (params.recentlyAdjudicatedKeys?.has(`obs:${obsId}`) ||
+          params.recentlyAdjudicatedKeys?.has(obsId)))
+    ) {
+      continue;
+    }
+    seenKeys.add(dedupKey);
     selected.push(row);
     if (selected.length === params.count) break;
   }
@@ -488,9 +781,10 @@ export function selectAdjudicationCandidates<T extends {laneId: string; occupanc
 export function buildCycleExecutionPlan(params: {
   readonly cycleIndex: number;
   readonly runTag: string;
-  readonly configuredViews?: readonly string[];
+  readonly configuredViews?: readonly string[] | undefined;
+  readonly operatorViews?: readonly string[] | undefined;
   readonly scopedHoldCycles: number;
-  readonly operatorRecycleCycles?: number;
+  readonly operatorRecycleCycles?: number | undefined;
 }): CycleExecutionPlan {
   if (!Number.isSafeInteger(params.cycleIndex) || params.cycleIndex < 0) {
     throw new Error("cycleIndex must be a non-negative safe integer");
@@ -500,6 +794,9 @@ export function buildCycleExecutionPlan(params: {
   const views = params.configuredViews && params.configuredViews.length > 0
     ? params.configuredViews
     : REQUIRED_OPERATIONAL_VIEW_KEYS;
+  const opViews = params.operatorViews && params.operatorViews.length > 0
+    ? params.operatorViews
+    : views;
 
   const workflow = UI_ENDURANCE_WORKFLOWS[params.cycleIndex % UI_ENDURANCE_WORKFLOWS.length]!;
   const viewEpoch = Math.floor(params.cycleIndex / holdCycles);
@@ -509,15 +806,22 @@ export function buildCycleExecutionPlan(params: {
 
   // Alternate operator workflows across scoped and unscoped surfaces so every
   // adjudication workflow is exercised under operational-view scoping and unscoped mode.
+  // When `operatorViews` is narrowed (for example via OSCAR_UI_ENDURANCE_ADJUDICATE_LANES),
+  // operator workflows rotate only through active views while `scopedWatcherViewKey` still
+  // validates wallboard isolation across all configured views.
   let operatorViewKey: string | null = null;
   if (workflow === "scoped-quickview-inline") {
-    operatorViewKey = views[params.cycleIndex % views.length]!;
+    operatorViewKey = opViews[params.cycleIndex % opViews.length]!;
   } else if (workflow === "pwa-notification-detail") {
-    operatorViewKey = params.cycleIndex % 8 >= 4 ? scopedWatcherViewKey : null;
+    operatorViewKey = params.cycleIndex % 8 >= 4
+      ? (opViews.includes(scopedWatcherViewKey)
+          ? scopedWatcherViewKey
+          : opViews[params.cycleIndex % opViews.length]!)
+      : null;
   } else if (workflow === "event-log-filter-detail") {
-    operatorViewKey = params.cycleIndex % 8 >= 4 ? views[(params.cycleIndex + 1) % views.length]! : null;
+    operatorViewKey = params.cycleIndex % 8 >= 4 ? opViews[(params.cycleIndex + 1) % opViews.length]! : null;
   } else if (workflow === "bounded-bulk-adjudication") {
-    operatorViewKey = params.cycleIndex % 8 >= 4 ? views[(params.cycleIndex + 2) % views.length]! : null;
+    operatorViewKey = params.cycleIndex % 8 >= 4 ? opViews[(params.cycleIndex + 2) % opViews.length]! : null;
   }
 
   const secondaryInspection =
@@ -568,6 +872,7 @@ export function parseUiEnduranceCliArgs(
     "--operator-recycle-cycles",
     "--wallboard-settle-ms",
     "--spectra-dir",
+    "--adjudicate-lanes",
   ]);
   const switchFlags = new Set(["--continuous", "--read-only-wallboard"]);
 
@@ -645,6 +950,11 @@ export function parseUiEnduranceCliArgs(
     120_000,
   ) ?? 6_000;
   const rawSpectraDir = (values.get("--spectra-dir") ?? env.OSCAR_SPECTRA_DIR ?? "").trim();
+  const adjudicateLanes = parseAdjudicateLanes(
+    values.get("--adjudicate-lanes") ??
+      env.OSCAR_UI_ENDURANCE_ADJUDICATE_LANES ??
+      env.UI_ENDURANCE_ADJUDICATE_LANES,
+  );
 
   return {
     ...(effectiveMaxCycles === undefined ? {} : {maxCycles: effectiveMaxCycles}),
@@ -655,6 +965,7 @@ export function parseUiEnduranceCliArgs(
     wallboardSettleMs,
     readOnlyWallboard,
     ...(rawSpectraDir ? {spectraDir: rawSpectraDir} : {}),
+    ...(adjudicateLanes ? {adjudicateLanes} : {}),
   };
 }
 
@@ -987,11 +1298,11 @@ export function isEventTableTransitionSettled(state: EventTableTransitionState):
 }
 
 /**
- * Returns true when an operator adjudication workflow cannot find enough non-reserved candidates
+ * Returns true when an operator adjudication workflow cannot find enough eligible candidates
  * on priority-sorted Page 0 because accumulated reserved-lane alarms (for example `Lane50`
- * `Neutron` alarms on a compact topology) crowd Page 0 while additional alarms exist on later
- * pages, so switching the Alarm Table to `Newest first` (`toolbar-sort-time-only`) will surface
- * recent non-reserved alarms onto Page 0.
+ * `Neutron` alarms) or historical-only lanes outside `allowedLanes` crowd Page 0 while
+ * additional alarms exist on later pages, so switching the Alarm Table to `Newest first`
+ * (`toolbar-sort-time-only`) will surface recent eligible alarms onto Page 0.
  */
 export function shouldEnableNewestFirstFallback(params: {
   readonly rows: readonly RenderedEventRow[];
@@ -1014,8 +1325,13 @@ export function shouldEnableNewestFirstFallback(params: {
   });
   if (available.length >= params.requiredCount) return false;
   const reserved = params.reservedLaneLabel.trim();
-  const hasReservedRowsOnPage = params.rows.some((row) => row.laneId.trim() === reserved);
-  return hasReservedRowsOnPage && params.totalRowCount > params.rows.length;
+  const hasCrowdingRowsOnPage = params.rows.some((row) => {
+    const lane = row.laneId.trim();
+    if (lane === reserved) return true;
+    if (params.allowedLanes && !params.allowedLanes.has(lane)) return true;
+    return false;
+  });
+  return hasCrowdingRowsOnPage && params.totalRowCount > params.rows.length;
 }
 
 const TRANSIENT_ROW_SELECTION_PATTERNS = [

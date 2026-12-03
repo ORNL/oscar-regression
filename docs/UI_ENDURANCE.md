@@ -58,6 +58,13 @@ Read-only wallboard + PWA endurance mode (zero adjudications):
 ./scripts/run-ui-endurance.sh --continuous --read-only-wallboard
 ```
 
+Mixed live + historical deployments (for example 6 active lanes on top of a 50-lane 10-year archive): restrict operator adjudication candidates and operator scoped views to active lanes while keeping full-fleet wallboard card-count and operational-view isolation checks across all 50 lanes:
+
+```bash
+OSCAR_UI_ENDURANCE_ADJUDICATE_LANES=Lane45,Lane46,Lane47,Lane48,Lane49,Lane50 \
+  ./scripts/run-ui-endurance.sh --continuous
+```
+
 ## Output Artifacts
 
 Each run writes private (`0700`/`0600`) crash-safe artifacts under `results/ui-endurance/<run-id>/`:
