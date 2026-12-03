@@ -665,6 +665,9 @@ test("runTenYearScaleScenario executes all 10-year scale API pathways and multi-
         return makeResp(200, JSON.stringify({items: [{id: "eml-1", result: {decision: "NON_THREAT"}}]}));
       }
       if (parsed.pathname === "/sensorhub/api/observations" && pathAndQuery.includes("bbox=")) {
+        if (parsed.searchParams.has("dataStream")) {
+          return makeResp(200, JSON.stringify({items: []}));
+        }
         return makeResp(200, JSON.stringify({items: [{id: "gps-1"}, {id: "gps-2"}]}));
       }
       if (parsed.pathname === "/sensorhub/api/datastreams/ds-occ-42/observations") {
@@ -685,6 +688,10 @@ test("runTenYearScaleScenario executes all 10-year scale API pathways and multi-
         return makeResp(200, validJpeg);
       }
       if (parsed.pathname === "/sensorhub/buckets/dailyfiles/dailyfile-slice") {
+        const laneUid = parsed.searchParams.get("laneUid") ?? "";
+        if (!/^urn:osh:system:lane:lane-\d{2}$/.test(laneUid)) {
+          return makeResp(200, "HEADER_ONLY");
+        }
         return makeResp(200, "GB,2021-07-15T00:00:00Z,105,12\n");
       }
       if (parsed.pathname === "/sensorhub/oscar/extensions/uff/active") {
