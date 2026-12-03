@@ -162,6 +162,11 @@ import {
   isEventTableTransitionSettled,
   UI_ENDURANCE_PAGE_SIZE,
 } from "./ui-endurance-oracles.js";
+import {
+  PRESERVE_PRE_INDEXED_CARGO_UFF_MIN_COUNT,
+  runTenYearScaleScenario,
+  shouldPreservePreIndexedCargoUff,
+} from "./ten-year-scale.js";
 
 interface ProbeResult<T = undefined> {
   passed: boolean;
@@ -805,6 +810,7 @@ export class RegressionScenarios {
     await this.scenario("alarm-transfer-camera", () => this.alarmTransferCamera());
     await this.scenario("runtime-extensions", () => this.runtimeExtensions());
     await this.scenario("storage-health", () => this.storageHealth());
+    await this.scenario("ten-year-scale", () => this.tenYearScale());
   }
 
   async runFull(): Promise<void> {
@@ -11819,6 +11825,7 @@ export class RegressionScenarios {
     const page = await this.browser.oscarPage();
     const extHeaders = {"X-Requested-With": "OSCAR-Viewer"};
     let preUffEnabled = false;
+    let preservePreIndexedArchive = false;
 
     try {
       const activeRes = await page.context().request.get(
@@ -11826,7 +11833,15 @@ export class RegressionScenarios {
         {headers: {Accept: "application/json"}},
       );
       const activeStatus = activeRes.status();
-      const activeBody = activeRes.ok() ? (await activeRes.json()) as {enabled?: boolean} : {};
+      const activeBody = activeRes.ok()
+        ? (await activeRes.json()) as {
+          enabled?: boolean;
+          indexedCount?: number;
+          indexCount?: number;
+          totalIndexed?: number;
+          truncated?: boolean;
+        }
+        : {};
       await activeRes.dispose();
 
       if (activeStatus === 404) {
@@ -11840,15 +11855,53 @@ export class RegressionScenarios {
         }
         return;
       }
+      const preUffDecision = shouldPreservePreIndexedCargoUff(activeBody);
+      preUffEnabled = preUffDecision.enabled;
+      preservePreIndexedArchive = preUffDecision.preserve;
       this.reporter.outcome(
         capabilityMeta.scenario, capabilityMeta.category, capabilityMeta.action, capabilityMeta.target,
-        capabilityMeta.expected, `HTTP ${activeStatus} (enabled=${String(activeBody.enabled)})`,
+        capabilityMeta.expected,
+        `HTTP ${activeStatus} (enabled=${String(preUffEnabled)}, indexedCount=${preUffDecision.indexedCount}, truncated=${String(preUffDecision.truncated)}, preservePreIndexed=${String(preservePreIndexedArchive)})`,
         activeStatus === 200 ? "correct" : "incorrect", 0,
       );
       if (activeStatus !== 200) return;
-      preUffEnabled = Boolean(activeBody.enabled);
 
-      if (preUffEnabled) {
+      if (preservePreIndexedArchive) {
+        await this.check({
+          scenario: "cargo-uff",
+          category: "large-scale-preserve",
+          action: "preserve pre-indexed multi-year Cargo UFF archive without destructive shard reset",
+          target: "/sensorhub/oscar/extensions/uff/active",
+          expected: `pre-existing >= ${PRESERVE_PRE_INDEXED_CARGO_UFF_MIN_COUNT}-archive Cargo UFF index stays active with truncated=false, password redacted, and Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms`,
+        }, async () => {
+          const stRes = await page.context().request.get(
+            this.viewerUrl("/sensorhub/oscar/extensions/status"),
+            {headers: {Accept: "application/json"}},
+          );
+          const stText = await stRes.text();
+          const stJson = stRes.ok() ? JSON.parse(stText) as {uff?: Record<string, unknown>} : {};
+          await stRes.dispose();
+          const secretRedacted = !("password" in (stJson.uff ?? {})) &&
+            (!this.config.cargoUffSmbPassword || !stText.includes(this.config.cargoUffSmbPassword));
+
+          const t0 = Date.now();
+          await this.goto(page, "/event-log");
+          await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
+          const eventLogLoadMs = Date.now() - t0;
+
+          const passed = preUffDecision.enabled &&
+            preUffDecision.indexedCount >= PRESERVE_PRE_INDEXED_CARGO_UFF_MIN_COUNT &&
+            preUffDecision.truncated === false &&
+            secretRedacted &&
+            eventLogLoadMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-preserve-failed");
+          return {
+            passed,
+            observed: `indexedCount=${preUffDecision.indexedCount}; truncated=${String(preUffDecision.truncated)}; secretRedacted=${secretRedacted}; eventLogLoadMs=${eventLogLoadMs}ms`,
+            evidence,
+          };
+        });
+      } else if (preUffEnabled) {
         const preStatusRes = await page.context().request.get(
           this.viewerUrl("/sensorhub/oscar/extensions/status"),
           {headers: {Accept: "application/json"}},
@@ -11889,34 +11942,39 @@ export class RegressionScenarios {
       if (!eventId) throw new Error("Failed to resolve occupancy UUID for Cargo UFF gamma alarm");
       await this.captureAlarmMedia(page, eventId, "gamma", trigger.occupancyCount, "cargo-uff");
 
-      // 1. Verify shipped disabled default: zero UI clutter on /event-details and bounded /event-log latency
-      await this.check({
-        scenario: "cargo-uff",
-        category: "zero-clutter",
-        action: "verify zero permanent UI clutter and fast Event Log load when Cargo UFF is disabled",
-        target: `/event-details?eventId=${eventId}`,
-        expected: `Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms; Browse Cargo Share button and correlated UFF banner absent when disabled; Upload Files input attached`,
-      }, async () => {
-        const t0 = Date.now();
-        await this.goto(page, "/event-log");
-        await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
-        const eventLogLoadMs = Date.now() - t0;
-
+      // 1. Verify shipped disabled default on fresh hosts (or navigate to /event-details when preserving a pre-indexed multi-year archive)
+      if (preservePreIndexedArchive) {
         await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId)}`);
         await page.getByTestId("adjudication-file-input").waitFor({state: "attached", timeout: this.config.uiTimeoutMs});
-        await sleep(350);
-        const pickerCount = await page.getByTestId("open-cargo-uff-picker-btn").count();
-        const bannerCount = await page.getByTestId("correlated-cargo-uff-banner").count();
-        const fileInputCount = await page.getByTestId("adjudication-file-input").count();
-        const passed = eventLogLoadMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS &&
-          pickerCount === 0 && bannerCount === 0 && fileInputCount === 1;
-        const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-zero-clutter-failed");
-        return {
-          passed,
-          observed: `eventLogLoadMs=${eventLogLoadMs}; pickerCount=${pickerCount}; bannerCount=${bannerCount}; fileInputCount=${fileInputCount}`,
-          evidence,
-        };
-      });
+      } else {
+        await this.check({
+          scenario: "cargo-uff",
+          category: "zero-clutter",
+          action: "verify zero permanent UI clutter and fast Event Log load when Cargo UFF is disabled",
+          target: `/event-details?eventId=${eventId}`,
+          expected: `Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms; Browse Cargo Share button and correlated UFF banner absent when disabled; Upload Files input attached`,
+        }, async () => {
+          const t0 = Date.now();
+          await this.goto(page, "/event-log");
+          await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
+          const eventLogLoadMs = Date.now() - t0;
+
+          await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId)}`);
+          await page.getByTestId("adjudication-file-input").waitFor({state: "attached", timeout: this.config.uiTimeoutMs});
+          await sleep(350);
+          const pickerCount = await page.getByTestId("open-cargo-uff-picker-btn").count();
+          const bannerCount = await page.getByTestId("correlated-cargo-uff-banner").count();
+          const fileInputCount = await page.getByTestId("adjudication-file-input").count();
+          const passed = eventLogLoadMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS &&
+            pickerCount === 0 && bannerCount === 0 && fileInputCount === 1;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-zero-clutter-failed");
+          return {
+            passed,
+            observed: `eventLogLoadMs=${eventLogLoadMs}; pickerCount=${pickerCount}; bannerCount=${bannerCount}; fileInputCount=${fileInputCount}`,
+            evidence,
+          };
+        });
+      }
 
       // 2. Upload bundled CC0-1.0 UFF 3.0.0 High-Z anomaly package from uff-samples/ and exercise 16-bit inspector
       const bundledSuspectUff = join(
@@ -11980,8 +12038,119 @@ export class RegressionScenarios {
         };
       });
 
-      // 3. Live SMBv2/SMBv3 Commercial Operator Workflow (when CARGO_UFF_SMB_SHARE is configured in local .env)
-      if (this.config.cargoUffSmbShare) {
+      // 3. Live SMBv2/SMBv3 Commercial Operator Workflow
+      if (preservePreIndexedArchive) {
+        // Exercise live SMB fuzzy OCR correlation, Event Log UFF UUID omnibox lookup, and zero-download
+        // .uffref.json adjudication directly against the pre-indexed multi-year archive without mutating config.
+        const probeSearchRes = await page.context().request.get(
+          this.viewerUrl("/sensorhub/oscar/extensions/uff/search?vehicleId=EGHU3972694&fuzzy=true&limit=20"),
+          {headers: {Accept: "application/json"}},
+        );
+        const probeSearchJson = probeSearchRes.ok()
+          ? (await probeSearchRes.json()) as {
+            items?: Array<Record<string, unknown>>;
+            matches?: Array<Record<string, unknown>>;
+            results?: Array<Record<string, unknown>>;
+          }
+          : {};
+        await probeSearchRes.dispose();
+        const liveMatches = probeSearchJson.items ?? probeSearchJson.matches ?? probeSearchJson.results ?? [];
+        const liveOmniboxUuid = String(
+          liveMatches[0]?.uffUuid ?? liveMatches[0]?.uuid ?? liveMatches[0]?.id ?? "3889134c-dd1f-4d03-9399-0ca25f6f01b8",
+        );
+
+        await this.check({
+          scenario: "cargo-uff",
+          category: "event-log-omnibox",
+          action: "open live pre-indexed UFF package directly from Event Log omnibox by UFF UUID",
+          target: "/event-log",
+          expected: "pasting live indexed UFF UUID surfaces Open Cargo X-Ray match chip and opens CargoUffViewerDialog with UFF 2.0/3.0 radiograph",
+        }, async () => {
+          await this.goto(page, "/event-log");
+          const vInput = page.getByTestId("vehicle-id-search-input");
+          await vInput.waitFor({timeout: this.config.uiTimeoutMs});
+          await vInput.fill(liveOmniboxUuid);
+          await page.getByTestId("vehicle-id-search-submit").click();
+          const openUffBtn = page.getByTestId("event-log-open-uff-btn");
+          const matchChipVisible = await openUffBtn.waitFor({timeout: 15_000}).then(() => true).catch(() => false);
+          const dialog = page.getByTestId("cargo-uff-viewer-dialog");
+          let opened = false;
+          if (matchChipVisible) {
+            for (let attempt = 0; attempt < 3 && !opened; attempt++) {
+              await openUffBtn.waitFor({state: "visible", timeout: 5_000}).catch(() => undefined);
+              await openUffBtn.click().catch(() => undefined);
+              opened = await dialog.waitFor({timeout: 8_000}).then(() => true).catch(() => false);
+            }
+          }
+          const verText = opened
+            ? await page.getByTestId("uff-viewer-version-chip").innerText().catch(() => "")
+            : "";
+          if (opened) {
+            await page.getByTestId("cargo-uff-viewer-close").click();
+            await dialog.waitFor({state: "hidden", timeout: 10_000});
+          }
+          const passed = opened && /UFF\s*[23]/i.test(verText);
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-live-omnibox-failed");
+          return {
+            passed,
+            observed: `uuid=${liveOmniboxUuid}; matchChip=${matchChipVisible}; dialogOpened=${opened}; versionChip=${verText}`,
+            evidence,
+          };
+        });
+
+        await this.check({
+          scenario: "cargo-uff",
+          category: "smb-adjudication",
+          action: "browse pre-indexed multi-year Cargo SMB share with fuzzy ISO 6346 matching and submit zero-download .uffref.json adjudication",
+          target: `/event-details?eventId=${eventId}`,
+          expected: "CargoUffSmbPickerDialog correlates EGHU3972694 against live sharded index, stages .uffref.json without full archive copy, and records Code 9 adjudication",
+        }, async () => {
+          await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId)}`);
+          const pickerBtn = page.getByTestId("open-cargo-uff-picker-btn");
+          await pickerBtn.waitFor({timeout: this.config.uiTimeoutMs});
+          await pickerBtn.click();
+
+          const picker = page.getByTestId("cargo-uff-smb-picker-dialog");
+          await picker.waitFor({timeout: this.config.uiTimeoutMs});
+          await page.getByTestId("uff-smb-picker-window-select").click();
+          await page.getByRole("option", {name: /All Indexed Scans/i}).first().click();
+
+          await page.getByTestId("uff-smb-picker-search-input").fill("EGHU3972694");
+          await page.getByTestId("uff-smb-picker-submit").click();
+          await page.getByTestId("uff-smb-picker-results").waitFor({state: "visible", timeout: 20_000});
+          const firstLinkBtn = page.locator('[data-testid^="uff-smb-link-"]').first();
+          await firstLinkBtn.waitFor({state: "visible", timeout: 20_000});
+          const matchCount = await page.locator('[data-testid^="uff-smb-match-"]').count();
+          const linkTestId = (await firstLinkBtn.getAttribute("data-testid")) ?? "";
+          await firstLinkBtn.click();
+          await picker.waitFor({state: "hidden", timeout: 20_000});
+
+          const uffNotes = `Cargo UFF SMB regression ${this.reporter.runId.slice(-10)}`;
+          await page.getByRole("textbox", {name: "Vehicle ID", exact: true}).fill("EGHU3972694");
+          await this.selectMui(page, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
+          await this.selectMui(page, "Secondary Inspection", "NONE");
+          await page.getByLabel("Notes").fill(uffNotes);
+          await page.getByRole("button", {name: "Submit", exact: true}).click();
+          const confirm = page.getByRole("dialog", {name: /Confirm Adjudication Submission/i});
+          await confirm.waitFor({timeout: 15_000});
+          await confirm.getByRole("button", {name: /Confirm & Submit/i}).click();
+          await page.getByText(/Adjudication successful for Occupancy ID/i).waitFor({timeout: 60_000});
+
+          await page.reload({waitUntil: "domcontentloaded"});
+          const reloadedBody = await poll(
+            () => page.locator("body").innerText(),
+            (txt) => txt.includes(uffNotes) && txt.includes(".uffref.json"),
+            {timeoutMs: 30_000, intervalMs: 500, description: "persisted .uffref.json adjudication pointer"},
+          );
+          const passed = matchCount > 0 && reloadedBody.includes(".uffref.json");
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-live-smb-adjudication-failed");
+          return {
+            passed,
+            observed: `matchCount=${matchCount}; linked=${linkTestId}; persistedUffRef=${reloadedBody.includes(".uffref.json")}`,
+            evidence,
+          };
+        });
+      } else if (this.config.cargoUffSmbShare) {
         await this.check({
           scenario: "cargo-uff",
           category: "smb-share",
@@ -12135,10 +12304,12 @@ export class RegressionScenarios {
         });
       }
     } finally {
-      await page.context().request.post(this.viewerUrl("/sensorhub/oscar/extensions/uff/action"), {
-        headers: {...extHeaders, "Content-Type": "application/json"},
-        data: {action: "reset"},
-      }).then((r) => r.dispose()).catch(() => {});
+      if (!preservePreIndexedArchive) {
+        await page.context().request.post(this.viewerUrl("/sensorhub/oscar/extensions/uff/action"), {
+          headers: {...extHeaders, "Content-Type": "application/json"},
+          data: {action: "reset"},
+        }).then((r) => r.dispose()).catch(() => {});
+      }
       if (this.originalRpmConfig) {
         await this.emulator.replaceConfig(
           this.config.testRpmId,
@@ -12149,68 +12320,100 @@ export class RegressionScenarios {
 
     const restorePayload = this.pendingCargoUffRestorePayload;
     try {
-      // 4. Verify post-reset zero-latency & zero-clutter restoration
-      await this.check({
-        scenario: "cargo-uff",
-        category: "post-reset-latency",
-        action: "verify Cargo UFF resets cleanly to disabled with zero Event Log latency degradation",
-        target: "/sensorhub/oscar/extensions/uff/active",
-        expected: `uff.enabled=false and Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms`,
-      }, async () => {
-        const res = await page.context().request.get(
-          this.viewerUrl("/sensorhub/oscar/extensions/uff/active"),
-          {headers: {Accept: "application/json"}},
-        );
-        const body = res.ok() ? (await res.json()) as {enabled?: boolean} : {};
-        await res.dispose();
-
-        const t0 = Date.now();
-        await this.goto(page, "/event-log");
-        await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
-        const postResetEventLogMs = Date.now() - t0;
-
-        const passed = body.enabled === false && postResetEventLogMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS;
-        return {
-          passed,
-          observed: `enabled=${String(body.enabled)}; postResetEventLogMs=${postResetEventLogMs}ms`,
-        };
-      });
-
-      if (restorePayload) {
-        this.pendingCargoUffRestorePayload = undefined;
+      if (preservePreIndexedArchive) {
+        // 4. Verify pre-indexed multi-year Cargo UFF archive remains intact with zero Event Log latency degradation
         await this.check({
           scenario: "cargo-uff",
-          category: "endurance-restore",
-          action: "restore pre-existing Cargo UFF runtime configuration for normal endurance operations",
-          target: "/sensorhub/oscar/extensions/uff/action",
-          expected: "uff.enabled=true restored to pre-regression configuration",
+          category: "post-test-integrity",
+          action: "verify pre-indexed multi-year Cargo UFF shards remain intact with fast Event Log load",
+          target: "/sensorhub/oscar/extensions/uff/active",
+          expected: `uff.enabled=true, indexedCount >= ${PRESERVE_PRE_INDEXED_CARGO_UFF_MIN_COUNT}, truncated=false, and Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms`,
         }, async () => {
-          const restoreRes = await page.context().request.post(
-            this.viewerUrl("/sensorhub/oscar/extensions/uff/action"),
-            {
-              headers: {...extHeaders, "Content-Type": "application/json"},
-              data: restorePayload,
-            },
-          );
-          const restoreCode = restoreRes.status();
-          const restoreJson = restoreRes.ok()
-            ? (await restoreRes.json()) as {uff?: {enabled?: boolean; indexedCount?: number}}
-            : {};
-          await restoreRes.dispose();
-
-          const activeAfterRes = await page.context().request.get(
+          const res = await page.context().request.get(
             this.viewerUrl("/sensorhub/oscar/extensions/uff/active"),
             {headers: {Accept: "application/json"}},
           );
-          const activeAfter = activeAfterRes.ok() ? (await activeAfterRes.json()) as {enabled?: boolean} : {};
-          await activeAfterRes.dispose();
+          const body = res.ok() ? await res.json() : {};
+          await res.dispose();
+          const postDecision = shouldPreservePreIndexedCargoUff(body);
 
-          const passed = restoreCode === 200 && activeAfter.enabled === true;
+          const t0 = Date.now();
+          await this.goto(page, "/event-log");
+          await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
+          const postTestEventLogMs = Date.now() - t0;
+
+          const passed = postDecision.preserve &&
+            postDecision.truncated === false &&
+            postTestEventLogMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS;
           return {
             passed,
-            observed: `HTTP ${restoreCode}; enabled=${String(activeAfter.enabled)}; indexedCount=${String(restoreJson.uff?.indexedCount ?? 0)}`,
+            observed: `enabled=${String(postDecision.enabled)}; indexedCount=${postDecision.indexedCount}; truncated=${String(postDecision.truncated)}; postTestEventLogMs=${postTestEventLogMs}ms`,
           };
         });
+      } else {
+        // 4. Verify post-reset zero-latency & zero-clutter restoration
+        await this.check({
+          scenario: "cargo-uff",
+          category: "post-reset-latency",
+          action: "verify Cargo UFF resets cleanly to disabled with zero Event Log latency degradation",
+          target: "/sensorhub/oscar/extensions/uff/active",
+          expected: `uff.enabled=false and Event Log first row <= ${EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS}ms`,
+        }, async () => {
+          const res = await page.context().request.get(
+            this.viewerUrl("/sensorhub/oscar/extensions/uff/active"),
+            {headers: {Accept: "application/json"}},
+          );
+          const body = res.ok() ? (await res.json()) as {enabled?: boolean} : {};
+          await res.dispose();
+
+          const t0 = Date.now();
+          await this.goto(page, "/event-log");
+          await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.uiTimeoutMs});
+          const postResetEventLogMs = Date.now() - t0;
+
+          const passed = body.enabled === false && postResetEventLogMs <= EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS;
+          return {
+            passed,
+            observed: `enabled=${String(body.enabled)}; postResetEventLogMs=${postResetEventLogMs}ms`,
+          };
+        });
+
+        if (restorePayload) {
+          this.pendingCargoUffRestorePayload = undefined;
+          await this.check({
+            scenario: "cargo-uff",
+            category: "endurance-restore",
+            action: "restore pre-existing Cargo UFF runtime configuration for normal endurance operations",
+            target: "/sensorhub/oscar/extensions/uff/action",
+            expected: "uff.enabled=true restored to pre-regression configuration",
+          }, async () => {
+            const restoreRes = await page.context().request.post(
+              this.viewerUrl("/sensorhub/oscar/extensions/uff/action"),
+              {
+                headers: {...extHeaders, "Content-Type": "application/json"},
+                data: restorePayload,
+              },
+            );
+            const restoreCode = restoreRes.status();
+            const restoreJson = restoreRes.ok()
+              ? (await restoreRes.json()) as {uff?: {enabled?: boolean; indexedCount?: number}}
+              : {};
+            await restoreRes.dispose();
+
+            const activeAfterRes = await page.context().request.get(
+              this.viewerUrl("/sensorhub/oscar/extensions/uff/active"),
+              {headers: {Accept: "application/json"}},
+            );
+            const activeAfter = activeAfterRes.ok() ? (await activeAfterRes.json()) as {enabled?: boolean} : {};
+            await activeAfterRes.dispose();
+
+            const passed = restoreCode === 200 && activeAfter.enabled === true;
+            return {
+              passed,
+              observed: `HTTP ${restoreCode}; enabled=${String(activeAfter.enabled)}; indexedCount=${String(restoreJson.uff?.indexedCount ?? 0)}`,
+            };
+          });
+        }
       }
     } finally {
       if (this.pendingCargoUffRestorePayload) {
@@ -13924,5 +14127,34 @@ export class RegressionScenarios {
       await page.close().catch(() => undefined);
       await peerContext.dispose().catch(() => undefined);
     }
+  }
+
+  private async tenYearScale(): Promise<void> {
+    await runTenYearScaleScenario({
+      config: this.config,
+      browser: this.browser,
+      viewerUrl: (path) => this.viewerUrl(path),
+      goto: (page, path) => this.goto(page, path),
+      screenshotOnFailure: (page, name) => this.screenshotOnFailure(page, name),
+      applyLaneEventFilter: (page, statusOption, laneLabel) =>
+        this.applyLaneEventFilter(page, statusOption, laneLabel),
+      selectMui: (root, label, value) => this.selectMui(root, label, value),
+      check: (metadata, probe) => this.check(metadata, probe),
+      skip: (metadata, reason) => this.skip(metadata, reason),
+      recordOutcome: (metadata, observed, status, durationMs = 0, evidence = "", error = "") => {
+        this.reporter.outcome(
+          metadata.scenario,
+          metadata.category,
+          metadata.action,
+          metadata.target,
+          metadata.expected,
+          observed,
+          status,
+          durationMs,
+          evidence,
+          error,
+        );
+      },
+    });
   }
 }

@@ -910,3 +910,54 @@ test("configuration validates FEDERATION_WORKFLOW, peer URL constraints, credent
     rmSync(tempResults, {recursive: true, force: true});
   }
 });
+
+test("configuration supports ten-year-scale scenario and TEN_YEAR_* options with fail-closed bounds", () => {
+  withEnvironment(baseEnvironment, () => {
+    const defaults = loadConfig(["--profile", "smoke", "--scenario", "ten-year-scale"]);
+    assert.deepEqual([...defaults.scenarioFilter], ["ten-year-scale"]);
+    assert.equal(defaults.tenYearScaleWorkflow, "auto");
+    assert.equal(defaults.tenYearVehicleSearchMaxMs, 25_000);
+    assert.equal(defaults.tenYearReportPollTimeoutMs, 320_000);
+    assert.equal(defaults.tenYearExpectUffMin, 0);
+    assert.equal(defaults.tenYearOfflineLaneName, "Lane42");
+    assert.equal(defaults.tenYearRunMultiYearReports, true);
+    assert.equal(requiresRemoteSuiteLease(defaults), false);
+  });
+
+  withEnvironment({
+    ...baseEnvironment,
+    TEN_YEAR_SCALE_WORKFLOW: "required",
+    TEN_YEAR_VEHICLE_SEARCH_MAX_MS: "18000",
+    TEN_YEAR_REPORT_POLL_TIMEOUT_MS: "420000",
+    TEN_YEAR_EXPECT_UFF_MIN: "55000",
+    TEN_YEAR_OFFLINE_LANE_NAME: "Lane41",
+    TEN_YEAR_RUN_MULTI_YEAR_REPORTS: "false",
+  }, () => {
+    const custom = loadConfig(["--profile", "smoke", "--scenario", "ten-year-scale"]);
+    assert.equal(custom.tenYearScaleWorkflow, "required");
+    assert.equal(custom.tenYearVehicleSearchMaxMs, 18_000);
+    assert.equal(custom.tenYearReportPollTimeoutMs, 420_000);
+    assert.equal(custom.tenYearExpectUffMin, 55_000);
+    assert.equal(custom.tenYearOfflineLaneName, "Lane41");
+    assert.equal(custom.tenYearRunMultiYearReports, false);
+  });
+
+  withEnvironment({...baseEnvironment, TEN_YEAR_SCALE_WORKFLOW: "invalid"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_SCALE_WORKFLOW must be auto, required, or disabled/);
+  });
+  withEnvironment({...baseEnvironment, TEN_YEAR_VEHICLE_SEARCH_MAX_MS: "500"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_VEHICLE_SEARCH_MAX_MS must be an integer >= 1000/);
+  });
+  withEnvironment({...baseEnvironment, TEN_YEAR_REPORT_POLL_TIMEOUT_MS: "5000"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_REPORT_POLL_TIMEOUT_MS must be an integer >= 10000/);
+  });
+  withEnvironment({...baseEnvironment, TEN_YEAR_EXPECT_UFF_MIN: "bad"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_EXPECT_UFF_MIN must be a whole-number integer/);
+  });
+  withEnvironment({...baseEnvironment, TEN_YEAR_OFFLINE_LANE_NAME: "Lane42\nInjected"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_OFFLINE_LANE_NAME must not contain control characters/);
+  });
+  withEnvironment({...baseEnvironment, TEN_YEAR_RUN_MULTI_YEAR_REPORTS: "maybe"}, () => {
+    assert.throws(() => loadConfig([]), /TEN_YEAR_RUN_MULTI_YEAR_REPORTS must be true or false/);
+  });
+});
