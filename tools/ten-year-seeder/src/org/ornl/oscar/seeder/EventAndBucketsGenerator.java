@@ -595,14 +595,28 @@ public final class EventAndBucketsGenerator {
                         TenYearTimeline.RetentionDrill drill = timeline.drillFor(lane, curDate);
                         boolean extOccFault = timeline.isExtendedOccupancyFault(lane, curDate);
 
+                        // Pre-generate and sort occupancy timestamps chronologically so daily occupancyCount
+                        // (o + 1) advances monotonically across each UTC day like a real RPM controller.
+                        long[] startSecs = new long[baseDailyOcc];
+                        long drillSec = (drill != null && !task.isOverlappingBackfill())
+                                ? Math.max(winStartSec, Math.min(winEndSec - 30,
+                                        curDate.atTime(drill.hourUtc(), 15).toEpochSecond(ZoneOffset.UTC)))
+                                : Long.MIN_VALUE;
                         for (int o = 0; o < baseDailyOcc; o++) {
-                            boolean isDrill = (drill != null && o == 0 && !task.isOverlappingBackfill());
-                            long startSec;
-                            if (isDrill) {
-                                startSec = Math.max(winStartSec, Math.min(winEndSec - 30,
-                                        curDate.atTime(drill.hourUtc(), 15).toEpochSecond(ZoneOffset.UTC)));
+                            if (o == 0 && drillSec != Long.MIN_VALUE) {
+                                startSecs[o] = drillSec;
                             } else {
-                                startSec = winStartSec + (long) (rng.nextDouble() * Math.max(1, winEndSec - winStartSec - 20));
+                                startSecs[o] = winStartSec + (long) (rng.nextDouble() * Math.max(1, winEndSec - winStartSec - 20));
+                            }
+                        }
+                        java.util.Arrays.sort(startSecs);
+                        boolean drillConsumed = false;
+
+                        for (int o = 0; o < baseDailyOcc; o++) {
+                            long startSec = startSecs[o];
+                            boolean isDrill = (!drillConsumed && drillSec != Long.MIN_VALUE && startSec == drillSec);
+                            if (isDrill) {
+                                drillConsumed = true;
                             }
                             Instant occStart = Instant.ofEpochSecond(startSec);
                             if (timeline.isPowerCut(occStart)) continue;
