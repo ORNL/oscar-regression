@@ -1308,7 +1308,7 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
           : [];
         const gammaOk = gammaRes.status === 200 && gammaItems.length > 0;
 
-        const laneUid = occDs.systemUid || `urn:osh:system:lane:lane-${String(band.lane).padStart(2, "0")}`;
+        const laneUid = `urn:osh:system:lane:lane-${String(band.lane).padStart(2, "0")}`;
         const dfRes = await timedJsonGet(
           request,
           ctx.viewerUrl(
@@ -1352,13 +1352,11 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
     await ctx.check({
       scenario,
       category: "spatial-query",
-      action: "verify 6-year wide spatial GPS bounding-box query across occupancy datastreams",
+      action: "verify 6-year wide spatial GPS bounding-box query across spatial datastreams",
       target: "/sensorhub/api/observations?bbox=-180,-90,180,90",
       expected: `HTTP 200, items.length > 0, latency < ${TEN_YEAR_SPATIAL_BBOX_MAX_MS}ms`,
     }, async () => {
-      const bboxPath = occupancyIdsParam
-        ? `/sensorhub/api/observations?dataStream=${encodeURIComponent(occupancyIdsParam)}&bbox=-180,-90,180,90&phenomenonTime=2020-01-01T00:00:00Z/2026-12-31T23:59:59Z&limit=20&f=json`
-        : `/sensorhub/api/observations?bbox=-180,-90,180,90&phenomenonTime=2020-01-01T00:00:00Z/2026-12-31T23:59:59Z&limit=20&f=json`;
+      const bboxPath = `/sensorhub/api/observations?bbox=-180,-90,180,90&phenomenonTime=2020-01-01T00:00:00Z/2026-12-31T23:59:59Z&limit=20&f=json`;
       const res = await timedJsonGet(request, ctx.viewerUrl(bboxPath), 30_000);
       const items = res.ok && res.json && typeof res.json === "object" &&
         Array.isArray((res.json as {items?: unknown[]}).items)
