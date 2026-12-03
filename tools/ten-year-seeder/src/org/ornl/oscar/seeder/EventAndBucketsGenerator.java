@@ -756,7 +756,7 @@ public final class EventAndBucketsGenerator {
                                 String emlJson = String.format(Locale.ROOT,
                                         "{\"result\":\"%s\",\"investigativeProbability\":%.4f,\"releaseProbability\":%.4f," +
                                         "\"gammaAlert\":%s,\"neutronAlert\":%s,\"vehicleClass\":1.0,\"vehicleLength\":%.2f," +
-                                        "\"sourceCount\":0,\"sources\":[]," +
+                                        "\"yellowLightMessage\":\"\",\"sourceCount\":0,\"sources\":[]," +
                                         "\"overallSourceType\":\"%s\",\"overallClassifierUsed\":\"ERNIE-VM250\"," +
                                         "\"overallXLocation1\":0.0,\"overallXLocation2\":0.0,\"overallYLocation\":0.0,\"overallZLocation\":0.0," +
                                         "\"overallProbabilityNonEmitting\":%.4f,\"overallProbabilityNORM\":%.4f,\"overallProbabilityThreat\":0.0}",
