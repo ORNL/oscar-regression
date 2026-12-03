@@ -108,6 +108,7 @@ async function main(): Promise<number> {
     vehicleOcrWorkflow: config.vehicleOcrWorkflow,
     cargoUffWorkflow: config.cargoUffWorkflow,
     cargoUffSmbConfigured: Boolean(config.cargoUffSmbShare),
+    subsystemDiagnosticsWorkflow: config.subsystemDiagnosticsWorkflow,
     federationWorkflow: config.federationWorkflow,
     federationPeerConfigured: Boolean(config.oscarFederatedPeerBaseUrl),
     ...(config.oscarFederatedPeerBaseUrl

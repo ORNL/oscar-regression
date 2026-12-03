@@ -94,6 +94,21 @@ import {navigateWithBoundedRetry} from "./navigation.js";
 import {RunReporter} from "./reporter.js";
 import {StorageProbeClient} from "./storage-probe.js";
 import {
+  assessSubsystemDiagnosticsRbac,
+  assessZeroInteractiveDuckDbOpens,
+  buildAdversarialPrivacyAnnotation,
+  DIAGNOSTICS_ENDPOINTS,
+  extractDuckDbOpenCounter,
+  hasNoStoreCacheControl,
+  validateAdvisorsPayload,
+  validateFleetExportPreviewPayload,
+  validateHostTrendsPayload,
+  validateLaneTrendsPayload,
+  validateNationalSummaryPayload,
+  validateSubsystemsPayload,
+  type InteractiveUiRequestRecord,
+} from "./subsystem-diagnostics.js";
+import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
   assessArchiveHealth,
@@ -785,6 +800,7 @@ export class RegressionScenarios {
     await this.scenario("sensorhub-admin", () => this.sensorHubAdmin());
     await this.scenario("status-of-health", () => this.statusOfHealthBaseline());
     await this.scenario("dashboard-health", () => this.dashboardHealthBaseline());
+    await this.scenario("subsystem-diagnostics", () => this.subsystemDiagnostics());
     await this.scenario("lane-video", () => this.laneVideo());
     await this.scenario("event-filtering", () => this.eventFiltering());
     await this.scenario("operational-views", () => this.operationalViews());
@@ -1971,55 +1987,110 @@ export class RegressionScenarios {
         category: "viewer",
         action: "customize and reset Dashboard widgets",
         target: "/",
-        expected: "toggling Lane Status, Events, and Map Preview updates DOM visibility and localStorage, shows the empty reset state when all are hidden, and restores all widgets on Reset",
+        expected: "toggling Lane Status, Events, and Map Preview updates DOM visibility and localStorage, shows the reset state when all are hidden, and restores default widget visibility on Reset (expanded on pre-4.1.0, collapsed exception strip on 4.1.0+)",
       }, async () => {
         await this.goto(page, "/");
+        await page.evaluate(() => {
+          window.localStorage.removeItem("oscar.dashboardWidgets.v1");
+          window.localStorage.removeItem("oscar.dashboardWidgetVisibility");
+        });
+        await page.reload({waitUntil: "domcontentloaded"});
         const bar = page.getByTestId("dashboard-widget-customization-bar");
         await bar.waitFor({timeout: this.config.uiTimeoutMs});
         const laneWidget = page.getByTestId("dashboard-widget-laneStatus");
+        const collapsedStrip = page.getByTestId("collapsed-lane-exception-strip");
+        const expandBtn = page.getByTestId("collapsed-lane-expand-btn");
         const eventWidget = page.getByTestId("dashboard-widget-eventTable");
         const quickViewWidget = page.getByTestId("dashboard-widget-quickView");
-        const initialAllVisible = (await laneWidget.count()) === 1 &&
+
+        const initialMode = await poll(
+          async () => {
+            if (await collapsedStrip.isVisible().catch(() => false)) return "collapsed" as const;
+            if ((await laneWidget.count()) === 1) return "expanded" as const;
+            return "loading" as const;
+          },
+          (mode) => mode !== "loading",
+          {timeoutMs: this.config.uiTimeoutMs, intervalMs: 150, description: "initial Dashboard Lane Status state"},
+        );
+        const defaultLaneStatusCollapsed = initialMode === "collapsed";
+        const collapsedStripVisibleInitially = defaultLaneStatusCollapsed &&
+          await collapsedStrip.isVisible().catch(() => false);
+        const initialAllVisible = !defaultLaneStatusCollapsed &&
+          (await laneWidget.count()) === 1 &&
           (await eventWidget.count()) === 1 &&
           (await quickViewWidget.count()) === 1;
 
+        let expandedAfterClick = !defaultLaneStatusCollapsed;
+        if (defaultLaneStatusCollapsed) {
+          await expandBtn.click();
+          await poll(
+            async () => (await laneWidget.count()) === 1 ||
+              (await page.locator('[data-testid^="lane-health-card-"]').count()) > 0,
+            Boolean,
+            {timeoutMs: this.config.uiTimeoutMs, intervalMs: 150, description: "Lane Status to expand from collapsed exception strip"},
+          );
+          expandedAfterClick = (await laneWidget.count()) === 1 ||
+            (await page.locator('[data-testid^="lane-health-card-"]').count()) > 0;
+        }
+
         await page.getByTestId("dashboard-widget-toggle-laneStatus").click();
-        await poll(async () => laneWidget.count(), (count) => count === 0, {
-          timeoutMs: 5_000,
-          intervalMs: 100,
-          description: "Lane Status widget to hide after toggle",
-        });
-        const laneStatusHiddenInDom = (await laneWidget.count()) === 0;
+        await poll(
+          async () => (await page.locator('[data-testid^="lane-health-card-"]').count()) === 0 &&
+            ((await laneWidget.count()) === 0 || (await collapsedStrip.isVisible().catch(() => false))),
+          Boolean,
+          {
+            timeoutMs: 5_000,
+            intervalMs: 100,
+            description: "Lane Status widget to hide/collapse after toggle",
+          },
+        );
+        const laneStatusHiddenInDom = (await page.locator('[data-testid^="lane-health-card-"]').count()) === 0 &&
+          ((await laneWidget.count()) === 0 || (await collapsedStrip.isVisible().catch(() => false)));
         const storedWhenLaneStatusHidden = await page.evaluate(() => {
-          const raw = window.localStorage.getItem("oscar.dashboardWidgets.v1");
+          const raw = window.localStorage.getItem("oscar.dashboardWidgets.v1") ??
+            window.localStorage.getItem("oscar.dashboardWidgetVisibility");
           return raw ? JSON.parse(raw) as {laneStatus?: boolean; eventTable?: boolean; quickView?: boolean} : null;
         });
 
         await page.getByTestId("dashboard-widget-toggle-eventTable").click();
         await page.getByTestId("dashboard-widget-toggle-quickView").click();
         const emptyReset = page.getByTestId("dashboard-empty-reset");
-        const allHiddenResetPromptVisible = await emptyReset.waitFor({timeout: 5_000})
+        const barReset = page.getByTestId("dashboard-widget-reset");
+        const resetControl = emptyReset.or(barReset).first();
+        const allHiddenResetPromptVisible = await resetControl.waitFor({timeout: 5_000})
           .then(() => true)
           .catch(() => false);
 
-        await emptyReset.click();
+        await resetControl.click();
         await poll(
-          async () => (await laneWidget.count()) === 1 &&
-            (await eventWidget.count()) === 1 &&
-            (await quickViewWidget.count()) === 1,
-          (restored) => restored,
+          async () => {
+            const coreRestored = (await eventWidget.count()) === 1 && (await quickViewWidget.count()) === 1;
+            if (!coreRestored) return false;
+            return defaultLaneStatusCollapsed
+              ? await collapsedStrip.isVisible().catch(() => false)
+              : (await laneWidget.count()) === 1;
+          },
+          Boolean,
           {timeoutMs: 5_000, intervalMs: 100, description: "Dashboard widgets to restore after Reset"},
         );
-        const restoredAfterResetInDom = (await laneWidget.count()) === 1 &&
-          (await eventWidget.count()) === 1 &&
-          (await quickViewWidget.count()) === 1;
+        const collapsedStripVisibleAfterReset = defaultLaneStatusCollapsed
+          ? await collapsedStrip.isVisible().catch(() => false)
+          : false;
+        const restoredAfterResetInDom = (await eventWidget.count()) === 1 &&
+          (await quickViewWidget.count()) === 1 &&
+          (defaultLaneStatusCollapsed ? collapsedStripVisibleAfterReset : (await laneWidget.count()) === 1);
         const storedAfterReset = await page.evaluate(() => {
-          const raw = window.localStorage.getItem("oscar.dashboardWidgets.v1");
+          const raw = window.localStorage.getItem("oscar.dashboardWidgets.v1") ??
+            window.localStorage.getItem("oscar.dashboardWidgetVisibility");
           return raw ? JSON.parse(raw) as {laneStatus?: boolean; eventTable?: boolean; quickView?: boolean} : null;
         });
 
         const passed = assessDashboardWidgetCustomization({
           initialAllVisible,
+          defaultLaneStatusCollapsed,
+          collapsedStripVisibleInitially,
+          expandedAfterClick,
+          collapsedStripVisibleAfterReset,
           laneStatusHiddenInDom,
           storedWhenLaneStatusHidden,
           allHiddenResetPromptVisible,
@@ -2029,7 +2100,9 @@ export class RegressionScenarios {
         const evidence = passed ? "" : await this.screenshotOnFailure(page, "dashboard-widget-customization-failed");
         return {
           passed,
-          observed: `initialAllVisible=${initialAllVisible}; laneStatusHidden=${laneStatusHiddenInDom}; ` +
+          observed: `mode=${defaultLaneStatusCollapsed ? "v4.1-collapsed" : "legacy-expanded"}; ` +
+            `initialAllVisible=${initialAllVisible}; collapsedStripInitially=${collapsedStripVisibleInitially}; ` +
+            `expandedAfterClick=${expandedAfterClick}; laneStatusHidden=${laneStatusHiddenInDom}; ` +
             `allHiddenResetPrompt=${allHiddenResetPromptVisible}; restored=${restoredAfterResetInDom}`,
           evidence,
         };
@@ -2129,7 +2202,11 @@ export class RegressionScenarios {
               ["/health", spec.health],
             ] as const) {
               await this.goto(page, routePath);
-              const headingVisible = await page.getByRole("heading", {name: expectedHeading, exact: true})
+              const headingLocator = routePath === "/"
+                ? page.getByRole("heading", {name: expectedHeading, exact: true})
+                  .or(page.getByTestId("collapsed-lane-exception-strip").getByText(expectedHeading, {exact: true}))
+                : page.getByRole("heading", {name: expectedHeading, exact: true});
+              const headingVisible = await headingLocator
                 .first()
                 .waitFor({timeout: this.config.uiTimeoutMs})
                 .then(() => true)
@@ -3205,8 +3282,38 @@ export class RegressionScenarios {
     } finally { await page.close(); }
   }
 
+  /**
+   * Ensure Dashboard Lane Status cards are expanded on `/` across both
+   * pre-4.1.0 (expanded by default) and 4.1.0+ (collapsed by default behind
+   * `collapsed-lane-exception-strip` with 1-click `collapsed-lane-expand-btn`).
+   */
+  private async ensureDashboardLaneStatusExpanded(page: Page): Promise<boolean> {
+    const expandBtn = page.getByTestId("collapsed-lane-expand-btn");
+    const firstCard = page.locator('[data-testid^="lane-health-card-"]').first();
+    const state = await poll(
+      async () => {
+        if (await firstCard.isVisible().catch(() => false)) return "expanded" as const;
+        if (await expandBtn.isVisible().catch(() => false)) return "collapsed" as const;
+        return "loading" as const;
+      },
+      (value) => value !== "loading",
+      {
+        timeoutMs: this.config.uiTimeoutMs,
+        intervalMs: 150,
+        description: "Dashboard Lane Status cards or collapsed exception strip to render",
+      },
+    );
+    if (state === "collapsed") {
+      await expandBtn.click();
+      await firstCard.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      return true;
+    }
+    return false;
+  }
+
   private async openDashboard(page: Page): Promise<Locator> {
     await this.goto(page, "/");
+    await this.ensureDashboardLaneStatusExpanded(page);
     const card = this.dashboardCard(page);
     await card.waitFor({timeout: this.config.uiTimeoutMs});
     return card;
@@ -3539,6 +3646,7 @@ export class RegressionScenarios {
       mixedOfflineObservations = 0;
       fixtureMode = "mixed";
       await page.reload({waitUntil: "domcontentloaded"});
+      await this.ensureDashboardLaneStatusExpanded(page);
       await card.waitFor({timeout: this.config.uiTimeoutMs});
       await this.check({
         scenario: "dashboard-health", category: "dashboard-health", action: "render one camera Offline independently",
@@ -3581,6 +3689,7 @@ export class RegressionScenarios {
       fixtureMode = "offline";
       forcedConnectionObservations = 0;
       await page.reload({waitUntil: "domcontentloaded"});
+      await this.ensureDashboardLaneStatusExpanded(page);
       await card.waitFor({timeout: this.config.uiTimeoutMs});
       await this.check({
         scenario: "dashboard-health", category: "dashboard-health", action: "render independent Offline connection states",
@@ -3653,6 +3762,7 @@ export class RegressionScenarios {
 
       fixtureMode = "live";
       await page.reload({waitUntil: "domcontentloaded"});
+      await this.ensureDashboardLaneStatusExpanded(page);
       await card.waitFor({timeout: this.config.uiTimeoutMs});
       await this.check({
         scenario: "dashboard-health", category: "dashboard-health", action: "recover live dashboard health after fixtures",
@@ -3708,6 +3818,591 @@ export class RegressionScenarios {
     }
   }
 
+  private async subsystemDiagnostics(): Promise<void> {
+    const capabilityMeta: CheckMetadata = {
+      scenario: "subsystem-diagnostics",
+      category: "subsystem-diagnostics",
+      action: "detect OSCAR v4.1.0+ Predictive Subsystem Health API capability",
+      target: DIAGNOSTICS_ENDPOINTS.subsystems,
+      expected: "OSCAR v4.1.0+ exposes /sensorhub/oscar/diagnostics/subsystems with HTTP 200",
+    };
+
+    if (this.config.subsystemDiagnosticsWorkflow === "disabled") {
+      this.skip(capabilityMeta, "SUBSYSTEM_DIAGNOSTICS_WORKFLOW=disabled");
+      return;
+    }
+
+    const page = await this.browser.oscarPage();
+    const csrfHeaders = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+    };
+    const createdAnnotationIds: string[] = [];
+
+    const readBackendLogsSince = async (sinceIso: string): Promise<string | null> => {
+      if (!this.config.oscarSshTarget || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(sinceIso)) {
+        return null;
+      }
+      const sshArgs = [
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        ...(this.config.sshIdentityFile
+          ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
+          : []),
+        this.config.oscarSshTarget,
+        `docker logs --since '${sinceIso}' oscar-oscar-1 2>&1 || docker logs --since '${sinceIso}' oscar 2>&1`,
+      ];
+      try {
+        const {stdout} = await execFileAsync("ssh", sshArgs, {maxBuffer: 8 * 1024 * 1024, timeout: 15_000});
+        return stdout;
+      } catch {
+        return null;
+      }
+    };
+
+    const probeDuckDbCounter = async (): Promise<number | null> => {
+      for (const path of [
+        `${DIAGNOSTICS_ENDPOINTS.hostTrends}?days=1`,
+        `${DIAGNOSTICS_ENDPOINTS.subsystems}?windowDays=1`,
+      ]) {
+        const res = await page.context().request.get(this.viewerUrl(path), {
+          headers: {Accept: "application/json"},
+        }).catch(() => null);
+        if (!res) continue;
+        try {
+          if (!res.ok()) continue;
+          const body: unknown = await res.json().catch(() => null);
+          const counter = extractDuckDbOpenCounter(body);
+          if (counter !== null) return counter;
+        } finally {
+          await res.dispose();
+        }
+      }
+      return null;
+    };
+
+    try {
+      const probeRes = await page.context().request.get(
+        this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems),
+        {headers: {Accept: "application/json"}},
+      );
+      const probeStatus = probeRes.status();
+      const probeHeaders = probeRes.headers();
+      const probeJson: unknown = probeStatus === 200 ? await probeRes.json().catch(() => null) : null;
+      await probeRes.dispose();
+
+      const requireV41 = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 0);
+      if (probeStatus === 404) {
+        if (this.config.subsystemDiagnosticsWorkflow === "auto" && !requireV41) {
+          this.skip(
+            capabilityMeta,
+            `${DIAGNOSTICS_ENDPOINTS.subsystems} returned HTTP 404 on pre-4.1.0 build (${this.config.storageExpectedRelease}); auto-skipping`,
+          );
+        } else {
+          this.reporter.outcome(
+            capabilityMeta.scenario,
+            capabilityMeta.category,
+            capabilityMeta.action,
+            capabilityMeta.target,
+            capabilityMeta.expected,
+            `HTTP 404 (workflow=${this.config.subsystemDiagnosticsWorkflow}, expectedRelease=${this.config.storageExpectedRelease})`,
+            "incorrect",
+            0,
+          );
+        }
+        return;
+      }
+
+      let resolvedLaneUid = this.config.testLaneLabel;
+      if (probeJson && typeof probeJson === "object" && !Array.isArray(probeJson)) {
+        const fleetRows = (probeJson as {fleetMatrix?: {rows?: Array<{targetUid?: string; label?: string}>}})
+          .fleetMatrix?.rows;
+        const matchedRow = Array.isArray(fleetRows)
+          ? fleetRows.find((r) => String(r.label ?? "").toLowerCase() === this.config.testLaneLabel.toLowerCase())
+          : undefined;
+        if (matchedRow?.targetUid) resolvedLaneUid = matchedRow.targetUid;
+      }
+
+      // 1. Core REST API contracts & registered modular advisors
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "validate v4.1.0 diagnostics REST contracts and all 6 modular advisors",
+        target: "/sensorhub/oscar/diagnostics/{subsystems,national-summary,advisors,host/trends,lanes/*/trends}",
+        expected: "all 5 endpoints return HTTP 200, Cache-Control: no-store, schemaVersion: 1, valid contracts, and all 6 modular advisors",
+      }, async () => {
+        const subsCheck = validateSubsystemsPayload(probeJson);
+        const subsNoStore = hasNoStoreCacheControl(probeHeaders);
+
+        const fetchJson = async (path: string) => {
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const headers = res.headers();
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore: hasNoStoreCacheControl(headers), body};
+        };
+
+        const [national, advisors, hostTrends, laneTrends] = await Promise.all([
+          fetchJson(DIAGNOSTICS_ENDPOINTS.nationalSummary),
+          fetchJson(DIAGNOSTICS_ENDPOINTS.advisors),
+          fetchJson(`${DIAGNOSTICS_ENDPOINTS.hostTrends}?days=30`),
+          fetchJson(`${DIAGNOSTICS_ENDPOINTS.laneTrends(resolvedLaneUid)}?days=30`),
+        ]);
+
+        const nationalCheck = validateNationalSummaryPayload(national.body);
+        const advisorsCheck = validateAdvisorsPayload(advisors.body);
+        const hostCheck = validateHostTrendsPayload(hostTrends.body);
+        const laneCheck = validateLaneTrendsPayload(laneTrends.body, resolvedLaneUid);
+
+        const passed = probeStatus === 200 && subsNoStore && subsCheck.valid &&
+          national.status === 200 && national.noStore && nationalCheck.valid &&
+          advisors.status === 200 && advisors.noStore && advisorsCheck.valid &&
+          hostTrends.status === 200 && hostTrends.noStore && hostCheck.valid &&
+          laneTrends.status === 200 && laneTrends.noStore && laneCheck.valid;
+
+        return {
+          passed,
+          observed: [
+            `subsystems=${probeStatus}/noStore=${subsNoStore}/valid=${subsCheck.valid}${subsCheck.reason ? `(${subsCheck.reason})` : ""}`,
+            `national=${national.status}/noStore=${national.noStore}/valid=${nationalCheck.valid}${nationalCheck.reason ? `(${nationalCheck.reason})` : ""}`,
+            `advisors=${advisors.status}/noStore=${advisors.noStore}/valid=${advisorsCheck.valid}/ids=[${advisorsCheck.advisorIds.join(",")}]${advisorsCheck.missingRequired.length ? `/missing=[${advisorsCheck.missingRequired.join(",")}]` : ""}`,
+            `hostTrends=${hostTrends.status}/noStore=${hostTrends.noStore}/valid=${hostCheck.valid}${hostCheck.reason ? `(${hostCheck.reason})` : ""}`,
+            `laneTrends(${resolvedLaneUid})=${laneTrends.status}/noStore=${laneTrends.noStore}/valid=${laneCheck.valid}${laneCheck.reason ? `(${laneCheck.reason})` : ""}`,
+          ].join("; "),
+        };
+      });
+
+      // 2. RBAC on write & export endpoints (unauthenticated, ephemeral viewer/operator, admin)
+      let adversarialSentinels: string[] = [];
+      let adminPreviewPayload: unknown = null;
+      let adminPreviewNoStore = false;
+
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "security",
+        action: "enforce RBAC on subsystem diagnostics write and fleet export endpoints",
+        target: "POST /service-annotations and POST /fleet-export/preview",
+        expected: "unauthenticated and viewer requests are rejected (401/403), operator may post annotations but not export, and admin succeeds with HTTP 200 + Cache-Control: no-store",
+      }, async () => {
+        const exportReqBody = {
+          windowDays: 90,
+          pseudonymMode: "EPHEMERAL_PER_EXPORT",
+          climateTags: ["HUMID_COASTAL"],
+          dailyThroughputTier: "1K_TO_5K",
+        };
+        const {payload: canaryAnnotation, sentinels} = buildAdversarialPrivacyAnnotation(
+          resolvedLaneUid,
+          this.config.testLaneLabel,
+          this.reporter.runId,
+        );
+        adversarialSentinels = [...sentinels, this.config.targetHost];
+
+        const [unauthGet, unauthAnn, unauthExport] = await Promise.all([
+          this.browser.unauthenticatedOscarGet(DIAGNOSTICS_ENDPOINTS.subsystems),
+          this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.serviceAnnotations, canaryAnnotation),
+          this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.fleetExportPreview, exportReqBody),
+        ]);
+
+        const shortId = randomUUID().slice(0, 8);
+        const ephemeralViewer = `regdiagv${shortId}`;
+        const ephemeralOperator = `regdiago${shortId}`;
+        const ephemeralPassword = `RegDiag!${randomUUID().replaceAll("-", "").slice(0, 14)}9A`;
+        let viewerCreated = false;
+        let operatorCreated = false;
+        let viewerGetSubsystemsStatus: number | undefined;
+        let viewerPostAnnotationStatus: number | undefined;
+        let viewerPostFleetExportStatus: number | undefined;
+        let operatorPostAnnotationStatus: number | undefined;
+        let operatorPostFleetExportStatus: number | undefined;
+
+        const createEphemeralUser = async (username: string, role: "viewer" | "operator"): Promise<boolean> => {
+          const res = await page.context().request.post(
+            this.viewerUrl("/sensorhub/session/admin/users"),
+            {
+              headers: csrfHeaders,
+              data: {
+                username,
+                displayName: `Regression Diagnostics ${role}`,
+                role,
+                allowedViews: [],
+                password: ephemeralPassword,
+                mustChangePassword: false,
+              },
+            },
+          ).catch(() => null);
+          if (!res) return false;
+          const ok = res.status() === 200 || res.status() === 201;
+          await res.dispose();
+          return ok;
+        };
+
+        const deleteEphemeralUser = async (username: string): Promise<void> => {
+          await page.context().request.delete(
+            this.viewerUrl(`/sensorhub/session/admin/users/${encodeURIComponent(username)}`),
+            {headers: csrfHeaders, data: {}},
+          ).then((r) => r.dispose()).catch(() => undefined);
+        };
+
+        try {
+          viewerCreated = await createEphemeralUser(ephemeralViewer, "viewer");
+          if (viewerCreated) {
+            await this.browser.withAuthenticatedUserContext(ephemeralViewer, ephemeralPassword, async (ctx) => {
+              const gRes = await ctx.request.get(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems), {
+                headers: {Accept: "application/json"},
+              });
+              viewerGetSubsystemsStatus = gRes.status();
+              await gRes.dispose();
+
+              const aRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.serviceAnnotations), {
+                headers: csrfHeaders,
+                data: canaryAnnotation,
+              });
+              viewerPostAnnotationStatus = aRes.status();
+              await aRes.dispose();
+
+              const eRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.fleetExportPreview), {
+                headers: csrfHeaders,
+                data: exportReqBody,
+              });
+              viewerPostFleetExportStatus = eRes.status();
+              await eRes.dispose();
+            });
+          }
+
+          operatorCreated = await createEphemeralUser(ephemeralOperator, "operator");
+          if (operatorCreated) {
+            await this.browser.withAuthenticatedUserContext(ephemeralOperator, ephemeralPassword, async (ctx) => {
+              const opAnnotation = {
+                ...canaryAnnotation,
+                summary: `[REGRESSION-RBAC-CHECK ${shortId}] Operator annotation check`,
+              };
+              const aRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.serviceAnnotations), {
+                headers: csrfHeaders,
+                data: opAnnotation,
+              });
+              operatorPostAnnotationStatus = aRes.status();
+              if (aRes.ok()) {
+                const body = (await aRes.json().catch(() => null)) as {
+                  annotationId?: string;
+                  serviceAnnotation?: {annotationId?: string};
+                } | null;
+                const id = body?.annotationId ?? body?.serviceAnnotation?.annotationId;
+                if (id) createdAnnotationIds.push(id);
+              }
+              await aRes.dispose();
+
+              const eRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.fleetExportPreview), {
+                headers: csrfHeaders,
+                data: exportReqBody,
+              });
+              operatorPostFleetExportStatus = eRes.status();
+              await eRes.dispose();
+            });
+          }
+        } finally {
+          if (viewerCreated) await deleteEphemeralUser(ephemeralViewer);
+          if (operatorCreated) await deleteEphemeralUser(ephemeralOperator);
+        }
+
+        // Admin writes the adversarial canary service annotation and previews fleet export
+        const adminAnnRes = await page.context().request.post(
+          this.viewerUrl(DIAGNOSTICS_ENDPOINTS.serviceAnnotations),
+          {headers: csrfHeaders, data: canaryAnnotation},
+        );
+        const adminPostAnnotationStatus = adminAnnRes.status();
+        const adminAnnNoStore = hasNoStoreCacheControl(adminAnnRes.headers());
+        if (adminAnnRes.ok()) {
+          const body = (await adminAnnRes.json().catch(() => null)) as {
+            annotationId?: string;
+            serviceAnnotation?: {annotationId?: string};
+          } | null;
+          const id = body?.annotationId ?? body?.serviceAnnotation?.annotationId;
+          if (id) createdAnnotationIds.push(id);
+        }
+        await adminAnnRes.dispose();
+
+        const adminExportRes = await page.context().request.post(
+          this.viewerUrl(DIAGNOSTICS_ENDPOINTS.fleetExportPreview),
+          {headers: csrfHeaders, data: exportReqBody},
+        );
+        const adminPostFleetExportStatus = adminExportRes.status();
+        adminPreviewNoStore = hasNoStoreCacheControl(adminExportRes.headers());
+        adminPreviewPayload = adminPostFleetExportStatus === 200
+          ? await adminExportRes.json().catch(() => null)
+          : null;
+        await adminExportRes.dispose();
+
+        const rbac = assessSubsystemDiagnosticsRbac({
+          unauthGetSubsystemsStatus: unauthGet.status,
+          unauthPostAnnotationStatus: unauthAnn.status,
+          unauthPostFleetExportStatus: unauthExport.status,
+          adminPostAnnotationStatus,
+          adminPostFleetExportStatus,
+          viewerChecksExecuted: viewerCreated,
+          ...(viewerGetSubsystemsStatus !== undefined ? {viewerGetSubsystemsStatus} : {}),
+          ...(viewerPostAnnotationStatus !== undefined ? {viewerPostAnnotationStatus} : {}),
+          ...(viewerPostFleetExportStatus !== undefined ? {viewerPostFleetExportStatus} : {}),
+          operatorChecksExecuted: operatorCreated,
+          ...(operatorPostAnnotationStatus !== undefined ? {operatorPostAnnotationStatus} : {}),
+          ...(operatorPostFleetExportStatus !== undefined ? {operatorPostFleetExportStatus} : {}),
+        });
+
+        return {
+          passed: rbac.passed && adminAnnNoStore && adminPreviewNoStore,
+          observed: `${rbac.summary}; adminAnnNoStore=${adminAnnNoStore}; adminPreviewNoStore=${adminPreviewNoStore}`,
+        };
+      });
+
+      // 3. Adversarial Voluntary Fleet Reliability Export Privacy Checklist
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "privacy",
+        action: "verify Voluntary Fleet Reliability Export privacy checklist and adversarial redaction",
+        target: DIAGNOSTICS_ENDPOINTS.fleetExportPreview,
+        expected: "privacyChecklist passes with 0 site names, 0 IPs/hostnames, 0 GPS, 0 vehicle/media IDs, 0 operator free text, and zero leakage of injected canary annotation sentinels",
+      }, async () => {
+        const privacy = validateFleetExportPreviewPayload(adminPreviewPayload, adversarialSentinels);
+        return {
+          passed: privacy.passed && adminPreviewNoStore,
+          observed: `${privacy.checklistSummary}; noStore=${adminPreviewNoStore}; violations=${privacy.violations.join(" | ") || "none"}`,
+        };
+      });
+
+      // 4. Fresh-storage Dashboard `/` collapsed-by-default exception strip + 1-click expand/restore
+      //    AND capture network/DuckDB metrics across `/` and `/health` loads
+      const observedInteractiveRequests: InteractiveUiRequestRecord[] = [];
+      const duckDbCounterBefore = await probeDuckDbCounter();
+      const beforeUiLoadIso = new Date().toISOString();
+
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "viewer",
+        action: "verify Dashboard collapsed-by-default Lane Status exception strip and 1-click expand/restore",
+        target: "/",
+        expected: "with fresh browser storage, collapsed-lane-exception-strip renders by default so Active Alarm Table is above the fold, collapsed-lane-expand-btn reveals Lane Status cards, and collapsing restores cleanly",
+      }, async () => {
+        return this.browser.withAuthenticatedUserContext(
+          this.config.oscarUsername,
+          this.config.oscarPassword,
+          async (freshCtx) => {
+            const freshPage = await freshCtx.newPage();
+            const recordRequest = (req: Request) => {
+              observedInteractiveRequests.push({method: req.method(), url: req.url()});
+            };
+            freshPage.on("request", recordRequest);
+            try {
+              await freshPage.goto(this.viewerUrl("/"), {waitUntil: "domcontentloaded"});
+              const strip = freshPage.getByTestId("collapsed-lane-exception-strip");
+              const expandBtn = freshPage.getByTestId("collapsed-lane-expand-btn");
+              const eventWidget = freshPage.getByTestId("dashboard-widget-eventTable");
+              const cards = freshPage.locator('[data-testid^="lane-health-card-"]');
+
+              const stripVisibleByDefault = await strip.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+                .then(() => true)
+                .catch(() => false);
+              const cardsCollapsedInitially = (await cards.count()) === 0;
+              await eventWidget.waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+              const eventBox = await eventWidget.boundingBox().catch(() => null);
+              const viewportHeight = freshPage.viewportSize()?.height ?? 1000;
+              const alarmTableAboveFold = Boolean(eventBox && eventBox.y < viewportHeight);
+
+              let expandedCardsCount = 0;
+              if (stripVisibleByDefault && await expandBtn.isVisible().catch(() => false)) {
+                await expandBtn.click();
+                await cards.first().waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+                expandedCardsCount = await cards.count();
+              }
+
+              // Collapse/restore cleanly
+              let restoredCollapsed = false;
+              const toggleLaneBtn = freshPage.getByTestId("dashboard-widget-toggle-laneStatus");
+              const resetBtn = freshPage.getByTestId("dashboard-widget-reset");
+              if (await toggleLaneBtn.isVisible().catch(() => false)) {
+                await toggleLaneBtn.click();
+              } else if (await resetBtn.isVisible().catch(() => false)) {
+                await resetBtn.click();
+              }
+              restoredCollapsed = await poll(
+                async () => (await strip.isVisible().catch(() => false)) && (await cards.count()) === 0,
+                Boolean,
+                {timeoutMs: 10_000, intervalMs: 150, description: "collapsed-lane-exception-strip to restore"},
+              ).catch(() => false);
+
+              const passed = stripVisibleByDefault &&
+                cardsCollapsedInitially &&
+                alarmTableAboveFold &&
+                expandedCardsCount > 0 &&
+                restoredCollapsed;
+              const evidence = passed ? "" : await this.screenshotOnFailure(freshPage, "subsystem-diagnostics-dashboard-strip");
+              return {
+                passed,
+                observed: `stripDefault=${stripVisibleByDefault}; collapsedInitially=${cardsCollapsedInitially}; ` +
+                  `alarmTableAboveFold=${alarmTableAboveFold}(y=${eventBox ? Math.round(eventBox.y) : "none"}); ` +
+                  `expandedCards=${expandedCardsCount}; restoredCollapsed=${restoredCollapsed}`,
+                evidence,
+              };
+            } finally {
+              freshPage.off("request", recordRequest);
+              await freshPage.close().catch(() => undefined);
+            }
+          },
+          {attachTelemetry: true},
+        );
+      });
+
+      // 5. `/health` Diagnostics Console, Domain Tabs, Fleet Matrix & Admin Fleet Export Preview Dialog
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "viewer",
+        action: "render /health diagnostics console, domain tabs, fleet health matrix, and FleetReliabilityExportDialog preview",
+        target: "/health",
+        expected: "diagnostics-console, diagnostics-domain-tabs, fleet-health-matrix, and admin FleetReliabilityExportDialog preview render cleanly without JS errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const recordRequest = (req: Request) => {
+          observedInteractiveRequests.push({method: req.method(), url: req.url()});
+        };
+        page.on("request", recordRequest);
+        try {
+          await this.goto(page, "/health");
+          const consoleEl = page.getByTestId("diagnostics-console");
+          const domainTabs = page.getByTestId("diagnostics-domain-tabs");
+          const matrix = page.getByTestId("fleet-health-matrix");
+          const openExportBtn = page.getByTestId("diagnostics-open-fleet-export-btn");
+
+          const consoleVisible = await consoleEl.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          const tabsVisible = await domainTabs.waitFor({state: "visible", timeout: 10_000})
+            .then(() => true)
+            .catch(() => false);
+          const matrixVisible = await matrix.waitFor({state: "visible", timeout: 10_000})
+            .then(() => true)
+            .catch(() => false);
+
+          let exportDialogVisible = false;
+          let checklistVisible = false;
+          let previewJsonVisible = false;
+          let previewJsonClean = false;
+
+          if (await openExportBtn.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false)) {
+            await openExportBtn.click();
+            const dialog = page.getByTestId("fleet-reliability-export-dialog");
+            exportDialogVisible = await dialog.waitFor({state: "visible", timeout: 10_000})
+              .then(() => true)
+              .catch(() => false);
+            if (exportDialogVisible) {
+              const checklistEl = dialog.getByTestId("fleet-export-privacy-checklist");
+              const previewEl = dialog.getByTestId("fleet-export-preview-json");
+              checklistVisible = await checklistEl.waitFor({state: "visible", timeout: 15_000})
+                .then(() => true)
+                .catch(() => false);
+              previewJsonVisible = await previewEl.waitFor({state: "visible", timeout: 15_000})
+                .then(() => true)
+                .catch(() => false);
+              if (previewJsonVisible) {
+                const previewText = (await previewEl.innerText().catch(() => "")).toLowerCase();
+                previewJsonClean = previewText.includes("oscar_voluntary_fleet_reliability") &&
+                  !adversarialSentinels.some((s) => s.length >= 4 && previewText.includes(s.toLowerCase()));
+              }
+              await page.keyboard.press("Escape").catch(() => undefined);
+              await dialog.waitFor({state: "hidden", timeout: 5_000}).catch(() => undefined);
+            }
+          }
+
+          const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+          const zeroPageErrors = afterPageErrors === beforePageErrors;
+          const passed = consoleVisible && tabsVisible && matrixVisible &&
+            exportDialogVisible && checklistVisible && previewJsonVisible && previewJsonClean && zeroPageErrors;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-health-console");
+          return {
+            passed,
+            observed: `console=${consoleVisible}; tabs=${tabsVisible}; matrix=${matrixVisible}; ` +
+              `exportDialog=${exportDialogVisible}; checklist=${checklistVisible}; previewJson=${previewJsonVisible}; ` +
+              `previewClean=${previewJsonClean}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+            evidence,
+          };
+        } finally {
+          page.off("request", recordRequest);
+        }
+      });
+
+      // 6. Zero interactive DuckDB opens across `/` and `/health` loads
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "performance",
+        action: "verify 0 interactive DuckDB session opens during / and /health loads",
+        target: "/ and /health",
+        expected: "loading Dashboard and Status of Health opens 0 interactive DuckDB sessions",
+      }, async () => {
+        const duckDbCounterAfter = await probeDuckDbCounter();
+        const backendLogs = await readBackendLogsSince(beforeUiLoadIso);
+        const assessment = assessZeroInteractiveDuckDbOpens({
+          requests: observedInteractiveRequests,
+          expectedOrigin: this.config.oscarBaseUrl,
+          counterBefore: duckDbCounterBefore,
+          counterAfter: duckDbCounterAfter,
+          logText: backendLogs,
+        });
+        return {
+          passed: assessment.passed,
+          observed: assessment.suspiciousRequests.length > 0
+            ? `${assessment.observed}; suspicious=${assessment.suspiciousRequests.join(" | ")}`
+            : assessment.observed,
+        };
+      });
+
+      // 7. `/lane-view` Long-Term Health Section
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "viewer",
+        action: "render /lane-view lane-long-term-health-section cleanly without JS errors",
+        target: `/lane-view?name=${this.config.testLaneLabel}`,
+        expected: "lane-long-term-health-section renders cleanly on /lane-view with 0 new page errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        await this.goto(page, `/lane-view?name=${encodeURIComponent(this.config.testLaneLabel)}`);
+        const section = page.getByTestId("lane-long-term-health-section");
+        let sectionVisible = await section.waitFor({state: "visible", timeout: 15_000})
+          .then(() => true)
+          .catch(() => false);
+        if (!sectionVisible) {
+          // Fallback: navigate from Dashboard card if direct query route requires hydrated lane context
+          await this.openDashboard(page);
+          await this.dashboardCard(page).getByRole("link").click();
+          await page.waitForURL((url) => normalizePathname(url.pathname) === "/lane-view", {
+            timeout: this.config.uiTimeoutMs,
+          });
+          sectionVisible = await section.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+        }
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const zeroPageErrors = afterPageErrors === beforePageErrors;
+        const passed = sectionVisible && zeroPageErrors;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-lane-view");
+        return {
+          passed,
+          observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+          evidence,
+        };
+      });
+    } finally {
+      for (const annotationId of createdAnnotationIds) {
+        await page.context().request.delete(
+          this.viewerUrl(`${DIAGNOSTICS_ENDPOINTS.serviceAnnotations}/${encodeURIComponent(annotationId)}`),
+          {headers: csrfHeaders, data: {}},
+        ).then((r) => r.dispose()).catch(() => undefined);
+      }
+      await page.close();
+    }
+  }
+
   private async laneVideo(): Promise<void> {
     const page = await this.browser.oscarPage();
     let observedM3u8Url = "";
@@ -3719,6 +4414,7 @@ export class RegressionScenarios {
     page.on("response", captureM3u8);
     try {
       await this.goto(page, "/");
+      await this.ensureDashboardLaneStatusExpanded(page);
       const laneSection = page.getByTestId("dashboard-widget-laneStatus");
       const laneLabel = laneSection.getByText(this.config.testLaneLabel, {exact: true});
       await laneLabel.first().waitFor({timeout: this.config.uiTimeoutMs});
@@ -3914,6 +4610,7 @@ export class RegressionScenarios {
           expected: "all configured cameras on the multi-camera lane serve distinct live .m3u8 manifests and decode advancing video frames",
         }, async () => {
           await this.goto(page, "/");
+          await this.ensureDashboardLaneStatusExpanded(page);
           const cards = page.locator('[data-testid^="lane-health-card-"]');
           await cards.first().waitFor({timeout: this.config.uiTimeoutMs});
           const multiLane = await cards.evaluateAll((nodes) => {
@@ -4831,6 +5528,7 @@ export class RegressionScenarios {
         }, async () => {
           await this.goto(page, `/?view=${encodeURIComponent(key)}`);
           await scopedViewIndicatorLocator(page, key).waitFor({timeout: this.config.uiTimeoutMs});
+          await this.ensureDashboardLaneStatusExpanded(page);
 
           const dashboardCards = page.locator('[data-testid^="lane-health-card-"]');
           const readDashboardCards = async () => (await dashboardCards.evaluateAll((elements) => elements.map((element) => ({
@@ -5798,6 +6496,7 @@ export class RegressionScenarios {
         expected: "Lane View Fault Table lists Fault - Gamma High, Fault - Gamma Low, Fault - Neutron High, and Tamper with valid timestamps",
       }, async () => {
         await this.goto(page, "/");
+        await this.ensureDashboardLaneStatusExpanded(page);
         await page.getByTestId(`lane-health-card-${this.config.testLaneLabel}`).getByRole("link").click();
         await page.waitForURL(/\/lane-view/, {timeout: this.config.uiTimeoutMs});
         const faultToggle = page.getByRole("button", {name: /fault table/i});
@@ -5857,6 +6556,7 @@ export class RegressionScenarios {
     const page = await this.browser.oscarPage();
     try {
       await this.goto(page, "/");
+      await this.ensureDashboardLaneStatusExpanded(page);
       const cameras = this.dashboardCard(page).locator(
         `[data-testid="lane-health-${this.config.testLaneLabel}-camera"]`,
       );

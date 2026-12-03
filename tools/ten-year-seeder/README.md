@@ -44,6 +44,16 @@ python3 generate_ten_year_uff.py \
   --out-root /mnt/oscar-10yr/@uff_share/smb-ten-year-archive \
   --workers 20 --limit 12000
 
+# Stage 6 (OSCAR v4.1.0+ Predictive Subsystem Health monthly .ndjson.gz rollups + annotations.v1.json)
+# Writes <stateRoot>/subsystem-health/rollups/{lanes,mobile,host}/YYYY-MM.ndjson.gz + annotations.v1.json
+# modeling Lane07 diurnal PMT oscillation + post-tamper alignment recovery, Lane12 shift-hour Gamma High
+# bursts, Lane19 chattering tamper + ghost occupancies + missing speed, Lane24 early-morning neutron
+# corona + HV shorting spikes, site-wide 3h Rn-222->Pb-214 rainfall washout, correlated 5-lane network
+# dropout burst, RS350-Unit01 & KromekD5-Unit02 battery/stabilization drift, and host NVMe/UPS wear.
+npx tsx generate-subsystem-health.mjs \
+  --state-root /mnt/oscar-10yr/@oscar_state \
+  --days 3652 --end-date 2026-12-01 --lanes 50 --seed 20261201
+
 # Year-10 Live Torture & Unknown-Unknown Verification Suite
 OSCAR_PASSWORD="<admin-password>" UFF_SMB_HOST=uff-smb UFF_SMB_PASS="<smb-password>" \
   node verify-ten-year-torture.mjs

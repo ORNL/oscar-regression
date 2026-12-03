@@ -121,6 +121,29 @@ test("configuration accepts the dashboard-health scenario", () => {
   });
 });
 
+test("configuration accepts subsystem-diagnostics workflow modes, scenario filter, and remote suite lease", () => {
+  for (const mode of ["auto", "required", "disabled"] as const) {
+    withEnvironment({
+      ...baseEnvironment,
+      SUBSYSTEM_DIAGNOSTICS_WORKFLOW: mode,
+      STORAGE_EXPECTED_RELEASE: "4.1.0",
+    }, () => {
+      const config = loadConfig(["--profile", "smoke", "--scenario", "subsystem-diagnostics"]);
+      assert.equal(config.subsystemDiagnosticsWorkflow, mode);
+      assert.equal(config.storageExpectedRelease, "4.1.0");
+      assert.deepEqual([...config.scenarioFilter], ["subsystem-diagnostics"]);
+      assert.equal(requiresRemoteSuiteLease(config), true);
+    });
+  }
+
+  withEnvironment({...baseEnvironment, SUBSYSTEM_DIAGNOSTICS_WORKFLOW: "invalid"}, () => {
+    assert.throws(
+      () => loadConfig([]),
+      /SUBSYSTEM_DIAGNOSTICS_WORKFLOW must be auto, required, or disabled/,
+    );
+  });
+});
+
 test("full storage lifecycle requires an exact disposable-storage acknowledgement", () => {
   withEnvironment({...baseEnvironment, STORAGE_WORKFLOW: "required", OSCAR_SSH_TARGET: "tester@192.0.2.10",
     OSCAR_RELEASE_DIR: "/opt/oscar-test",

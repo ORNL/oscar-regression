@@ -478,6 +478,83 @@ export class BrowserHarness {
     }
   }
 
+  async unauthenticatedOscarPost(
+    path: string,
+    data: unknown,
+  ): Promise<{status: number; cacheControl: string}> {
+    if (!this.browser) throw new Error("Browser harness is not started");
+    const context = await this.browser.newContext({ignoreHTTPSErrors: true});
+    try {
+      const response = await context.request.post(
+        new URL(path, `${this.config.oscarBaseUrl}/`).toString(),
+        {
+          maxRedirects: 0,
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+          },
+          data,
+        },
+      );
+      try {
+        return {
+          status: response.status(),
+          cacheControl: response.headers()["cache-control"] ?? "",
+        };
+      } finally {
+        await response.dispose();
+      }
+    } finally {
+      await context.close();
+    }
+  }
+
+  /**
+   * Run an operation inside a fresh, isolated BrowserContext authenticated as
+   * the given OSCAR user (clean localStorage/cookies, closed unconditionally in
+   * `finally`). Useful for pristine-storage UI checks and ephemeral RBAC tests.
+   */
+  async withAuthenticatedUserContext<T>(
+    username: string,
+    password: string,
+    operation: (context: BrowserContext) => Promise<T>,
+    options?: {attachTelemetry?: boolean},
+  ): Promise<T> {
+    if (!this.browser) throw new Error("Browser harness is not started");
+    const context = await this.browser.newContext({
+      ignoreHTTPSErrors: true,
+      httpCredentials: {username, password},
+      viewport: {width: 1600, height: 1000},
+      locale: "en-US",
+    });
+    context.setDefaultTimeout(this.config.uiTimeoutMs);
+    context.setDefaultNavigationTimeout(this.config.uiTimeoutMs);
+    if (options?.attachTelemetry) {
+      this.attachContext(context, "viewer");
+    }
+    try {
+      const loginPage = await context.newPage();
+      try {
+        await loginPage.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
+        const usernameField = loginPage.getByLabel("Username");
+        if (await usernameField.isVisible().catch(() => false)) {
+          await usernameField.fill(username);
+          await loginPage.getByLabel("Password").fill(password);
+          await Promise.all([
+            loginPage.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
+            loginPage.getByRole("button", {name: "Sign in", exact: true}).click(),
+          ]);
+        }
+      } finally {
+        await loginPage.close();
+      }
+      return await operation(context);
+    } finally {
+      await context.close().catch(() => undefined);
+    }
+  }
+
   alarmTransferCameraFixture(): AlarmTransferCameraFixture | undefined {
     return this.alarmTransferCameraFixtureValue;
   }

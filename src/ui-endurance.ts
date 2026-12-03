@@ -1394,10 +1394,20 @@ class UiEnduranceRunner {
         }
       }
       await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.uiTimeoutMs});
+      if (expectedCardCount !== undefined) {
+        const expandBtn = page.getByTestId("collapsed-lane-expand-btn");
+        if (await expandBtn.isVisible().catch(() => false)) {
+          await expandBtn.click().catch(() => undefined);
+        }
+      }
       await poll(
         async () => {
           let renderedCardCount: number | undefined;
           if (expectedCardCount !== undefined) {
+            const expandBtn = page.getByTestId("collapsed-lane-expand-btn");
+            if (await expandBtn.isVisible().catch(() => false)) {
+              await expandBtn.click().catch(() => undefined);
+            }
             renderedCardCount = (await this.readCardLanes(page)).length;
             if (renderedCardCount >= expectedCardCount && cardsReadyAtMs === null) {
               cardsReadyAtMs = Date.now();

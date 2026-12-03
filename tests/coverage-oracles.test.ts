@@ -277,6 +277,37 @@ test("assessDashboardWidgetCustomization and assessLaneViewStatusTableFaults val
     }),
     false,
   );
+  // OSCAR v4.1.0+ collapsed-by-default Lane Status exception strip
+  assert.equal(
+    assessDashboardWidgetCustomization({
+      initialAllVisible: false,
+      defaultLaneStatusCollapsed: true,
+      collapsedStripVisibleInitially: true,
+      expandedAfterClick: true,
+      collapsedStripVisibleAfterReset: true,
+      laneStatusHiddenInDom: true,
+      storedWhenLaneStatusHidden: {laneStatus: false, eventTable: true, quickView: true},
+      allHiddenResetPromptVisible: true,
+      restoredAfterResetInDom: true,
+      storedAfterReset: {laneStatus: false, eventTable: true, quickView: true},
+    }),
+    true,
+  );
+  assert.equal(
+    assessDashboardWidgetCustomization({
+      initialAllVisible: false,
+      defaultLaneStatusCollapsed: true,
+      collapsedStripVisibleInitially: true,
+      expandedAfterClick: false,
+      collapsedStripVisibleAfterReset: true,
+      laneStatusHiddenInDom: true,
+      storedWhenLaneStatusHidden: {laneStatus: false, eventTable: true, quickView: true},
+      allHiddenResetPromptVisible: true,
+      restoredAfterResetInDom: true,
+      storedAfterReset: {laneStatus: false, eventTable: true, quickView: true},
+    }),
+    false,
+  );
 
   const expectedFaults = [
     "Fault - Gamma High",

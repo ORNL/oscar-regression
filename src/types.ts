@@ -63,6 +63,7 @@ export interface SuiteConfig {
   cargoUffSmbPassword?: string;
   trainingSandboxWorkflow: CapabilityMode;
   laneWebRelayWorkflow: CapabilityMode;
+  subsystemDiagnosticsWorkflow: CapabilityMode;
   federationWorkflow: CapabilityMode;
   oscarFederatedPeerBaseUrl?: string;
   oscarFederatedPeerUsername?: string;
@@ -240,6 +241,7 @@ export interface RunMetadata {
   vehicleOcrWorkflow?: CapabilityMode;
   cargoUffWorkflow?: CapabilityMode;
   cargoUffSmbConfigured?: boolean;
+  subsystemDiagnosticsWorkflow?: CapabilityMode;
   federationWorkflow?: CapabilityMode;
   federationPeerConfigured?: boolean;
   oscarFederatedPeerBaseUrl?: string;
