@@ -104,6 +104,7 @@ import {
   hasNoStoreCacheControl,
   pickSafeBackfillControlSequence,
   validateAdvisorsPayload,
+  validateAssessmentRulesPayload,
   validateBackfillStatus,
   validateFleetExportPreviewPayload,
   validateHostTrendsPayload,
@@ -3961,21 +3962,24 @@ export class RegressionScenarios {
           return {status, noStore: hasNoStoreCacheControl(headers), body};
         };
 
-        const [national, advisors, hostTrends, laneTrends] = await Promise.all([
+        const [national, advisors, rules, hostTrends, laneTrends] = await Promise.all([
           fetchJson(DIAGNOSTICS_ENDPOINTS.nationalSummary),
           fetchJson(DIAGNOSTICS_ENDPOINTS.advisors),
+          fetchJson(DIAGNOSTICS_ENDPOINTS.rules),
           fetchJson(`${DIAGNOSTICS_ENDPOINTS.hostTrends}?days=30`),
           fetchJson(`${DIAGNOSTICS_ENDPOINTS.laneTrends(resolvedLaneUid)}?days=30`),
         ]);
 
         const nationalCheck = validateNationalSummaryPayload(national.body);
         const advisorsCheck = validateAdvisorsPayload(advisors.body);
+        const rulesCheck = validateAssessmentRulesPayload(rules.body);
         const hostCheck = validateHostTrendsPayload(hostTrends.body);
         const laneCheck = validateLaneTrendsPayload(laneTrends.body, resolvedLaneUid);
 
         const passed = probeStatus === 200 && subsNoStore && subsCheck.valid &&
           national.status === 200 && national.noStore && nationalCheck.valid &&
           advisors.status === 200 && advisors.noStore && advisorsCheck.valid &&
+          rules.status === 200 && rules.noStore && rulesCheck.valid &&
           hostTrends.status === 200 && hostTrends.noStore && hostCheck.valid &&
           laneTrends.status === 200 && laneTrends.noStore && laneCheck.valid;
 
@@ -3985,6 +3989,7 @@ export class RegressionScenarios {
             `subsystems=${probeStatus}/noStore=${subsNoStore}/valid=${subsCheck.valid}${subsCheck.reason ? `(${subsCheck.reason})` : ""}/backfill=${backfillSummary}`,
             `national=${national.status}/noStore=${national.noStore}/valid=${nationalCheck.valid}${nationalCheck.reason ? `(${nationalCheck.reason})` : ""}`,
             `advisors=${advisors.status}/noStore=${advisors.noStore}/valid=${advisorsCheck.valid}/ids=[${advisorsCheck.advisorIds.join(",")}]${advisorsCheck.missingRequired.length ? `/missing=[${advisorsCheck.missingRequired.join(",")}]` : ""}`,
+            `rules=${rules.status}/noStore=${rules.noStore}/valid=${rulesCheck.valid}/builtIn=${rulesCheck.builtInCount}/plugin=${rulesCheck.pluginCount}${rulesCheck.reason ? `(${rulesCheck.reason})` : ""}`,
             `hostTrends=${hostTrends.status}/noStore=${hostTrends.noStore}/valid=${hostCheck.valid}${hostCheck.reason ? `(${hostCheck.reason})` : ""}`,
             `laneTrends(${resolvedLaneUid})=${laneTrends.status}/noStore=${laneTrends.noStore}/valid=${laneCheck.valid}${laneCheck.reason ? `(${laneCheck.reason})` : ""}`,
           ].join("; "),

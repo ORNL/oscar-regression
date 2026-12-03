@@ -67,7 +67,11 @@ public final class OscarTenYearSeeder {
         if ("all".equals(stage) || "dailyfiles".equals(stage)) {
             DailyFileGenerator.generateAll(timeline, stateRoot.resolve("files/dailyfiles"), threads, totalDays);
         }
-        if ("all".equals(stage)) {
+        boolean syntheticHealthRollups = Boolean.parseBoolean(opts.getOrDefault("synthetic-health-rollups", "false"));
+        if ("all".equals(stage) && syntheticHealthRollups) {
+            // Opt-in only: default fresh --stage all builds emit pure raw Parquet/PG (with native channel-level
+            // physics in TenYearTimeline/TelemetryGenerator/EventAndBucketsGenerator) so v4.1.0's real
+            // SubsystemHealthBackfillWorker exercises authentic archive backfill instead of reading pre-baked rollups.
             SubsystemHealthGenerator.generateAll(
                     stateRoot, TenYearTimeline.END_DATE_EXCLUSIVE, totalDays, TenYearTimeline.MAX_LANES, seed);
         }

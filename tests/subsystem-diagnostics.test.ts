@@ -17,6 +17,7 @@ import {
   SYNTHETIC_PRIVACY_SENTINELS,
   VALID_BACKFILL_STATES,
   validateAdvisorsPayload,
+  validateAssessmentRulesPayload,
   validateBackfillStatus,
   validateFleetExportPreviewPayload,
   validateHostTrendsPayload,
@@ -504,4 +505,53 @@ test("assessSubsystemDiagnosticsRbac enforces unauth/viewer/operator/admin autho
     }).passed,
     false,
   );
+});
+
+test("validateAssessmentRulesPayload enforces Layer 1 SPI introspection schema", () => {
+  const valid = validateAssessmentRulesPayload({
+    generatedAt: "2026-12-03T12:00:00Z",
+    rules: [
+      {
+        ruleId: "oscar.builtin.gamma.diurnal-oscillation",
+        version: "1.0.0",
+        displayName: "Gamma Diurnal Oscillation",
+        description: "Detects recurring diurnal PMT temperature swing.",
+        targetDtc: "DIAG-GAMMA-DIURNAL",
+        priority: 100,
+        builtIn: true,
+        enabled: true,
+        supportedFamilies: ["*"],
+        parameters: [
+          {
+            name: "amplitudeThresholdPct",
+            type: "DOUBLE",
+            defaultValue: 20.0,
+            effectiveValue: 20.0,
+            minValue: 5.0,
+            maxValue: 80.0,
+            unit: "%",
+            description: "Peak-to-mean diurnal swing threshold",
+          },
+        ],
+      },
+      {
+        ruleId: "vendor.custom.harmonic-oscillation",
+        version: "2.1.0",
+        displayName: "Custom FFT Oscillation Detector",
+        description: "Plugin override for custom detector family.",
+        targetDtc: "DIAG-GAMMA-DIURNAL",
+        priority: 50,
+        builtIn: false,
+        enabled: true,
+        supportedFamilies: ["ASPECT_RPM"],
+        parameters: [],
+      },
+    ],
+  });
+  assert.equal(valid.valid, true);
+  assert.equal(valid.builtInCount, 1);
+  assert.equal(valid.pluginCount, 1);
+
+  assert.equal(validateAssessmentRulesPayload({generatedAt: "2026-12-03T12:00:00Z", rules: []}).valid, false);
+  assert.equal(validateAssessmentRulesPayload({generatedAt: "not-a-ts", rules: []}).valid, false);
 });

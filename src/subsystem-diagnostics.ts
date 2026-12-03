@@ -70,6 +70,7 @@ export const DIAGNOSTICS_ENDPOINTS = {
   subsystems: "/sensorhub/oscar/diagnostics/subsystems",
   nationalSummary: "/sensorhub/oscar/diagnostics/national-summary",
   advisors: "/sensorhub/oscar/diagnostics/advisors",
+  rules: "/sensorhub/oscar/diagnostics/rules",
   hostTrends: "/sensorhub/oscar/diagnostics/host/trends",
   laneTrends: (laneUidOrName: string): string =>
     `/sensorhub/oscar/diagnostics/lanes/${encodeURIComponent(laneUidOrName)}/trends`,
@@ -100,6 +101,12 @@ export interface ContractValidationResult {
 export interface AdvisorsValidationResult extends ContractValidationResult {
   advisorIds: string[];
   missingRequired: string[];
+}
+
+export interface AssessmentRulesValidationResult extends ContractValidationResult {
+  ruleIds: string[];
+  builtInCount: number;
+  pluginCount: number;
 }
 
 export interface FleetExportPrivacyValidationResult {
@@ -459,6 +466,47 @@ export function validateAdvisorsPayload(payload: unknown): AdvisorsValidationRes
     };
   }
   return {valid: true, advisorIds, missingRequired: []};
+}
+
+/** Validate GET /sensorhub/oscar/diagnostics/rules introspection payload for the Layer 1 SPI. */
+export function validateAssessmentRulesPayload(payload: unknown): AssessmentRulesValidationResult {
+  if (!isRecord(payload)) {
+    return {valid: false, reason: "rules payload must be an object", ruleIds: [], builtInCount: 0, pluginCount: 0};
+  }
+  if (!isIsoTimestamp(payload.generatedAt)) {
+    return {valid: false, reason: "rules.generatedAt must be an ISO-8601 timestamp", ruleIds: [], builtInCount: 0, pluginCount: 0};
+  }
+  if (!Array.isArray(payload.rules) || payload.rules.length === 0) {
+    return {valid: false, reason: "rules.rules must be a non-empty array", ruleIds: [], builtInCount: 0, pluginCount: 0};
+  }
+  const ruleIds: string[] = [];
+  let builtInCount = 0;
+  let pluginCount = 0;
+  for (let i = 0; i < payload.rules.length; i++) {
+    const r = payload.rules[i];
+    if (!isRecord(r)) {
+      return {valid: false, reason: `rules[${i}] must be an object`, ruleIds, builtInCount, pluginCount};
+    }
+    if (!isNonEmptyString(r.ruleId) || !isNonEmptyString(r.version) || !isNonEmptyString(r.displayName) || !isNonEmptyString(r.targetDtc)) {
+      return {valid: false, reason: `rules[${i}] missing ruleId/version/displayName/targetDtc`, ruleIds, builtInCount, pluginCount};
+    }
+    if (typeof r.priority !== "number" || !Number.isFinite(r.priority)) {
+      return {valid: false, reason: `rules[${i}].priority must be finite number`, ruleIds, builtInCount, pluginCount};
+    }
+    if (typeof r.builtIn !== "boolean" || typeof r.enabled !== "boolean") {
+      return {valid: false, reason: `rules[${i}] builtIn/enabled must be booleans`, ruleIds, builtInCount, pluginCount};
+    }
+    if (!Array.isArray(r.supportedFamilies) || !Array.isArray(r.parameters)) {
+      return {valid: false, reason: `rules[${i}] supportedFamilies/parameters must be arrays`, ruleIds, builtInCount, pluginCount};
+    }
+    ruleIds.push(r.ruleId);
+    if (r.builtIn) builtInCount++;
+    else pluginCount++;
+  }
+  if (builtInCount === 0) {
+    return {valid: false, reason: "expected at least one built-in assessment rule", ruleIds, builtInCount, pluginCount};
+  }
+  return {valid: true, ruleIds, builtInCount, pluginCount};
 }
 
 /** Validate GET /sensorhub/oscar/diagnostics/host/trends response. */
