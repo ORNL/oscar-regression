@@ -2769,9 +2769,171 @@ COMMANDS
       "$current_day_sealed" "$current_day_bytes" "$journal_integrity_failures" "$inventory_entries"; do
       [[ $value =~ ^[0-9]+$ ]] || fail 'Daily-file inventory returned a nonnumeric field.'
     done
+    validated=0; failures=0
+    if command -v python3 >/dev/null 2>&1; then
+      fast_result=$(compose exec -T oscar sh -eu -c '
+        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 1 -type f -name "*.csv" -print0 \
+          | xargs -0 -r -P 8 sha256sum
+        printf "__OSCAR_LINES_SECTION__\n"
+        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 1 -type f -name "*.csv" -print0 \
+          | xargs -0 -r -P 8 wc -l
+        printf "__OSCAR_MANIFEST_SECTION__\n"
+        perl -e '\''
+          use strict; use warnings;
+          opendir(my $dh, "/var/lib/oscar/files/dailyfiles") or die $!;
+          while (my $entry = readdir($dh)) {
+            next unless $entry =~ /\.manifest\.v1\.json\z/;
+            my $m = "/var/lib/oscar/files/dailyfiles/$entry";
+            next if -l $m || !-f $m;
+            my $msize = -s $m;
+            $msize = 0 unless defined $msize;
+            my $raw = "";
+            if ($msize > 0 && $msize <= 1048576 && open(my $mfh, "<:raw", $m)) {
+              local $/; $raw = <$mfh>; close $mfh; $raw =~ s/[\r\n\t]+/ /g;
+            }
+            my $csv = substr($m, 0, length($m) - 17);
+            my $cbytes = "";
+            if (!-l $csv && -f $csv) {
+              $cbytes = -s $csv;
+              $cbytes = 0 unless defined $cbytes;
+            }
+            print "$m\t$msize\t$cbytes\t$raw\n";
+          }
+          closedir($dh);
+        '\''
+      ' journal-manifest-fast | python3 -c '
+import sys, json, re
+from datetime import datetime, date, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+zone_name = sys.argv[1]
+tz = ZoneInfo(zone_name)
+path_re = re.compile(r"^/var/lib/oscar/files/dailyfiles/([A-Za-z0-9._-]+-[0-9a-f]{12}_(\d{4}-\d{2}-\d{2})\.csv)\.manifest\.v1\.json$")
+iso_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
+sha_re = re.compile(r"^[0-9a-f]{64}$")
+req_keys = {
+    "schemaVersion","format","laneId","zoneId","windowStartInclusive",
+    "windowEndExclusive","recordCount","byteCount","checksumAlgorithm",
+    "sha256","dataFile","publishedAt"
+}
+
+def parse_iso_utc(s):
+    if not isinstance(s, str) or not iso_re.match(s):
+        return None
+    if "." in s:
+        head, tail = s[:-1].split(".", 1)
+        s_norm = head + "." + (tail + "000000")[:6] + "+00:00"
+    else:
+        s_norm = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s_norm)
+    except Exception:
+        return None
+
+def parse_json_exact(text):
+    dup = [False]
+    def hook(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                dup[0] = True
+            d[k] = v
+        return d
+    obj = json.loads(text, object_pairs_hook=hook)
+    if dup[0] or not isinstance(obj, dict):
+        return None
+    return obj
+
+day_cache = {}
+def expected_window(day_str):
+    w = day_cache.get(day_str)
+    if w is None:
+        y, m, d = map(int, day_str.split("-"))
+        d0 = date(y, m, d)
+        d1 = d0 + timedelta(days=1)
+        ws = datetime(d0.year, d0.month, d0.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+        we = datetime(d1.year, d1.month, d1.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+        w = (ws, we)
+        day_cache[day_str] = w
+    return w
+
+csv_shas = {}
+csv_lines = {}
+section = 0
+validated = 0
+failures = 0
+for line in sys.stdin:
+    line = line.rstrip("\r\n")
+    if section == 0:
+        if line == "__OSCAR_LINES_SECTION__":
+            section = 1
+            continue
+        if len(line) > 66 and line[64:66] == "  ":
+            csv_shas[line[66:]] = line[:64]
+        continue
+    if section == 1:
+        if line == "__OSCAR_MANIFEST_SECTION__":
+            section = 2
+            continue
+        stripped = line.lstrip()
+        if stripped:
+            sp = stripped.split(None, 1)
+            if len(sp) == 2 and sp[0].isdigit() and sp[1].startswith("/var/lib/oscar/files/dailyfiles/"):
+                csv_lines[sp[1]] = int(sp[0])
+        continue
+    parts = line.split("\t", 3)
+    if len(parts) != 4:
+        failures += 1
+        continue
+    mpath, msize_s, cbytes_s, raw = parts
+    mo = path_re.match(mpath)
+    if not mo:
+        failures += 1
+        continue
+    csv_name, day_str = mo.group(1), mo.group(2)
+    csv_path = mpath[:-17]
+    actual_sha = csv_shas.get(csv_path, "")
+    actual_records = csv_lines.get(csv_path)
+    if not (msize_s.isdigit() and 0 < int(msize_s) <= 1048576 and cbytes_s.isdigit() and actual_records is not None and sha_re.match(actual_sha)):
+        failures += 1
+        continue
+    try:
+        doc = parse_json_exact(raw)
+    except Exception:
+        doc = None
+    if doc is None or set(doc.keys()) != req_keys:
+        failures += 1
+        continue
+    ws = parse_iso_utc(doc["windowStartInclusive"])
+    we = parse_iso_utc(doc["windowEndExclusive"])
+    pub = parse_iso_utc(doc["publishedAt"])
+    exp_ws, exp_we = expected_window(day_str)
+    ok = (
+        type(doc["schemaVersion"]) is int and doc["schemaVersion"] == 1
+        and doc["format"] == "OSCAR_LEGACY_DAILY_CSV"
+        and isinstance(doc["laneId"], str) and 1 <= len(doc["laneId"]) <= 256
+        and doc["zoneId"] == zone_name
+        and ws is not None and we is not None and pub is not None
+        and ws < we and ws == exp_ws and we == exp_we
+        and type(doc["recordCount"]) is int and doc["recordCount"] == actual_records
+        and type(doc["byteCount"]) is int and doc["byteCount"] == int(cbytes_s)
+        and doc["checksumAlgorithm"] == "SHA-256"
+        and doc["sha256"] == actual_sha
+        and doc["dataFile"] == csv_name
+        and pub >= we
+    )
+    if ok:
+        validated += 1
+    else:
+        failures += 1
+print(f"{validated}|{failures}")
+' "$journal_zone") || fail 'Fast daily-file manifest validation failed.'
+      IFS='|' read -r validated failures <<<"$fast_result"
+      [[ $validated =~ ^[0-9]+$ && $failures =~ ^[0-9]+$ ]] ||
+        fail 'Fast daily-file manifest validator returned malformed counts.'
+    else
     manifest_listing=$(compose exec -T oscar find /var/lib/oscar/files/dailyfiles \
       -mindepth 1 -maxdepth 1 -type f -name '*.manifest.v1.json' -print | LC_ALL=C sort)
-    validated=0; failures=0
     declare -A precomputed_manifest_size=()
     declare -A precomputed_manifest_b64=()
     declare -A precomputed_csv_sha=()
@@ -2885,6 +3047,7 @@ COMMANDS
       if ((seen_sql_rows != manifest_sql_count)); then
         failures=$((failures + manifest_sql_count - seen_sql_rows))
       fi
+    fi
     fi
     printf '{"publications":%s,"manifests":%s,"validatedManifests":%s,"manifestFailures":%s,"partialFiles":%s,"unsafeLinks":%s,"unsafeEntries":%s,"bounded":true,"inventoryEntries":%s,"zoneId":"%s","currentDate":"%s","eligiblePriorDayDirectories":%s,"currentDayDirectories":%s,"currentDayOpenSegments":%s,"currentDaySealedSegments":%s,"currentDayBytes":%s,"journalIntegrityFailures":%s,"openSegments":%s,"sealedSegments":%s}\n' \
       "$publications" "$manifests" "$validated" "$failures" "$partial" "$unsafe_links" "$unsafe_entries" \
