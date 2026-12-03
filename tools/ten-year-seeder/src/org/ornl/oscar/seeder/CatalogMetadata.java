@@ -184,15 +184,15 @@ public final class CatalogMetadata {
                         if (dm != null) sorted.put(mid, dm.schemaSha256());
                     }
                 }
-                // For rev 4 & 5, include speed/setupGamma on refreshed lanes so stream_set_sha256 genuinely evolves
+                // For rev 4 & 5, include speed/setupGamma on refreshed & study lanes so stream_set_sha256 genuinely evolves
                 if (rev >= 4) {
-                    for (int lane : new int[]{1, 2, 3, 4, 14, 28}) {
+                    for (int lane : new int[]{1, 2, 3, 4, 14, 19, 28}) {
                         Long sp = meta.laneStreams.getOrDefault(lane, Map.of()).get("speed");
                         if (sp != null) sorted.put(sp, meta.byId.get(sp).schemaSha256());
                     }
                 }
                 if (rev >= 5) {
-                    for (int lane : new int[]{14, 28, 41}) {
+                    for (int lane : new int[]{14, 19, 28, 41}) {
                         Long sg = meta.laneStreams.getOrDefault(lane, Map.of()).get("setupGamma");
                         if (sg != null) sorted.put(sg, meta.byId.get(sg).schemaSha256());
                     }

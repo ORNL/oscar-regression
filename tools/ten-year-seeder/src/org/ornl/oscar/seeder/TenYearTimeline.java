@@ -135,7 +135,7 @@ public final class TenYearTimeline {
         }
         this.powerCuts = Collections.unmodifiableList(cuts);
 
-        // 8. 360 site-wide radon washout rainstorms (~36/year, 2-6 hours)
+        // 8. 360 site-wide radon washout rainstorms (~36/year, 2-6 hours) + recent trailing 18-24h anchor storm
         List<RainStormWindow> storms = new ArrayList<>();
         for (int sIdx = 0; sIdx < 360; sIdx++) {
             int dayOff = Math.min(TOTAL_DAYS - 3, (int) ((sIdx * 10.12) + rng.nextInt(5)));
@@ -144,6 +144,11 @@ public final class TenYearTimeline {
             double boost = 1.16 + rng.nextDouble() * 0.16;
             storms.add(new RainStormWindow(s, s.plus(durH, ChronoUnit.HOURS), boost));
         }
+        // Guaranteed recent Rn-222 -> Pb-214 3-hour rainfall washout within trailing 18-24h of END_DATE_EXCLUSIVE
+        Instant recentRainStart = END_DATE_EXCLUSIVE.atTime(5, 0).toInstant(ZoneOffset.UTC);
+        storms.add(new RainStormWindow(recentRainStart, recentRainStart.plus(1, ChronoUnit.HOURS), 1.24));
+        storms.add(new RainStormWindow(recentRainStart.plus(1, ChronoUnit.HOURS), recentRainStart.plus(2, ChronoUnit.HOURS), 1.16));
+        storms.add(new RainStormWindow(recentRainStart.plus(2, ChronoUnit.HOURS), recentRainStart.plus(3, ChronoUnit.HOURS), 1.08));
         this.rainStorms = Collections.unmodifiableList(storms);
 
         // 9. 24 high-priority threat-escalation secondary inspection drills (incl. active legal holds)
@@ -322,6 +327,79 @@ public final class TenYearTimeline {
             if (d.lane() == lane && d.date().equals(date)) return d;
         }
         return null;
+    }
+
+    /** True if {@code date} falls in the trailing 7-day diagnostic study window or 2024/2025 July recurrence windows. */
+    public boolean isHealthStudyWindow(LocalDate date) {
+        long daysFromEnd = ChronoUnit.DAYS.between(date, END_DATE_EXCLUSIVE);
+        if (daysFromEnd >= 0 && daysFromEnd <= 6) return true;
+        return (date.getYear() == 2024 || date.getYear() == 2025)
+                && date.getMonthValue() == 7
+                && date.getDayOfMonth() >= 10 && date.getDayOfMonth() <= 16;
+    }
+
+    /**
+     * Per-channel gamma multipliers {@code [g1, g2, g3, g4]} capturing Lane07 afternoon sun-facing
+     * diurnal PMT thermal swing (g2/g4 &gt;25% at 16:00-18:00 UTC) and post-tamper pillar alignment
+     * step-change on the final day, while keeping all other channels nominal.
+     */
+    public double[] gammaChannelMultipliers(int lane, LocalDate date, Instant ts) {
+        double[] m = {1.0, 1.0, 1.0, 1.0};
+        if (lane == 7 && isHealthStudyWindow(date)) {
+            int hour = ts.atZone(ZoneOffset.UTC).getHour();
+            boolean rain = date.equals(END_DATE_EXCLUSIVE) && hour >= 5 && hour <= 7;
+            if (!rain) {
+                if (date.equals(END_DATE_EXCLUSIVE)) {
+                    m[1] = 1.32; // Post-tamper sustained g2 misalignment (>20% for >=12h -> DIAG-GAMMA-ALIGNMENT)
+                }
+                if (hour >= 16 && hour <= 18) {
+                    double g2d = (hour == 17) ? 1.46 : 1.36;
+                    double g4d = (hour == 17) ? 1.40 : 1.32;
+                    m[1] = Math.max(m[1], g2d);
+                    m[3] = g4d;
+                }
+            }
+        }
+        return m;
+    }
+
+    public boolean isLane12ShiftGammaHighHour(int lane, LocalDate date, int hourUtc) {
+        return lane == 12 && isHealthStudyWindow(date)
+                && (hourUtc == 9 || hourUtc == 11 || hourUtc == 13 || hourUtc == 15);
+    }
+
+    public boolean isLane12SuppressionHour(int lane, LocalDate date, int hourUtc) {
+        return lane == 12 && isHealthStudyWindow(date) && (hourUtc == 10 || hourUtc == 14);
+    }
+
+    public boolean isLane19DiagnosticStudyDay(int lane, LocalDate date) {
+        return lane == 19 && isHealthStudyWindow(date);
+    }
+
+    public boolean isLane24MorningCoronaHour(int lane, LocalDate date, int hourUtc) {
+        return lane == 24 && isHealthStudyWindow(date) && hourUtc >= 5 && hourUtc <= 7;
+    }
+
+    public boolean isLane24HvArcHour(int lane, LocalDate date, int hourUtc) {
+        long daysFromEnd = ChronoUnit.DAYS.between(date, END_DATE_EXCLUSIVE);
+        return lane == 24 && (daysFromEnd == 0 || daysFromEnd == 1) && (hourUtc % 2 == 0);
+    }
+
+    public boolean isLane31DegradedCameraDay(int lane, LocalDate date) {
+        return lane == 31 && isHealthStudyWindow(date);
+    }
+
+    public boolean isCorrelatedDropWindow(int lane, LocalDate date, Instant ts) {
+        if (lane < 1 || lane > 5) return false;
+        long daysFromEnd = ChronoUnit.DAYS.between(date, END_DATE_EXCLUSIVE);
+        if (daysFromEnd != 2) return false;
+        var zdt = ts.atZone(ZoneOffset.UTC);
+        return zdt.getHour() == 14 && zdt.getMinute() == 22;
+    }
+
+    public boolean isPowerLossTamperStudyDay(int lane, LocalDate date) {
+        if (lane < 1 || lane > 5) return false;
+        return ChronoUnit.DAYS.between(date, END_DATE_EXCLUSIVE) == 3;
     }
 
     /** Introduces a realistic 1-char OCR confusion error for fuzzy Levenshtein ±1 testing. */

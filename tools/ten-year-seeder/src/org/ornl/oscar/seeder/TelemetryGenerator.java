@@ -185,25 +185,63 @@ public final class TelemetryGenerator {
 
                                         double bgG = timeline.gammaBackground(lane, date, ts);
                                         double bgN = timeline.neutronBackground(lane, date);
-                                        boolean he3Fault = timeline.isHe3NeutronFault(lane, date) && (sec % 300 == 0) && rng.nextDouble() < 0.25;
+                                        int hourUtc = ts.atZone(ZoneOffset.UTC).getHour();
+                                        int minuteUtc = ts.atZone(ZoneOffset.UTC).getMinute();
+                                        int secOfMin = ts.atZone(ZoneOffset.UTC).getSecond();
+
+                                        boolean he3Fault = (timeline.isHe3NeutronFault(lane, date) && (sec % 300 == 0) && rng.nextDouble() < 0.25)
+                                                || (timeline.isLane24MorningCoronaHour(lane, date, hourUtc) && hourUtc == 6 && minuteUtc == 15 && secOfMin == 0);
                                         boolean extOcc = timeline.isExtendedOccupancyFault(lane, date) && (sec % 600 == 0) && rng.nextDouble() < 0.20;
                                         boolean xrayPulse = timeline.isXrayShineLane(lane, date) && (sec % 300 == 0)
-                                                && rng.nextDouble() < timeline.xrayShineProbability(lane, date, ts.atZone(ZoneOffset.UTC).getHour());
+                                                && rng.nextDouble() < timeline.xrayShineProbability(lane, date, hourUtc);
+                                        boolean lane12GhFault = timeline.isLane12ShiftGammaHighHour(lane, date, hourUtc)
+                                                && minuteUtc == 20 && secOfMin == 0;
+                                        boolean lane12SuppDip = timeline.isLane12SuppressionHour(lane, date, hourUtc)
+                                                && minuteUtc == 15 && secOfMin < 30;
+                                        boolean lane24HvArc = timeline.isLane24HvArcHour(lane, date, hourUtc)
+                                                && sec >= 30 && (sec % 20 == 0 || sec % 20 == 5);
+                                        boolean lane24RfCrosstalkG = (lane == 24 && timeline.isHealthStudyWindow(date)
+                                                && hourUtc == 13 && minuteUtc == 30 && secOfMin == 0);
+                                        boolean lane24RfCrosstalkN = (lane == 24 && timeline.isHealthStudyWindow(date)
+                                                && hourUtc == 13 && minuteUtc == 30 && secOfMin == Math.max(1, stepSec));
 
-                                        int grossG = (int) Math.round(xrayPulse ? (bgG * 3.8 + rng.nextInt(300)) : (bgG + rng.nextGaussian() * 6.5));
-                                        int q = Math.max(4, grossG / 4);
-                                        String gState = xrayPulse ? "Alarm" : "Background";
+                                        double[] chMult = timeline.gammaChannelMultipliers(lane, date, ts);
+                                        double chBase = (lane12SuppDip ? bgG * 0.78 : bgG) / 4.0;
+                                        int g1, g2, g3, g4, grossG;
+                                        String gState;
+                                        if (lane12GhFault) {
+                                            g1 = 660; g2 = 660; g3 = 660; g4 = 660; grossG = 2640;
+                                            gState = "Fault - Gamma High";
+                                        } else if (lane24RfCrosstalkG) {
+                                            g1 = 240; g2 = 230; g3 = 195; g4 = 195; grossG = 860;
+                                            gState = "Alarm";
+                                        } else if (xrayPulse) {
+                                            grossG = (int) Math.round(bgG * 3.8 + rng.nextInt(300));
+                                            int q = Math.max(4, grossG / 4);
+                                            g1 = q; g2 = q; g3 = q; g4 = Math.max(0, grossG - 3 * q);
+                                            gState = "Alarm";
+                                        } else {
+                                            g1 = Math.max(4, (int) Math.round(chBase * chMult[0] + rng.nextGaussian() * 1.6));
+                                            g2 = Math.max(4, (int) Math.round(chBase * chMult[1] + rng.nextGaussian() * 1.6));
+                                            g3 = Math.max(4, (int) Math.round(chBase * chMult[2] + rng.nextGaussian() * 1.6));
+                                            g4 = Math.max(4, (int) Math.round(chBase * chMult[3] + rng.nextGaussian() * 1.6));
+                                            if (lane24HvArc) {
+                                                g3 = (sec % 20 == 0)
+                                                        ? Math.max(92, (int) Math.round(chBase * 3.10))
+                                                        : Math.max(2, (int) Math.round(chBase * 0.15));
+                                            }
+                                            grossG = g1 + g2 + g3 + g4;
+                                            gState = "Background";
+                                        }
 
                                         if (gDs != null) {
                                             long id = nextId++;
-                                            int q4 = Math.max(0, grossG - 3 * q);
-                                            String gJson = "{\"samplingTime\":\"" + ts + "\",\"alarmState\":\"" + gState
-                                                    + "\",\"gammaGrossCount\":" + grossG
-                                                    + ",\"gammaCount1\":" + q + ",\"gammaCount2\":" + q
-                                                    + ",\"gammaCount3\":" + q + ",\"gammaCount4\":" + q4
-                                                    + ",\"gammaCountPerInterval1\":" + q + ",\"gammaCountPerInterval2\":" + q
-                                                    + ",\"gammaCountPerInterval3\":" + q + ",\"gammaCountPerInterval4\":" + q4 + "}";
+                                            String gJson = HealthSignalEnricher.buildGammaJson(ts, gState, grossG, g1, g2, g3, g4);
                                             appendTelRow(app, id, gDs, foiId, ldt, gJson);
+                                            if (lane12GhFault || lane24RfCrosstalkG) {
+                                                sparseAcc.computeIfAbsent(gDs, k -> new SeederArchiveBridge.StreamAccumulator())
+                                                        .observe(id, gJson, null, false);
+                                            }
                                             minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
                                         }
                                         if (gtDs != null && (stepSec >= 5 || sec % 2 == 0)) {
@@ -214,16 +252,30 @@ public final class TelemetryGenerator {
                                             appendTelRow(app, id, gtDs, foiId, ldt, gtJson);
                                             minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
                                         }
-                                        if (nDs != null && (stepSec >= 5 || sec % 2 == 0)) {
+                                        if (nDs != null && (stepSec >= 5 || sec % 2 == 0 || lane24RfCrosstalkN)) {
                                             long id = nextId++;
-                                            int nGross = he3Fault ? (140 + rng.nextInt(80)) : Math.max(0, (int) Math.round(bgN + rng.nextGaussian() * 1.1));
-                                            String nState = he3Fault ? "Fault - Neutron High" : "Background";
-                                            String nJson = "{\"samplingTime\":\"" + ts + "\",\"alarmState\":\"" + nState
-                                                    + "\",\"neutronGrossCount\":" + nGross
-                                                    + ",\"neutronCount1\":" + (nGross / 2) + ",\"neutronCount2\":" + (nGross - nGross / 2)
-                                                    + ",\"neutronCount3\":0,\"neutronCount4\":0}";
-                                            appendTelRow(app, id, nDs, foiId, ldt, nJson);
+                                            int n1, n2, n3, n4, nGross;
+                                            String nState;
                                             if (he3Fault) {
+                                                n1 = 160; n2 = 1; n3 = 1; n4 = 0; nGross = 162;
+                                                nState = "Fault - Neutron High";
+                                            } else if (lane24RfCrosstalkN) {
+                                                n1 = 14; n2 = 10; n3 = 1; n4 = 0; nGross = 25;
+                                                nState = "Alarm";
+                                            } else if (timeline.isLane24MorningCoronaHour(lane, date, hourUtc)) {
+                                                n1 = (hourUtc == 6) ? (10 + (sec % 4)) : (6 + (sec % 3));
+                                                n2 = (sec % 4 == 0) ? 1 : 0;
+                                                n3 = 0; n4 = 0;
+                                                nGross = n1 + n2;
+                                                nState = "Background";
+                                            } else {
+                                                nGross = Math.max(0, (int) Math.round(bgN + rng.nextGaussian() * 1.1));
+                                                n1 = nGross / 2; n2 = nGross - n1; n3 = 0; n4 = 0;
+                                                nState = "Background";
+                                            }
+                                            String nJson = HealthSignalEnricher.buildNeutronJson(ts, nState, nGross, n1, n2, n3, n4);
+                                            appendTelRow(app, id, nDs, foiId, ldt, nJson);
+                                            if (he3Fault || lane24RfCrosstalkN) {
                                                 sparseAcc.computeIfAbsent(nDs, k -> new SeederArchiveBridge.StreamAccumulator())
                                                         .observe(id, nJson, null, false);
                                             }
@@ -244,11 +296,66 @@ public final class TelemetryGenerator {
                                             }
                                             minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
                                         }
-                                        if (emitStatus && csDs != null) {
+                                        boolean corrDrop = timeline.isCorrelatedDropWindow(lane, date, ts) && secOfMin == 0;
+                                        boolean pwrLossDrop = timeline.isPowerLossTamperStudyDay(lane, date)
+                                                && ((lane <= 2 && hourUtc == 4 && minuteUtc == 15 && secOfMin == 0)
+                                                || (lane >= 3 && hourUtc == 10 && minuteUtc == 15 && secOfMin == 0));
+                                        if ((emitStatus || corrDrop || pwrLossDrop) && csDs != null) {
                                             long id = nextId++;
-                                            String csJson = "{\"samplingTime\":\"" + ts + "\",\"isConnected\":true}";
-                                            appendTelRow(app, id, csDs, foiId, ldt, csJson);
+                                            boolean isConn = !(corrDrop || pwrLossDrop);
+                                            Instant csTs = corrDrop ? ts.plusMillis((lane - 1) * 300L) : ts;
+                                            String csJson = "{\"samplingTime\":\"" + csTs + "\",\"isConnected\":" + isConn + "}";
+                                            appendTelRow(app, id, csDs, foiId, LocalDateTime.ofInstant(csTs, ZoneOffset.UTC), csJson);
+                                            if (!isConn) {
+                                                sparseAcc.computeIfAbsent(csDs, k -> new SeederArchiveBridge.StreamAccumulator())
+                                                        .observe(id, csJson, null, false);
+                                            }
                                             minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
+                                        }
+                                        // Lane31 camera disconnect clusters (DIAG-CAM-OPTICS-OCR)
+                                        if (timeline.isLane31DegradedCameraDay(lane, date) && (hourUtc % 2 == 0)
+                                                && (minuteUtc == 5 || minuteUtc == 8) && secOfMin == 0) {
+                                            Long camConnDs = meta.laneCameraConnStream.get(lane);
+                                            if (camConnDs != null) {
+                                                long id = nextId++;
+                                                boolean camUp = (minuteUtc == 8);
+                                                String camJson = "{\"samplingTime\":\"" + ts + "\",\"isConnected\":" + camUp + "}";
+                                                appendTelRow(app, id, camConnDs, foiId, ldt, camJson);
+                                                if (!camUp) {
+                                                    sparseAcc.computeIfAbsent(camConnDs, k -> new SeederArchiveBridge.StreamAccumulator())
+                                                            .observe(id, camJson, null, false);
+                                                }
+                                                minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
+                                            }
+                                        }
+                                        // Lane19 speed artifacts (>100 kph) & SG1..SG3 setupGamma reboot/mask drop (DIAG-CONFIG-OR-REBOOT)
+                                        if (timeline.isLane19DiagnosticStudyDay(lane, date)) {
+                                            Long spDs = lMap.get("speed");
+                                            Long sgDs = lMap.get("setupGamma");
+                                            if (spDs != null && hourUtc >= 6 && hourUtc <= 21 && minuteUtc == 28 && secOfMin == 0) {
+                                                long id = nextId++;
+                                                String spJson = (hourUtc % 2 == 0)
+                                                        ? String.format(Locale.ROOT, "{\"samplingTime\":\"%s\",\"speedTime\":0.008,\"speedMPH\":88.5,\"speedKPH\":142.5}", ts)
+                                                        : String.format(Locale.ROOT, "{\"samplingTime\":\"%s\",\"speedTime\":0.0,\"speedMPH\":0.0,\"speedKPH\":0.0}", ts);
+                                                appendTelRow(app, id, spDs, foiId, ldt, spJson);
+                                                minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
+                                            }
+                                            if (sgDs != null && secOfMin == 0) {
+                                                long daysOff = ChronoUnit.DAYS.between(date, TenYearTimeline.END_DATE_EXCLUSIVE);
+                                                String sgJson = null;
+                                                if (daysOff == 2 && hourUtc == 0 && minuteUtc == 2) {
+                                                    sgJson = HealthSignalEnricher.buildSetupGammaJson(ts, 5000, 20, 3, 7.0, "1111");
+                                                } else if (daysOff == 1 && hourUtc == 14 && minuteUtc == 4) {
+                                                    sgJson = HealthSignalEnricher.buildSetupGammaJson(ts, 5000, 20, 3, 7.0, "1111");
+                                                } else if (daysOff == 0 && hourUtc == 10 && minuteUtc == 30) {
+                                                    sgJson = HealthSignalEnricher.buildSetupGammaJson(ts, 5000, 20, 3, 8.5, "1101");
+                                                }
+                                                if (sgJson != null) {
+                                                    long id = nextId++;
+                                                    appendTelRow(app, id, sgDs, foiId, ldt, sgJson);
+                                                    minId = Math.min(minId, id); maxId = Math.max(maxId, id); rCount++;
+                                                }
+                                            }
                                         }
                                     }
 

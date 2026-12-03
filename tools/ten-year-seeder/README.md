@@ -44,9 +44,54 @@ python3 generate_ten_year_uff.py \
   --out-root /mnt/oscar-10yr/@uff_share/smb-ten-year-archive \
   --workers 20 --limit 12000
 
+# Stage 6 (OSCAR v4.1.0+ Predictive Subsystem Health monthly .ndjson.gz rollups + annotations.v1.json)
+# Writes <stateRoot>/subsystem-health/rollups/{lanes,mobile,host}/YYYY-MM.ndjson.gz + annotations.v1.json
+# modeling Lane07 diurnal PMT oscillation + post-tamper alignment recovery, Lane12 shift-hour Gamma High
+# bursts, Lane19 chattering tamper + ghost occupancies + missing speed, Lane24 early-morning neutron
+# corona + HV shorting spikes, site-wide 3h Rn-222->Pb-214 rainfall washout, correlated 5-lane network
+# dropout burst, RS350-Unit01 & KromekD5-Unit02 battery/stabilization drift, and host NVMe/UPS wear.
+npx tsx generate-subsystem-health.mjs \
+  --state-root /mnt/oscar-10yr/@oscar_state \
+  --days 3652 --end-date 2026-12-01 --lanes 50 --seed 20261201
+
 # Year-10 Live Torture & Unknown-Unknown Verification Suite
 OSCAR_PASSWORD="<admin-password>" UFF_SMB_HOST=uff-smb UFF_SMB_PASS="<smb-password>" \
   node verify-ten-year-torture.mjs
+```
+
+## Fast 10-Year Health Signal Enrichment Patcher (`enrich-health-signals.sh`)
+
+To enrich **any existing `PARQUET_PRIMARY` OSCAR deployment** (Staging Server OpenZFS, Ubuntu 50-lane, Windows 11 + WSL 2, or a 10-year Btrfs loopback fixture) in **~1–2 minutes** without rebuilding the 50+ GiB archive—so OSCAR v4.1.0's Historical Backfill Worker naturally backfills realistic DTCs from raw Parquet V2 observations—use `enrich-health-signals.sh` (backed by `HealthSignalEnricher.java`):
+
+- **Zero host Python dependencies:** Uses OSCAR's own Java runtime and `/opt/oscar/lib/*` (`duckdb_jdbc`, `postgresql`, `gson`, `sensorhub-datastore-postgis`).
+- **Live catalog discovery:** Dynamically reads `obs_datastreams`, `foi`, `oscar_archive_generation`, `oscar_archive_schema_blob`, and `oscar_obs_latest`, assigning new observation `id_value`s strictly above `MAX(id) + 10,000,000` with adaptive sample density so existing 1 Hz rows never dilute diurnal/alignment/rainfall signals.
+- **100% idempotent & cleanly reversible:** Tags every additive generation with deterministic UUIDs and verification marker `oscar-10yr-health-enrich-v1:*` (revision `9101`). Re-running skips already-applied generations unless `--force` is passed; `--revert` deletes **only** the enrichment generations, their Parquet/manifest/schema triplets, and any enrichment-created host shards without touching a single original 10-year row.
+- **Additive signal coverage (< 50 MB across trailing 45 days + 2024/2025 7-day recurrence windows):**
+  - `Lane07`: Afternoon sun-facing `g2`/`g4` diurnal PMT thermal swing (`>25%` 16:00–18:00 UTC -> `DIAG-GAMMA-DIURNAL`) + post-tamper pillar alignment offset (`DIAG-GAMMA-ALIGNMENT`).
+  - `Lane12`: Recurring daytime shift-hour quick-recovery `Fault - Gamma High` bursts (`08:00–17:00` UTC -> `DIAG-GAMMA-HIGH-REPEAT`) + parked-vehicle background suppression dips & sub-threshold gamma alarms (`DIAG-GAMMA-SUPPRESSION`).
+  - `Lane19`: Chattering tamper (`<30s` dwell -> `DIAG-TAMPER-FLAP`) + ghost `<1s` occupancies & missing / `>100 kph` speed artifacts (`DIAG-OCC-SPEED-ANOMALY`) + mid-day `GX` counter reset & `SG1..SG3` setup/mask change (`DIAG-CONFIG-OR-REBOOT`).
+  - `Lane24`: Early-morning `~06:00` UTC He-3 neutron HV corona (`DIAG-NEUTRON-CORONA`) + single-channel `g3` bidirectional HV arcing spikes with Fano `> 3.0` (`DIAG-GAMMA-HV-SHORT`) + master-only gamma-induced neutron crosstalk (`DIAG-RF-GAMMA-NEUTRON`).
+  - `Lane31`: Camera `connectionStatus` disconnect clusters + declining `vehicleOcr` confidence / null-rate drift (`DIAG-CAM-OPTICS-OCR`).
+  - `Lanes 01–05`: Correlated `<= 3s` multi-lane RPM disconnect burst (`DIAG-NET-CORRELATED-DROP`) + simultaneous tamper & battery-depletion comm loss (`DIAG-POWER-LOSS-TAMPER`).
+  - Site-wide trailing 18–24h `Rn-222 -> Pb-214` 3-hour rainfall washout (`>= 18%` gamma rise with flat neutron -> `DIAG-WEATHER-RAINFALL`).
+  - Mobile (`RS-350` & `Kromek D5`, if registered in `obs_datastreams`): Battery runtime decay & cold-start stabilization / K-40 drift (`DIAG-MOBILE-STAB-BATT`).
+  - Optional `--seed-host-history=true` (default on for test labs): Writes **only** `rollups/host/YYYY-MM.ndjson.gz` (never synthetic lane/mobile rollups) to demonstrate `DIAG-HOST-STORAGE-THERMAL` and `DIAG-UPS-POWER-QUALITY` trends alongside 100%-backfilled lane/mobile rollups.
+
+```bash
+# Enrich any running Docker Compose OSCAR deployment (Ubuntu, Staging OpenZFS, or Windows 11 + WSL 2)
+./enrich-health-signals.sh --container oscar-oscar-1 --anchor-date now
+
+# Enrich the portable 10-year Btrfs loopback stack (anchored at 2026-12-01)
+./enrich-health-signals.sh --container oscar-10yr-oscar-1 --anchor-date 2026-12-01
+
+# Re-apply from scratch (reverts prior enrichment marker first) or disable host-only rollup seeding
+./enrich-health-signals.sh --container oscar-oscar-1 --anchor-date now --force --seed-host-history=false
+
+# Cleanly revert ONLY the enrichment generations, Parquet files, and host shards
+./enrich-health-signals.sh --container oscar-oscar-1 --revert
+
+# Direct host JVM execution (without Docker) or standalone zero-PG DuckDB self-test
+./enrich-health-signals.sh --oscar-lib /path/to/oscar-lib --self-test
 ```
 
 ## Portable `btrfs` Loopback Fixture & Instant Rollback

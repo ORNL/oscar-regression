@@ -233,6 +233,11 @@ export function assessMultiCameraFeedCycle(
 
 export interface DashboardWidgetCustomizationObservation {
   initialAllVisible: boolean;
+  /** True on OSCAR v4.1.0+ where Lane Status defaults to collapsed behind CollapsedLaneExceptionStrip. */
+  defaultLaneStatusCollapsed?: boolean;
+  collapsedStripVisibleInitially?: boolean;
+  expandedAfterClick?: boolean;
+  collapsedStripVisibleAfterReset?: boolean;
   laneStatusHiddenInDom: boolean;
   storedWhenLaneStatusHidden: {
     laneStatus?: boolean;
@@ -254,6 +259,19 @@ export function assessDashboardWidgetCustomization(
   const hiddenStoredValid = obs.storedWhenLaneStatusHidden?.laneStatus === false &&
     obs.storedWhenLaneStatusHidden?.eventTable === true &&
     obs.storedWhenLaneStatusHidden?.quickView === true;
+  if (obs.defaultLaneStatusCollapsed) {
+    const resetStoredValid = obs.storedAfterReset?.laneStatus === false &&
+      obs.storedAfterReset?.eventTable === true &&
+      obs.storedAfterReset?.quickView === true;
+    return Boolean(obs.collapsedStripVisibleInitially) &&
+      Boolean(obs.expandedAfterClick) &&
+      obs.laneStatusHiddenInDom &&
+      hiddenStoredValid &&
+      obs.allHiddenResetPromptVisible &&
+      obs.restoredAfterResetInDom &&
+      Boolean(obs.collapsedStripVisibleAfterReset) &&
+      resetStoredValid;
+  }
   const resetStoredValid = obs.storedAfterReset?.laneStatus === true &&
     obs.storedAfterReset?.eventTable === true &&
     obs.storedAfterReset?.quickView === true;

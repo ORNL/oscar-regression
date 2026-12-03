@@ -28,7 +28,7 @@ public final class OscarTenYearSeeder {
         String pgUrl = opts.getOrDefault("pg-url", "jdbc:postgresql://127.0.0.1:15432/gis");
         String pgUser = opts.getOrDefault("pg-user", "oscar_bootstrap");
         String pgPass = opts.getOrDefault("pg-pass", System.getenv().getOrDefault("PGPASSWORD", ""));
-        if (pgPass.isEmpty()) {
+        if (!"subsystem-health".equals(stage) && pgPass.isEmpty()) {
             throw new IllegalArgumentException("PostgreSQL password required via --pg-pass=... or PGPASSWORD env var");
         }
 
@@ -38,6 +38,18 @@ public final class OscarTenYearSeeder {
                 "stage=%s | days=%d | threads=%d | full1Hz=%s | ddlChurn=%d%n" +
                 "archive=%s | state=%s | tsv=%s%n",
                 stage, totalDays, threads, full1Hz, ddlChurn, archiveRoot, stateRoot, tsvDir);
+
+        if ("subsystem-health".equals(stage)) {
+            SubsystemHealthGenerator.generateAll(
+                    stateRoot, TenYearTimeline.END_DATE_EXCLUSIVE, totalDays, TenYearTimeline.MAX_LANES, seed);
+            System.out.printf(Locale.ROOT, "=== Seeder stage '%s' finished in %.1fs ===%n",
+                    stage, (System.currentTimeMillis() - t0) / 1000.0);
+            return;
+        }
+        if ("enrich-health".equals(stage)) {
+            HealthSignalEnricher.main(args);
+            return;
+        }
 
         TenYearTimeline timeline = new TenYearTimeline(seed);
         CatalogMetadata meta = CatalogMetadata.load(pgUrl, pgUser, pgPass);
@@ -54,6 +66,14 @@ public final class OscarTenYearSeeder {
         }
         if ("all".equals(stage) || "dailyfiles".equals(stage)) {
             DailyFileGenerator.generateAll(timeline, stateRoot.resolve("files/dailyfiles"), threads, totalDays);
+        }
+        boolean syntheticHealthRollups = Boolean.parseBoolean(opts.getOrDefault("synthetic-health-rollups", "false"));
+        if ("all".equals(stage) && syntheticHealthRollups) {
+            // Opt-in only: default fresh --stage all builds emit pure raw Parquet/PG (with native channel-level
+            // physics in TenYearTimeline/TelemetryGenerator/EventAndBucketsGenerator) so v4.1.0's real
+            // SubsystemHealthBackfillWorker exercises authentic archive backfill instead of reading pre-baked rollups.
+            SubsystemHealthGenerator.generateAll(
+                    stateRoot, TenYearTimeline.END_DATE_EXCLUSIVE, totalDays, TenYearTimeline.MAX_LANES, seed);
         }
         if ("all".equals(stage) || "pgload".equals(stage)) {
             PostgresLoaderAndChurn.loadAndFinalize(pgUrl, pgUser, pgPass, tsvDir, ddlChurn);
