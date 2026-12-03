@@ -7585,24 +7585,27 @@ export class RegressionScenarios {
     page: Page,
     readObservationAdjudicatedIds: (obsId: string) => Promise<{count: number; ids: string[]}>,
   ): Promise<void> {
+    // Trigger neutron alarms so EML gamma-NORM auto-release (Code 9999) on EML-enabled
+    // production/10-year baselines never auto-adjudicates a bulk-adjudication test target
+    // out of the Dashboard unadjudicated queue before selection.
     const bulkTargets: Array<{occupancyCount: number; obsId: string}> = [];
     for (let idx = 0; idx < 2; idx += 1) {
-      const trigger = await this.triggerAlarm("gamma", "adjudication");
+      const trigger = await this.triggerAlarm("neutron", "adjudication");
       if (trigger === undefined) {
         throw new Error(`bulk adjudication trigger #${idx + 1} returned no occupancy identity`);
       }
-      const row = await this.findAlarmRow(page, /Gamma/i, trigger);
+      const row = await this.findAlarmRow(page, /Neutron/i, trigger);
       const eventId = await this.resolveAlarmEventUuid(
         page,
         row,
-        "gamma",
+        "neutron",
         trigger.occupancyCount,
         "adjudication",
       );
       if (!eventId) {
         throw new Error(`bulk adjudication trigger #${idx + 1} (${trigger.occupancyCount}) failed UUID resolution`);
       }
-      await this.captureAlarmMedia(page, eventId, "gamma", trigger.occupancyCount, "adjudication");
+      await this.captureAlarmMedia(page, eventId, "neutron", trigger.occupancyCount, "adjudication");
       bulkTargets.push({occupancyCount: trigger.occupancyCount, obsId: eventId});
     }
 

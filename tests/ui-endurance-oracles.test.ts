@@ -826,8 +826,8 @@ test("full regression adjudication scenario exercises Dashboard bounded 2-row bu
   assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);
 
   const bulkBody = scenarios.slice(bulkStart, nextMethod);
-  assert.match(bulkBody, /triggerAlarm\("gamma", "adjudication"\)/);
-  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "gamma"/);
+  assert.match(bulkBody, /triggerAlarm\("neutron", "adjudication"\)/);
+  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "neutron"/);
   assert.match(bulkBody, /isEventTableTransitionSettled/);
   assert.match(bulkBody, /toolbar-sort-time-only/);
   assert.match(bulkBody, /Adjudicate 2 selected/);
