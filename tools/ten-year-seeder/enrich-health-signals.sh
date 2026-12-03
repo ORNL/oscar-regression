@@ -227,7 +227,12 @@ fi
 
 if [[ -n "${CONTAINER}" ]]; then
   EFFECTIVE_PG_URL="${PG_URL:-jdbc:postgresql://postgres:5432/gis}"
-  EFFECTIVE_PG_USER="${PG_USER:-oscar}"
+  if [[ -n "${PG_USER}" ]]; then
+    EFFECTIVE_PG_USER="${PG_USER}"
+  else
+    DETECTED_PG_USER="$(docker exec "${CONTAINER}" sh -c 'grep -o "\"login\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" /var/lib/oscar/config.json 2>/dev/null | head -n 1 | cut -d\" -f4' 2>/dev/null || true)"
+    EFFECTIVE_PG_USER="${DETECTED_PG_USER:-oscar_app}"
+  fi
   EFFECTIVE_ARCHIVE="${ARCHIVE_ROOT:-/var/lib/oscar/archive}"
   EFFECTIVE_STATE="${STATE_ROOT:-/var/lib/oscar}"
   JAVA_CLI_ARGS+=(
