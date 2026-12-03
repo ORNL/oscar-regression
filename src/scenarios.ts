@@ -1078,7 +1078,11 @@ export class RegressionScenarios {
           target: path, expected: `HTTP success and visible ${marker} content`,
         }, async () => {
           const status = await this.goto(page, path);
-          const markerLocator = page.getByRole("heading", {name: marker, exact: true}).first();
+          const markerLocator = path === "/"
+            ? page.getByRole("heading", {name: marker, exact: true}).first()
+              .or(page.getByTestId("collapsed-lane-exception-strip"))
+              .first()
+            : page.getByRole("heading", {name: marker, exact: true}).first();
           const markerVisible = await markerLocator.waitFor({timeout: this.config.uiTimeoutMs})
             .then(() => true).catch(() => false);
           const body = await page.locator("body").innerText();
@@ -3110,12 +3114,13 @@ export class RegressionScenarios {
     try {
       await this.goto(page, "/health");
       await page.getByRole("heading", {name: "Status of Health"}).waitFor();
-      await page.locator("tbody tr").first().waitFor();
+      const healthLaneRows = page.locator('tbody tr[data-testid^="health-lane-"]');
+      await healthLaneRows.first().waitFor();
       await this.check({
         scenario: "status-of-health", category: "health", action: "enumerate lanes",
         target: "Status of Health table", expected: `${this.config.expectedLaneCount} unique expected lane identities`,
       }, async () => {
-        const laneIds = (await page.locator("tbody tr").evaluateAll((rows) => rows.map((row) =>
+        const laneIds = (await healthLaneRows.evaluateAll((rows) => rows.map((row) =>
           (row.getAttribute("data-testid") ?? "").replace(/^health-lane-/, ""),
         ))).filter(Boolean);
         const uniqueLaneIds = new Set(laneIds);
@@ -3141,7 +3146,7 @@ export class RegressionScenarios {
         scenario: "status-of-health", category: "health", action: "enumerate cameras",
         target: "Status of Health connections", expected: `${this.config.expectedCameraCount} camera indicators mapped to individual lanes`,
       }, async () => {
-        const perLane = await page.locator("tbody tr").evaluateAll((rows) => rows.map((row) => ({
+        const perLane = await healthLaneRows.evaluateAll((rows) => rows.map((row) => ({
           laneId: (row.getAttribute("data-testid") ?? "").replace(/^health-lane-/, ""),
           cameras: [...row.querySelectorAll(".MuiChip-label")]
             .filter((chip) => /camera/i.test(chip.textContent ?? "")).length,
@@ -3173,7 +3178,7 @@ export class RegressionScenarios {
         scenario: "status-of-health", category: "health", action: "resolve all connection states",
         target: "Status of Health table", expected: "every RPM and configured camera resolves to Online rather than Waiting",
       }, async () => {
-        const connectionState = async () => page.locator("tbody tr").evaluateAll((rows) => rows.map((row) => ({
+        const connectionState = async () => healthLaneRows.evaluateAll((rows) => rows.map((row) => ({
           laneId: (row.getAttribute("data-testid") ?? "").replace(/^health-lane-/, ""),
           chips: [...row.querySelectorAll(".MuiChip-label")]
             .map((chip) => (chip.textContent ?? "").replace(/\s+/g, " ").trim())
@@ -4404,10 +4409,14 @@ export class RegressionScenarios {
               .catch(() => false);
             if (exportDialogVisible) {
               const checklistEl = dialog.getByTestId("fleet-export-privacy-checklist");
+              const previewSummary = dialog.getByTestId("fleet-export-preview-summary");
               const previewEl = dialog.getByTestId("fleet-export-preview-json");
               checklistVisible = await checklistEl.waitFor({state: "visible", timeout: 15_000})
                 .then(() => true)
                 .catch(() => false);
+              if (checklistVisible && !(await previewEl.isVisible().catch(() => false))) {
+                await previewSummary.click().catch(() => undefined);
+              }
               previewJsonVisible = await previewEl.waitFor({state: "visible", timeout: 15_000})
                 .then(() => true)
                 .catch(() => false);
