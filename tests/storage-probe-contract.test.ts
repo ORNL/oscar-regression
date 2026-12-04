@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 import test from "node:test";
@@ -1430,4 +1430,65 @@ test("OSCAR 4.0+ Pass 3 retires HOT_RETENTION in stage-health and routes dailyFi
   assert.ok(health.includes("liveOnlyOutputNames routes dailyFile outside PostgreSQL and Parquet"));
   assert.ok(lifecycle.includes("platform.liveOnlyOutputNames"));
   assert.ok(lifecycle.includes("platform.packagedDefaults.liveOnlyOutputNames"));
+});
+
+test("snapshot metadata-stats single-pass walk matches exact 3-pass find counts across edge-case filenames", () => {
+  const snapStart = probe.indexOf("  snapshot)");
+  assert.ok(snapStart >= 0, "missing snapshot case");
+  const marker = "metadata_stats=$(compose exec -T oscar sh -eu -c '\n";
+  const scriptStart = probe.indexOf(marker, snapStart);
+  assert.ok(scriptStart >= 0, "missing metadata-stats embedded shell");
+  const contentStart = scriptStart + marker.length;
+  const contentEnd = probe.indexOf("\n    ' metadata-stats)", contentStart);
+  assert.ok(contentEnd >= 0, "missing metadata-stats embedded shell terminator");
+  const embedded = probe.slice(contentStart, contentEnd);
+
+  assert.match(embedded, /find "\$root\/events" -xdev -type f -printf "%f\\0"/,
+    "snapshot metadata-stats must use a single NUL-delimited GNU find pass over events/");
+
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "oscar-snap-meta-"));
+  try {
+    const v1 = resolve(tempRoot, "v1");
+    mkdirSync(resolve(v1, "events/2026/01/ev-1"), {recursive: true});
+    mkdirSync(resolve(v1, "events/2026/01/ev 2"), {recursive: true});
+    mkdirSync(resolve(v1, "retention-processed-index"), {recursive: true});
+    mkdirSync(resolve(v1, "deletion-index/2026"), {recursive: true});
+    mkdirSync(resolve(v1, "retention-processed"), {recursive: true});
+
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/manifest.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-01.jpg"), "a");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-05.jpg"), "b");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-06.jpg"), "c");
+    writeFileSync(resolve(v1, "events/2026/01/ev 2/manifest.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev 2/frame-03.jpg"), "d");
+    writeFileSync(resolve(v1, "events/2026/01/ev 2/.deleted.json"), "{}");
+    // Tricky filenames that must NOT match exact regexes
+    writeFileSync(resolve(v1, "events/2026/01/ev 2/frame-01.jpg\n"), "e");
+    writeFileSync(resolve(v1, "events/2026/01/ev 2/other-manifest.json"), "{}");
+    writeFileSync(resolve(v1, "retention-processed-index/2026-01.idx"), "12345");
+    writeFileSync(resolve(v1, "deletion-index/2026/01.idx"), "1234567");
+    writeFileSync(resolve(v1, "retention-processed/old.json"), "{}");
+    writeFileSync(resolve(v1, ".metadata-reclamation-checkpoint.json"), "{\"schemaVersion\":2}");
+
+    const rewritten = embedded.replace(
+      "root=/var/lib/oscar/files/videos/retained-media/v1",
+      `root=${JSON.stringify(v1)}`,
+    );
+    const actual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(actual, "2|3|1|5|1|7|1|1|19");
+
+    // Empty events directory must return 0|0|0 cleanly under set -eu
+    const emptyV1 = resolve(tempRoot, "empty-v1");
+    mkdirSync(resolve(emptyV1, "events"), {recursive: true});
+    const emptyActual = execFileSync("sh", [
+      "-eu", "-c",
+      embedded.replace("root=/var/lib/oscar/files/videos/retained-media/v1", `root=${JSON.stringify(emptyV1)}`),
+      "metadata-stats",
+    ], {encoding: "utf8"}).trim();
+    assert.equal(emptyActual, "0|0|0|0|0|0|0|0|0");
+  } finally {
+    rmSync(tempRoot, {recursive: true, force: true});
+  }
 });
