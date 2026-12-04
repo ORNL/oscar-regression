@@ -579,42 +579,49 @@ media_metadata_health_json() {
     inventory_file=$(mktemp /tmp/oscar-media-inventory.XXXXXX)
     cleanup_inventory() { rm -f -- "$inventory_file"; }
     trap cleanup_inventory EXIT HUP INT TERM
-    newline=$(printf "\nx"); newline=${newline%x}; tab=$(printf "\t")
-    find "$root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
-      -print -quit >"$inventory_file"
-    [ ! -s "$inventory_file" ] || exit 21
-    find "$root" -xdev -mindepth 1 -printf "%y\t%P\n" >"$inventory_file"
     if command -v perl >/dev/null 2>&1; then
+      # Single GNU find pass leveraging getdents64 d_type & st_nlink leaf optimization
+      # (zero lstat calls on leaf files, exact find exit code preserved, NUL-safe framing).
+      find "$root" -xdev -mindepth 1 -printf "%y\t%P\0" >"$inventory_file"
       inventory=$(perl - "$inventory_file" <<\OSCAR_PERL_INV
   use strict;
   use warnings;
+  local $/ = "\0";
   my $inv = $ARGV[0];
-  open(my $fh, "<", $inv) or die "open inv: $!";
+  open(my $fh, "<:raw", $inv) or die "open inv: $!";
   my ($total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe) = (0,0,0,0,0,0,0,0,0);
-  while (my $line = <$fh>) {
-    chomp $line;
-    my $tab_idx = index($line, "\t");
+  while (my $rec = <$fh>) {
+    chomp $rec;
+    my $tab_idx = index($rec, "\t");
     if ($tab_idx < 0) { $unsafe++; $total++; next; }
-    my $type = substr($line, 0, $tab_idx);
-    my $path = substr($line, $tab_idx + 1);
+    my $type = substr($rec, 0, $tab_idx);
+    my $path = substr($rec, $tab_idx + 1);
+    if ($path =~ /[\n\t]/) { close($fh); exit 21; }
     $total++;
-    if ($type eq "f") { $regular++; }
-    elsif ($type eq "d") { $directories++; }
-    else { $unsafe++; }
-    if ($path !~ /^[A-Za-z0-9._\/-]+$/) { $unsafe++; }
     if ($type eq "f") {
+      $regular++;
       if ($path =~ /(?:^|\/)[^\/]*\.(?:partial|tmp)(?:[.-].*)?$/) { $partials++; }
       if ($path =~ /^events\/.+\/manifest\.json$/) { $manifests++; }
       elsif ($path =~ /^events\/.+\/frame-0[1-5]\.jpg$/) { $jpegs++; }
       elsif ($path =~ /^retention-processed\/.+\.json$/) { $legacy_processed++; }
       elsif ($path =~ /^events\/.+\/\.deleted\.json$/) { $legacy_deleted++; }
+    } elsif ($type eq "d") {
+      $directories++;
+    } else {
+      $unsafe++;
     }
+    if ($path !~ /^[A-Za-z0-9._\/-]+$/) { $unsafe++; }
   }
   close($fh);
   printf "%d|%d|%d|%d|%d|%d|%d|%d|%d", $total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe;
 OSCAR_PERL_INV
 )
     else
+      newline=$(printf "\nx"); newline=${newline%x}; tab=$(printf "\t")
+      find "$root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
+        -print -quit >"$inventory_file"
+      [ ! -s "$inventory_file" ] || exit 21
+      find "$root" -xdev -mindepth 1 -printf "%y\t%P\n" >"$inventory_file"
       inventory=$(awk -F "\t" "
         BEGIN { total=0; regular=0; directories=0; manifests=0; jpegs=0;
                 legacy_processed=0; legacy_deleted=0; partials=0; unsafe=0 }

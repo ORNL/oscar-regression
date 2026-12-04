@@ -872,6 +872,10 @@ test("media metadata probe validates compact checkpoint and exact binary indexes
   assert.doesNotMatch(helper, /find "\$root" -xdev -mindepth 1 -printf[^\n]*[|][^\n]*awk/);
   assert.match(helper, /-name "\*\$newline\*" -o -name "\*\$tab\*"/,
     "filenames that can corrupt the line-oriented inventory must fail closed");
+  assert.match(helper, /find "\$root" -xdev -mindepth 1 -printf "%y\\t%P\\0" >"\$inventory_file"/,
+    "single-pass NUL-delimited inventory must preserve a failing find status without piping");
+  assert.match(helper, /\$path =~ \/\[\\n\\t\]\/.*exit 21/,
+    "single-pass perl inventory parser must fail closed on newline or tab filenames");
   assert.match(probe, /  media-metadata-health\)/);
   assert.match(probe, /  retention-runtime-health\)/);
   assert.match(probe, /  archive-scratch-health\)/);
