@@ -1159,7 +1159,21 @@ export function assessIndicatorLifecycleTransitions(
     failures.push(`afterDefer deferredMaintenanceCount=${String(afterDeferStrip?.deferredMaintenanceCount ?? "missing")}`);
   }
   if (wasMaintenanceOrCritical) {
-    const expectedActive = Math.max(0, obs.beforeStrip.activeMaintenanceCount - 1);
+    // Verify activeMaintenanceCount matches the exact count of ACTIVE CRITICAL/MAINTENANCE
+    // indicators in the afterDefer snapshot (tolerating an unrelated live indicator arriving
+    // during evaluateNow() while still failing if the deferred indicator was double-counted).
+    const afterDeferIndicators = isRecord(obs.afterDeferDefault.body) &&
+        Array.isArray(obs.afterDeferDefault.body.indicators)
+      ? obs.afterDeferDefault.body.indicators
+      : null;
+    const expectedActive = afterDeferIndicators !== null
+      ? afterDeferIndicators.filter((item) => {
+          const parsed = parseIndicatorSummary(item);
+          return parsed !== null &&
+            parsed.state === "ACTIVE" &&
+            (parsed.severity === "CRITICAL" || parsed.severity === "MAINTENANCE");
+        }).length
+      : Math.max(0, obs.beforeStrip.activeMaintenanceCount - 1);
     if (afterDeferStrip === null || afterDeferStrip.activeMaintenanceCount !== expectedActive) {
       failures.push(
         `afterDefer activeMaintenanceCount=${String(afterDeferStrip?.activeMaintenanceCount ?? "missing")} (expected ${expectedActive})`,

@@ -1362,7 +1362,7 @@ export function mediaMetadataHealthIsSafe(
   return value.rootPresent && value.checkpointPresent && value.checkpointValid &&
     value.checkpointSchemaVersion === 2 && value.processedIndexFiles > 0 &&
     value.processedIndexBytes >= 52 && value.retainedManifestFiles > 0 &&
-    value.retainedJpegFiles >= value.retainedManifestFiles * 5;
+    value.retainedJpegFiles >= value.retainedManifestFiles;
 }
 
 export function storagePlatformHasExactReleaseIdentity(

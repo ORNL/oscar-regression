@@ -611,7 +611,9 @@ test("archive scratch and retained-media metadata contracts fail closed", () => 
   assert.equal(mediaMetadataHealthIsSafe({...metadataHealth, checkpointSchemaVersion: 1}, true), false);
   assert.equal(mediaMetadataHealthIsSafe({...metadataHealth, checkpointPresent: false,
     checkpointValid: false, checkpointSchemaVersion: null}, false), false);
-  assert.equal(mediaMetadataHealthIsSafe({...metadataHealth, retainedJpegFiles: 4}, true), false);
+  // 10-year / secondary-pruned sites retain at least the primary frame-3.jpg per manifest.
+  assert.equal(mediaMetadataHealthIsSafe({...metadataHealth, retainedManifestFiles: 10, retainedJpegFiles: 14}, true), true);
+  assert.equal(mediaMetadataHealthIsSafe({...metadataHealth, retainedManifestFiles: 5, retainedJpegFiles: 4}, true), false);
 });
 
 test("restart scratch oracle rejects every surviving pre-restart identity", () => {
