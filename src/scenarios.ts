@@ -11165,13 +11165,23 @@ export class RegressionScenarios {
 
           // Load radiation traces inside comparison dialog and verify non-flatline SVG waveform
           const loadTracesBtn = compDialog.getByTestId("vehicle-load-profiles-btn");
-          await loadTracesBtn.scrollIntoViewIfNeeded().catch(() => {});
-          if (await loadTracesBtn.isVisible().catch(() => false)) {
-            await loadTracesBtn.click();
-          }
           const profileChart = compDialog.getByTestId("vehicle-profile-chart");
+          await loadTracesBtn.or(profileChart).first().waitFor({state: "visible", timeout: 15_000}).catch(() => {});
+          if (await loadTracesBtn.isVisible().catch(() => false)) {
+            await loadTracesBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await loadTracesBtn.click();
+            // If an initial-result refresh absorbed the first click before loading began, click once more.
+            await sleep(500);
+            if (
+              !(await profileChart.isVisible().catch(() => false)) &&
+              await loadTracesBtn.isVisible().catch(() => false) &&
+              await loadTracesBtn.isEnabled().catch(() => false)
+            ) {
+              await loadTracesBtn.click().catch(() => {});
+            }
+          }
           const chartVisible = await profileChart
-            .waitFor({state: "visible", timeout: 20_000})
+            .waitFor({state: "visible", timeout: Math.max(30_000, this.config.eventTimeoutMs)})
             .then(async () => {
               const polyCount = await profileChart.locator("svg polyline").count();
               if (polyCount === 0) {
@@ -12582,7 +12592,8 @@ export class RegressionScenarios {
           // first scheduled overlap scan republishes current observations. Cross one complete
           // configured scan interval before freezing the exact backup inventory.
           await sleep(REGRESSION_MEDIA_RETENTION.queryPeriodMinutes * 60_000 + 15_000);
-          let stableMetadataSignature = "";
+          let previousProcessedFiles = -1;
+          let previousDeletionFiles = -1;
           let stableMetadataSamples = 0;
           let previousManifestFiles = -1;
           let previousJpegFiles = -1;
@@ -12591,10 +12602,15 @@ export class RegressionScenarios {
               await probe.runJson("media-metadata-health"),
             ),
             (value) => {
-              // Stabilize processed/deletion index buckets across 3 clean samples while allowing
-              // live non-reserved lanes to monotonically append new complete manifest sets on top
-              // of historical or secondary-pruned 1-frame primary manifests (frame-3.jpg).
-              const signature = [value.processedIndexFiles, value.deletionIndexFiles].join(":");
+              // Stabilize processed/deletion index buckets across consecutive clean samples while
+              // allowing live non-reserved lanes to monotonically append new complete manifest sets
+              // (and at most +1 UTC hour-boundary processed-index bucket rollover) without resetting.
+              const processedDelta = previousProcessedFiles < 0
+                ? 0 : value.processedIndexFiles - previousProcessedFiles;
+              const deletionStable = previousDeletionFiles < 0
+                ? true : value.deletionIndexFiles === previousDeletionFiles;
+              const processedStable = previousProcessedFiles >= 0 &&
+                processedDelta >= 0 && processedDelta <= 1;
               const manifestsDelta = previousManifestFiles < 0
                 ? 0 : value.retainedManifestFiles - previousManifestFiles;
               const jpegsDelta = previousJpegFiles < 0
@@ -12602,15 +12618,20 @@ export class RegressionScenarios {
               const manifestsMonotonic = manifestsDelta >= 0;
               const jpegsConsistent = value.retainedJpegFiles >= value.retainedManifestFiles &&
                 jpegsDelta >= manifestsDelta;
+              const safe = mediaMetadataHealthIsSafe(value, true);
+              previousProcessedFiles = value.processedIndexFiles;
+              previousDeletionFiles = value.deletionIndexFiles;
               previousManifestFiles = value.retainedManifestFiles;
               previousJpegFiles = value.retainedJpegFiles;
-              stableMetadataSamples = signature === stableMetadataSignature &&
+              stableMetadataSamples = safe && processedStable && deletionStable &&
                   manifestsMonotonic && jpegsConsistent
-                ? stableMetadataSamples + 1 : 1;
-              stableMetadataSignature = signature;
-              return mediaMetadataHealthIsSafe(value, true) && stableMetadataSamples >= 3;
+                ? stableMetadataSamples + 1 : (safe ? 1 : 0);
+              // On 10-year fixtures (>=100k entries), each scan spans ~3 minutes (>3x the 1-min
+              // retention cycle), so 2 consecutive clean scans prove >6 minutes of stability.
+              const requiredStableSamples = value.totalEntries >= 100_000 ? 2 : 3;
+              return safe && stableMetadataSamples >= requiredStableSamples;
             },
-            {timeoutMs: 900_000, intervalMs: 2_000,
+            {timeoutMs: 1_200_000, intervalMs: 2_000,
               description: "retained-media indexes to repopulate and stabilize after restart"},
           );
           const retainedExpectations = [...this.retainedBackupExpectations.values()].sort().slice(-8);

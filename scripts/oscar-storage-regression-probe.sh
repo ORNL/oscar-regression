@@ -2376,14 +2376,36 @@ COMMANDS
       root=/var/lib/oscar/files/videos/retained-media/v1
       count() { path=$1; shift; find "$path" "$@" 2>/dev/null | wc -l | tr -d "[:space:]"; }
       bytes() { path=$1; shift; find "$path" "$@" -printf "%s\n" 2>/dev/null | awk "{sum+=\$1} END {print sum+0}"; }
-      manifests=$(count "$root/events" -type f -name manifest.json)
-      jpegs=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
+      manifests=0; jpegs=0; legacy_deleted=0
+      if [ -d "$root/events" ]; then
+        if command -v perl >/dev/null 2>&1; then
+          # Single NUL-delimited GNU find pass across retained-media/v1/events (100% file inspection,
+          # zero leaf lstat calls via getdents64 d_type) replacing 3 redundant full directory walks.
+          ev_stats=$(find "$root/events" -xdev -type f -printf "%f\0" 2>/dev/null | perl -0 -e "
+            use strict; use warnings;
+            my (\$m, \$j, \$d) = (0, 0, 0);
+            while (<STDIN>) {
+              chomp;
+              if (\$_ eq q(manifest.json)) { \$m++; }
+              elsif (/^frame-0[1-5]\\.jpg\\z/) { \$j++; }
+              elsif (\$_ eq q(.deleted.json)) { \$d++; }
+            }
+            printf qq(%d|%d|%d\n), \$m, \$j, \$d;
+          ")
+          IFS="|" read -r manifests jpegs legacy_deleted <<EOF
+$ev_stats
+EOF
+        else
+          manifests=$(count "$root/events" -type f -name manifest.json)
+          jpegs=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
+          legacy_deleted=$(count "$root/events" -type f -name .deleted.json)
+        fi
+      fi
       processed=$(count "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
       processed_bytes=$(bytes "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
       deleted=$(count "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
       deleted_bytes=$(bytes "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
       legacy_processed=$(count "$root/retention-processed" -type f -name "*.json")
-      legacy_deleted=$(count "$root/events" -type f -name .deleted.json)
       checkpoint=0
       checkpoint_path="$root/.metadata-reclamation-checkpoint.json"
       if [ -f "$checkpoint_path" ] && [ ! -L "$checkpoint_path" ]; then
