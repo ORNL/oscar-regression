@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  assessIndicatorLifecycleTransitions,
   assessInteractiveUiNetworkForDuckDbSafety,
   assessSubsystemDiagnosticsRbac,
   assessZeroInteractiveDuckDbOpens,
@@ -9,9 +10,15 @@ import {
   DIAGNOSTIC_DTC_CODES,
   DIAGNOSTICS_ENDPOINTS,
   expectedBackfillUiTestId,
+  extractAcknowledgedIndicator,
   extractBackfillStatus,
   extractDuckDbOpenCounter,
+  extractExceptionStripCounts,
+  findIndicatorById,
   hasNoStoreCacheControl,
+  HEALTH_PAGE_TABS,
+  isHealthIssuesDeepLink,
+  pickActiveIndicatorForLifecycleTest,
   pickSafeBackfillControlSequence,
   REQUIRED_DIAGNOSTIC_ADVISOR_IDS,
   SYNTHETIC_PRIVACY_SENTINELS,
@@ -58,6 +65,7 @@ function validSubsystemsFixture() {
       tampersActive: 0,
       activeMaintenanceCount: 1,
       criticalMaintenanceCount: 0,
+      deferredMaintenanceCount: 0,
       advisoryCount: 0,
       mobileWarningsCount: 0,
       hostWarningsCount: 0,
@@ -554,4 +562,209 @@ test("validateAssessmentRulesPayload enforces Layer 1 SPI introspection schema",
 
   assert.equal(validateAssessmentRulesPayload({generatedAt: "2026-12-03T12:00:00Z", rules: []}).valid, false);
   assert.equal(validateAssessmentRulesPayload({generatedAt: "not-a-ts", rules: []}).valid, false);
+});
+
+test("4-tab /health contract constants, acknowledge endpoint, deferredMaintenanceCount, and /health?tab=issues deep-link validation", () => {
+  assert.deepEqual([...HEALTH_PAGE_TABS], ["live", "issues", "fleet", "infrastructure"]);
+  assert.equal(
+    DIAGNOSTICS_ENDPOINTS.acknowledgeIndicator("ind/123"),
+    "/sensorhub/oscar/diagnostics/subsystems/ind%2F123/acknowledge",
+  );
+
+  const valid = validSubsystemsFixture();
+  assert.equal(validateSubsystemsPayload(valid).valid, true);
+  assert.equal(
+    validateSubsystemsPayload({
+      ...valid,
+      exceptionStrip: {...valid.exceptionStrip, deferredMaintenanceCount: -1},
+    }).valid,
+    false,
+  );
+
+  assert.equal(isHealthIssuesDeepLink("/health?tab=issues"), true);
+  assert.equal(isHealthIssuesDeepLink("/health/?tab=issues"), true);
+  assert.equal(isHealthIssuesDeepLink("/health/?view=east-gate&tab=issues"), true);
+  assert.equal(isHealthIssuesDeepLink("/health/?view=east-gate&tab=issues", "east-gate"), true);
+  assert.equal(isHealthIssuesDeepLink("/health/?view=east-gate&tab=issues", "west-gate"), false);
+  assert.equal(isHealthIssuesDeepLink("/health"), false);
+  assert.equal(isHealthIssuesDeepLink("/health?tab=live"), false);
+  assert.equal(isHealthIssuesDeepLink("/event-log?tab=issues"), false);
+  assert.equal(isHealthIssuesDeepLink("https://evil.example/health?tab=issues"), false);
+  assert.equal(isHealthIssuesDeepLink(null), false);
+});
+
+test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransitions enforce DEFER_FOR_MAINTENANCE -> RESOLVE -> REOPEN contract", () => {
+  const nominal = {
+    ...validSubsystemsFixture(),
+    exceptionStrip: {
+      ...validSubsystemsFixture().exceptionStrip,
+      activeMaintenanceCount: 0,
+      deferredMaintenanceCount: 0,
+    },
+    indicators: [],
+  };
+  assert.equal(pickActiveIndicatorForLifecycleTest(nominal), null);
+
+  // Prefers MAINTENANCE/CRITICAL over ADVISORY when both are ACTIVE
+  const advisoryInd = {
+    ...validSubsystemsFixture().indicators[0],
+    indicatorId: "00000000-0000-4100-8000-000000000002",
+    dtcCode: "DIAG-GAMMA-DRIFT",
+    severity: "ADVISORY",
+    state: "ACTIVE",
+  };
+  const maintInd = validSubsystemsFixture().indicators[0]!;
+  const multiActive = {
+    ...validSubsystemsFixture(),
+    exceptionStrip: {
+      ...validSubsystemsFixture().exceptionStrip,
+      activeMaintenanceCount: 2,
+      advisoryCount: 1,
+      deferredMaintenanceCount: 0,
+    },
+    indicators: [advisoryInd, maintInd],
+  };
+  const picked = pickActiveIndicatorForLifecycleTest(multiActive);
+  assert.ok(picked);
+  assert.equal(picked.indicator.indicatorId, maintInd.indicatorId);
+  assert.equal(picked.indicator.severity, "MAINTENANCE");
+  assert.equal(extractExceptionStripCounts(multiActive)?.deferredMaintenanceCount, 0);
+  assert.equal(findIndicatorById(multiActive, maintInd.indicatorId)?.state, "ACTIVE");
+  assert.equal(extractAcknowledgedIndicator({indicator: maintInd})?.indicatorId, maintInd.indicatorId);
+
+  const deferredInd = {...maintInd, state: "DEFERRED_MAINTENANCE", resolvedAt: null};
+  const resolvedInd = {...maintInd, state: "RESOLVED", resolvedAt: "2026-12-03T18:00:00Z"};
+  const reopenedInd = {...maintInd, state: "ACTIVE", resolvedAt: null};
+
+  const happyObs = {
+    original: picked.indicator,
+    beforeStrip: picked.exceptionStrip,
+    deferPost: {status: 200, noStore: true, body: {indicator: deferredInd}},
+    afterDeferDefault: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...multiActive,
+        exceptionStrip: {
+          ...multiActive.exceptionStrip,
+          activeMaintenanceCount: 1,
+          deferredMaintenanceCount: 1,
+        },
+        indicators: [advisoryInd, deferredInd],
+      },
+    },
+    resolvePost: {status: 200, noStore: true, body: {indicator: resolvedInd}},
+    afterResolveDefault: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...multiActive,
+        exceptionStrip: {
+          ...multiActive.exceptionStrip,
+          activeMaintenanceCount: 1,
+          deferredMaintenanceCount: 0,
+        },
+        indicators: [advisoryInd],
+      },
+    },
+    afterResolveIncluded: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...multiActive,
+        indicators: [advisoryInd, resolvedInd],
+      },
+    },
+    reopenPost: {status: 200, noStore: true, body: {indicator: reopenedInd}},
+    afterReopenDefault: {
+      status: 200,
+      noStore: true,
+      body: multiActive,
+    },
+  };
+
+  const happyResult = assessIndicatorLifecycleTransitions(happyObs);
+  assert.equal(happyResult.passed, true);
+  assert.equal(happyResult.deferOk, true);
+  assert.equal(happyResult.resolveOk, true);
+  assert.equal(happyResult.reopenOk, true);
+  assert.deepEqual(happyResult.failures, []);
+
+  // ADVISORY indicator does not require activeMaintenanceCount decrement
+  const advisoryOnly = {
+    ...validSubsystemsFixture(),
+    exceptionStrip: {
+      ...validSubsystemsFixture().exceptionStrip,
+      activeMaintenanceCount: 0,
+      advisoryCount: 1,
+      deferredMaintenanceCount: 0,
+    },
+    indicators: [advisoryInd],
+  };
+  const pickedAdv = pickActiveIndicatorForLifecycleTest(advisoryOnly);
+  assert.ok(pickedAdv);
+  assert.equal(pickedAdv.indicator.severity, "ADVISORY");
+  const advResult = assessIndicatorLifecycleTransitions({
+    original: pickedAdv.indicator,
+    beforeStrip: pickedAdv.exceptionStrip,
+    deferPost: {status: 200, noStore: true, body: {indicator: {...advisoryInd, state: "DEFERRED_MAINTENANCE"}}},
+    afterDeferDefault: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...advisoryOnly,
+        exceptionStrip: {...advisoryOnly.exceptionStrip, activeMaintenanceCount: 0, deferredMaintenanceCount: 1},
+        indicators: [{...advisoryInd, state: "DEFERRED_MAINTENANCE"}],
+      },
+    },
+    resolvePost: {status: 200, noStore: true, body: {indicator: {...advisoryInd, state: "RESOLVED", resolvedAt: "2026-12-03T18:01:00Z"}}},
+    afterResolveDefault: {status: 200, noStore: true, body: {...advisoryOnly, indicators: []}},
+    afterResolveIncluded: {
+      status: 200,
+      noStore: true,
+      body: {...advisoryOnly, indicators: [{...advisoryInd, state: "RESOLVED", resolvedAt: "2026-12-03T18:01:00Z"}]},
+    },
+    reopenPost: {status: 200, noStore: true, body: {indicator: {...advisoryInd, state: "ACTIVE", resolvedAt: null}}},
+    afterReopenDefault: {status: 200, noStore: true, body: advisoryOnly},
+  });
+  assert.equal(advResult.passed, true);
+
+  // Defer fails if default GET hides DEFERRED_MAINTENANCE or activeMaintenanceCount does not drop
+  const badDefer = assessIndicatorLifecycleTransitions({
+    ...happyObs,
+    afterDeferDefault: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...multiActive,
+        exceptionStrip: {...multiActive.exceptionStrip, activeMaintenanceCount: 2, deferredMaintenanceCount: 0},
+        indicators: [advisoryInd],
+      },
+    },
+  });
+  assert.equal(badDefer.passed, false);
+  assert.equal(badDefer.deferOk, false);
+  assert.ok(badDefer.failures.some((f) => f.includes("afterDefer default GET")));
+  assert.ok(badDefer.failures.some((f) => f.includes("activeMaintenanceCount")));
+  assert.ok(badDefer.failures.some((f) => f.includes("deferredMaintenanceCount")));
+
+  // Resolve fails if resolvedAt is null or default GET still shows indicator
+  const badResolve = assessIndicatorLifecycleTransitions({
+    ...happyObs,
+    resolvePost: {status: 200, noStore: true, body: {indicator: {...maintInd, state: "RESOLVED", resolvedAt: null}}},
+    afterResolveDefault: {status: 200, noStore: true, body: {...multiActive, indicators: [resolvedInd]}},
+  });
+  assert.equal(badResolve.passed, false);
+  assert.equal(badResolve.resolveOk, false);
+  assert.ok(badResolve.failures.some((f) => f.includes("resolvedAt")));
+  assert.ok(badResolve.failures.some((f) => f.includes("still exposed indicator")));
+
+  // Reopen fails if indicator does not return to ACTIVE
+  const badReopen = assessIndicatorLifecycleTransitions({
+    ...happyObs,
+    afterReopenDefault: {status: 200, noStore: true, body: {...multiActive, indicators: []}},
+  });
+  assert.equal(badReopen.passed, false);
+  assert.equal(badReopen.reopenOk, false);
+  assert.ok(badReopen.failures.some((f) => f.includes("afterReopen default GET")));
 });
