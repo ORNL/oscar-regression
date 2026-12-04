@@ -6,8 +6,10 @@ import {
   assessBulkAcknowledgeRoundTrip,
   assessDiagnosticsGreekLocalizationUi,
   assessDiskCapacityForecastGuard,
+  assessGlobalActiveAlarmBanner,
   assessIndicatorLifecycleTransitions,
   assessInteractiveUiNetworkForDuckDbSafety,
+  assessLaneViewIsa101Hmi,
   assessMaintenanceHandoffRoundTrip,
   assessMaintenancePopoverRouting,
   assessSubsystemDiagnosticsRbac,
@@ -37,9 +39,11 @@ import {
   HEALTH_PAGE_TABS,
   isAllowedNonLaneHealthHref,
   isBareDtcCodeText,
+  isDashboardQueueHref,
   isHealthIssuesDeepLink,
   isLaneViewHref,
   isNonLaneDiagnosticTarget,
+  isRelativeLaneViewHref,
   MAINTENANCE_HANDOFF_CSV_HEADER,
   MAINTENANCE_HANDOFF_PAYLOAD_ENCODING,
   MAINTENANCE_HANDOFF_QR_PREFIX,
@@ -65,6 +69,8 @@ import {
   validateNonLaneDrilldownContract,
   validateSubsystemsPayload,
   verifyHandoffEnvelopeEd25519,
+  type LaneViewDiurnalProfileObservation,
+  type LaneViewIsa101HmiObservation,
 } from "../src/subsystem-diagnostics.js";
 
 function validBackfillFixture() {
@@ -1971,4 +1977,306 @@ test("decodeHandoffQrFrames and decodeServiceReceiptQrFrames interoperate with J
   assert.equal(decodedReceipt.receipt.schema, SERVICE_RECEIPT_SCHEMA);
   assert.equal(decodedReceipt.receipt.receiptId, "nmt-rcpt-20261204-example-001");
   assert.equal((decodedReceipt.receipt.entries as unknown[]).length, 3);
+});
+
+function healthyDiurnalProfileFixture(): LaneViewDiurnalProfileObservation {
+  return {
+    present: true,
+    summaryBadgeVisible: true,
+    summaryBadgeText: "Normal daily pattern: ±3.1% variation (within ±10% band)",
+    profileChartVisible: true,
+    timezoneToggleVisible: true,
+    defaultLocalPressed: true,
+    defaultUtcPressed: false,
+    afterUtcClickUtcPressed: true,
+    afterUtcClickLocalPressed: false,
+    afterLocalClickLocalPressed: true,
+    afterLocalClickUtcPressed: false,
+    advancedMatrixVisible: true,
+    advancedMatrixInitiallyOpen: false,
+    advancedMatrixOpenAfterClick: true,
+    advancedMatrixOpenAfterSecondClick: false,
+  };
+}
+
+function nominalLaneViewIsa101Fixture(): LaneViewIsa101HmiObservation {
+  return {
+    sectionVisible: true,
+    eventsTop: 480,
+    healthSectionTop: 1340,
+    checkEngineBannerVisible: false,
+    checkEngineBannerTop: null,
+    toggleVisible: true,
+    initialExpanded: false,
+    expandedAfterToggle: true,
+    nominalSummaryVisible: true,
+    diurnal: healthyDiurnalProfileFixture(),
+    newPageErrors: 0,
+  };
+}
+
+test("assessLaneViewIsa101Hmi passes nominal collapsed -> expanded -> Local/UTC toggle -> <details> open/close and no-rollup nominal lanes", () => {
+  const nominalPass = assessLaneViewIsa101Hmi(nominalLaneViewIsa101Fixture());
+  assert.equal(nominalPass.passed, true, `unexpected failures: ${nominalPass.failures.join("; ")}`);
+  assert.equal(nominalPass.mode, "nominal");
+  assert.equal(nominalPass.layoutOrderOk, true);
+  assert.equal(nominalPass.checkEngineOrCollapsedOk, true);
+  assert.equal(nominalPass.diurnalChecked, true);
+  assert.equal(nominalPass.diurnalOk, true);
+  assert.equal(nominalPass.zeroPageErrors, true);
+  assert.deepEqual(nominalPass.failures, []);
+
+  // Nominal lane on fresh host with no diurnal rollup data yet passes cleanly
+  const noDiurnalPass = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {present: false},
+  });
+  assert.equal(noDiurnalPass.passed, true, `unexpected failures: ${noDiurnalPass.failures.join("; ")}`);
+  assert.equal(noDiurnalPass.diurnalChecked, false);
+  assert.equal(noDiurnalPass.diurnalOk, true);
+});
+
+test("assessLaneViewIsa101Hmi passes degraded Check Engine banner above Events and catches degraded layout/auto-expand regressions", () => {
+  const degradedObs: LaneViewIsa101HmiObservation = {
+    sectionVisible: true,
+    eventsTop: 520,
+    healthSectionTop: 1380,
+    checkEngineBannerVisible: true,
+    checkEngineBannerTop: 430,
+    toggleVisible: true,
+    initialExpanded: true,
+    expandedAfterToggle: true,
+    nominalSummaryVisible: false,
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      summaryBadgeText: "Daily peak: +31.2% around 10:00 AM (EST)",
+    },
+    newPageErrors: 0,
+  };
+  const degradedPass = assessLaneViewIsa101Hmi(degradedObs);
+  assert.equal(degradedPass.passed, true, `unexpected failures: ${degradedPass.failures.join("; ")}`);
+  assert.equal(degradedPass.mode, "degraded");
+  assert.equal(degradedPass.layoutOrderOk, true);
+  assert.equal(degradedPass.checkEngineOrCollapsedOk, true);
+  assert.equal(degradedPass.diurnalOk, true);
+
+  // Degraded Check Engine banner sitting below Events table fails layout hierarchy
+  const badBannerOrder = assessLaneViewIsa101Hmi({
+    ...degradedObs,
+    checkEngineBannerTop: 600,
+    eventsTop: 520,
+  });
+  assert.equal(badBannerOrder.passed, false);
+  assert.equal(badBannerOrder.layoutOrderOk, false);
+  assert.ok(badBannerOrder.failures.some((f) => f.includes("lane-check-engine-banner")));
+
+  // Degraded lane that failed to auto-expand fails Check Engine contract
+  const badDegradedCollapsed = assessLaneViewIsa101Hmi({
+    ...degradedObs,
+    initialExpanded: false,
+  });
+  assert.equal(badDegradedCollapsed.passed, false);
+  assert.equal(badDegradedCollapsed.checkEngineOrCollapsedOk, false);
+  assert.ok(badDegradedCollapsed.failures.some((f) => f.includes('aria-expanded="true"')));
+});
+
+test("assessLaneViewIsa101Hmi catches layout order regression when health section sits above Events and nominal collapse regressions", () => {
+  // Layout order regression: health section rendered above Events table
+  const badOrder = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    eventsTop: 940,
+    healthSectionTop: 420,
+  });
+  assert.equal(badOrder.passed, false);
+  assert.equal(badOrder.layoutOrderOk, false);
+  assert.ok(badOrder.failures.some((f) => f.includes("ISA-101 layout regression")));
+
+  // Equal top also fails strict above check
+  const equalTop = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    eventsTop: 480,
+    healthSectionTop: 480,
+  });
+  assert.equal(equalTop.passed, false);
+  assert.equal(equalTop.layoutOrderOk, false);
+
+  // Nominal lane unexpectedly expanded by default fails
+  const nominalExpandedByDefault = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    initialExpanded: true,
+    expandedAfterToggle: true,
+  });
+  assert.equal(nominalExpandedByDefault.passed, false);
+  assert.equal(nominalExpandedByDefault.checkEngineOrCollapsedOk, false);
+  assert.ok(nominalExpandedByDefault.failures.some((f) => f.includes('aria-expanded="false"')));
+
+  // Nominal lane toggle click fails to expand
+  const toggleStuckClosed = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    initialExpanded: false,
+    expandedAfterToggle: false,
+  });
+  assert.equal(toggleStuckClosed.passed, false);
+  assert.equal(toggleStuckClosed.checkEngineOrCollapsedOk, false);
+  assert.ok(toggleStuckClosed.failures.some((f) => f.includes("did not expand")));
+});
+
+test("assessLaneViewIsa101Hmi catches <details> open-by-default, diurnal Local/UTC toggle, missing chart/badge, and JS error failures", () => {
+  // <details> unexpectedly open by default
+  const detailsOpenByDefault = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      advancedMatrixInitiallyOpen: true,
+    },
+  });
+  assert.equal(detailsOpenByDefault.passed, false);
+  assert.equal(detailsOpenByDefault.diurnalOk, false);
+  assert.ok(detailsOpenByDefault.failures.some((f) => f.includes("[open] absent")));
+
+  // <details> fails to open on click or fails to close on second click
+  const detailsWontOpen = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      advancedMatrixInitiallyOpen: false,
+      advancedMatrixOpenAfterClick: false,
+    },
+  });
+  assert.equal(detailsWontOpen.passed, false);
+  assert.equal(detailsWontOpen.diurnalOk, false);
+  assert.ok(detailsWontOpen.failures.some((f) => f.includes("did not open")));
+
+  const detailsWontClose = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      advancedMatrixInitiallyOpen: false,
+      advancedMatrixOpenAfterClick: true,
+      advancedMatrixOpenAfterSecondClick: true,
+    },
+  });
+  assert.equal(detailsWontClose.passed, false);
+  assert.equal(detailsWontClose.diurnalOk, false);
+  assert.ok(detailsWontClose.failures.some((f) => f.includes("did not close")));
+
+  // Timezone toggle regressions (defaults to UTC, fails to switch to UTC, or fails to switch back to Local)
+  const badDefaultTz = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      defaultLocalPressed: false,
+      defaultUtcPressed: true,
+    },
+  });
+  assert.equal(badDefaultTz.passed, false);
+  assert.equal(badDefaultTz.diurnalOk, false);
+  assert.ok(badDefaultTz.failures.some((f) => f.includes("default to Local")));
+
+  const badUtcSwitch = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      afterUtcClickUtcPressed: false,
+      afterUtcClickLocalPressed: true,
+    },
+  });
+  assert.equal(badUtcSwitch.passed, false);
+  assert.ok(badUtcSwitch.failures.some((f) => f.includes("toggle cleanly to UTC")));
+
+  const badLocalReturn = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      afterLocalClickLocalPressed: false,
+      afterLocalClickUtcPressed: true,
+    },
+  });
+  assert.equal(badLocalReturn.passed, false);
+  assert.ok(badLocalReturn.failures.some((f) => f.includes("back to Local")));
+
+  // Missing badge/chart & non-zero viewer-page JS errors
+  const missingElementsAndJsErr = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    diurnal: {
+      ...healthyDiurnalProfileFixture(),
+      summaryBadgeVisible: false,
+      profileChartVisible: false,
+    },
+    newPageErrors: 2,
+  });
+  assert.equal(missingElementsAndJsErr.passed, false);
+  assert.equal(missingElementsAndJsErr.diurnalOk, false);
+  assert.equal(missingElementsAndJsErr.zeroPageErrors, false);
+  assert.ok(missingElementsAndJsErr.failures.some((f) => f.includes("diurnal-summary-badge")));
+  assert.ok(missingElementsAndJsErr.failures.some((f) => f.includes("diurnal-profile-chart")));
+  assert.ok(missingElementsAndJsErr.failures.some((f) => f.includes("2 new viewer-page")));
+});
+
+test("assessGlobalActiveAlarmBanner validates dual Watch Live + Alarm Queue buttons and degrades non-blockingly when auto-cleared", () => {
+  assert.equal(isRelativeLaneViewHref("/lane-view?name=Lane50"), true);
+  assert.equal(isRelativeLaneViewHref("/lane-view/?view=east-gate&name=Lane50"), true);
+  assert.equal(isRelativeLaneViewHref("https://evil.example/lane-view?name=Lane50"), false);
+  assert.equal(isRelativeLaneViewHref("//evil.example/lane-view"), false);
+
+  assert.equal(isDashboardQueueHref("/"), true);
+  assert.equal(isDashboardQueueHref("/?view=north-gate"), true);
+  assert.equal(isDashboardQueueHref("/lane-view?name=Lane50"), false);
+  assert.equal(isDashboardQueueHref("https://evil.example/"), false);
+
+  // Banner captured with both Watch Live and Alarm Queue actions visible
+  const capturedPass = assessGlobalActiveAlarmBanner({
+    bannerVisible: true,
+    openLaneBtnVisible: true,
+    openLaneHref: "/lane-view?view=north-gate&name=Lane50",
+    openQueueBtnVisible: true,
+    openQueueHref: "/?view=north-gate",
+    newPageErrors: 0,
+  });
+  assert.equal(capturedPass.passed, true);
+  assert.equal(capturedPass.bannerCaptured, true);
+  assert.equal(capturedPass.openLaneOk, true);
+  assert.equal(capturedPass.openQueueOk, true);
+
+  // Brief live alarm auto-cleared before DOM capture -> non-blocking pass
+  const autoClearedPass = assessGlobalActiveAlarmBanner({
+    bannerVisible: false,
+    openLaneBtnVisible: false,
+    openLaneHref: null,
+    openQueueBtnVisible: false,
+    openQueueHref: null,
+    newPageErrors: 0,
+  });
+  assert.equal(autoClearedPass.passed, true);
+  assert.equal(autoClearedPass.bannerCaptured, false);
+
+  // Banner captured but Alarm Queue button missing (pre-4.1.2 regression) -> fail
+  const missingQueueBtn = assessGlobalActiveAlarmBanner({
+    bannerVisible: true,
+    openLaneBtnVisible: true,
+    openLaneHref: "/lane-view?name=Lane50",
+    openQueueBtnVisible: false,
+    openQueueHref: null,
+    newPageErrors: 0,
+  });
+  assert.equal(missingQueueBtn.passed, false);
+  assert.equal(missingQueueBtn.openLaneOk, true);
+  assert.equal(missingQueueBtn.openQueueOk, false);
+  assert.ok(missingQueueBtn.failures.some((f) => f.includes("global-alarm-open-queue-btn")));
+
+  // Banner captured with invalid external hrefs or missing Watch Live button -> fail
+  const badHrefAndLane = assessGlobalActiveAlarmBanner({
+    bannerVisible: true,
+    openLaneBtnVisible: false,
+    openLaneHref: null,
+    openQueueBtnVisible: true,
+    openQueueHref: "https://evil.example/",
+    newPageErrors: 1,
+  });
+  assert.equal(badHrefAndLane.passed, false);
+  assert.equal(badHrefAndLane.openLaneOk, false);
+  assert.equal(badHrefAndLane.openQueueOk, false);
+  assert.ok(badHrefAndLane.failures.some((f) => f.includes("global-alarm-open-lane-btn")));
+  assert.ok(badHrefAndLane.failures.some((f) => f.includes("href invalid")));
+  assert.ok(badHrefAndLane.failures.some((f) => f.includes("1 new viewer-page")));
 });

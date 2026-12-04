@@ -108,7 +108,9 @@ import {
   assessBulkAcknowledgeRoundTrip,
   assessDiagnosticsGreekLocalizationUi,
   assessDiskCapacityForecastGuard,
+  assessGlobalActiveAlarmBanner,
   assessIndicatorLifecycleTransitions,
+  assessLaneViewIsa101Hmi,
   assessMaintenanceHandoffRoundTrip,
   assessMaintenancePopoverRouting,
   assessSubsystemDiagnosticsRbac,
@@ -140,6 +142,7 @@ import {
   type HealthPageTab,
   type InteractiveUiRequestRecord,
   type JsonHttpObservation,
+  type LaneViewDiurnalProfileObservation,
   type MaintenancePopoverItem,
   type TextHttpObservation,
 } from "./subsystem-diagnostics.js";
@@ -4931,13 +4934,18 @@ export class RegressionScenarios {
         };
       });
 
-      // 7. `/lane-view` Long-Term Health Section
+      // 7. `/lane-view` Long-Term Health Section (+ v4.1.2 ISA-101 HMI refinements)
+      const requireIsa101Hmi = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2);
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "viewer",
-        action: "render /lane-view lane-long-term-health-section cleanly without JS errors",
+        action: requireIsa101Hmi
+          ? "verify /lane-view ISA-101 HMI layout (Events above Long-Term Health, Check Engine or collapsed-by-default toggle, 24h diurnal profile, Local/UTC toggle, and collapsed matrix details)"
+          : "render /lane-view lane-long-term-health-section cleanly without JS errors",
         target: `/lane-view?name=${this.config.testLaneLabel}`,
-        expected: "lane-long-term-health-section renders cleanly on /lane-view with 0 new page errors",
+        expected: requireIsa101Hmi
+          ? "Lane Events/Faults table renders above lane-long-term-health-section; degraded lane shows lane-check-engine-banner above Events & auto-expands OR nominal lane starts collapsed (aria-expanded=false) and expands cleanly; diurnal profile (when rollup data exists) renders summary badge, 24h SVG chart, Local/UTC toggle, and closed-by-default <details> matrix with 0 new page errors"
+          : "lane-long-term-health-section renders cleanly on /lane-view with 0 new page errors",
       }, async () => {
         const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
         await this.goto(page, `/lane-view?name=${encodeURIComponent(this.config.testLaneLabel)}`);
@@ -4956,13 +4964,219 @@ export class RegressionScenarios {
             .then(() => true)
             .catch(() => false);
         }
+
+        if (!requireIsa101Hmi) {
+          const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+          const zeroPageErrors = afterPageErrors === beforePageErrors;
+          const passed = sectionVisible && zeroPageErrors;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-lane-view");
+          return {
+            passed,
+            observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+            evidence,
+          };
+        }
+
+        const toggle = page.getByTestId("lane-long-term-health-toggle");
+        const toggleVisible = sectionVisible
+          ? await toggle.waitFor({state: "visible", timeout: 5_000}).then(() => true).catch(() => false)
+          : false;
+        if (sectionVisible) {
+          await page.locator('button[value="occupancy"], .MuiDataGrid-root:visible')
+            .first()
+            .waitFor({state: "visible", timeout: 5_000})
+            .catch(() => undefined);
+          // Allow post-trends useEffect commits (auto-expand + Check Engine banner propagation) to flush
+          await page.evaluate(
+            () => new Promise<void>((resolve) => {
+              requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150)));
+            }),
+          ).catch(() => undefined);
+        }
+
+        // Capture vertical layout coordinates atomically before any toggle interaction scrolls the page
+        const layout = await page.evaluate(() => {
+          const topOf = (el: Element | null): number | null => {
+            if (!el) return null;
+            const rect = el.getBoundingClientRect();
+            const style = window.getComputedStyle(el);
+            if (rect.width <= 0 || rect.height <= 0 || style.display === "none" || style.visibility === "hidden") {
+              return null;
+            }
+            return rect.top;
+          };
+          const healthEl = document.querySelector('[data-testid="lane-long-term-health-section"]');
+          const bannerEl = document.querySelector('[data-testid="lane-check-engine-banner"]');
+          const occBtn = document.querySelector('button[value="occupancy"]');
+          const eventsEl = occBtn?.closest(".MuiPaper-root")
+            ?? occBtn
+            ?? Array.from(document.querySelectorAll(".MuiDataGrid-root")).find((el) => topOf(el) !== null)
+            ?? null;
+          return {
+            eventsTop: topOf(eventsEl),
+            healthSectionTop: topOf(healthEl),
+            checkEngineBannerTop: topOf(bannerEl),
+            checkEngineBannerVisible: topOf(bannerEl) !== null,
+          };
+        }).catch(() => ({
+          eventsTop: null as number | null,
+          healthSectionTop: null as number | null,
+          checkEngineBannerTop: null as number | null,
+          checkEngineBannerVisible: false,
+        }));
+
+        const parseAriaExpanded = (val: string | null): boolean | null =>
+          val === "true" ? true : val === "false" ? false : null;
+        const initialExpanded = toggleVisible
+          ? parseAriaExpanded(await toggle.getAttribute("aria-expanded").catch(() => null))
+          : null;
+        const nominalSummaryVisible = await page.getByTestId("lane-long-term-health-nominal-summary")
+          .isVisible()
+          .catch(() => false);
+
+        let expandedAfterToggle: boolean | null = initialExpanded;
+        if (toggleVisible && initialExpanded === false) {
+          await toggle.click();
+          await poll(
+            () => toggle.getAttribute("aria-expanded").catch(() => null),
+            (val) => val === "true",
+            {timeoutMs: 5_000, intervalMs: 100, description: "lane-long-term-health-toggle aria-expanded=true"},
+          ).catch(() => null);
+          expandedAfterToggle = parseAriaExpanded(await toggle.getAttribute("aria-expanded").catch(() => null));
+        }
+
+        let diurnal: LaneViewDiurnalProfileObservation = {present: false};
+        if (sectionVisible && expandedAfterToggle === true) {
+          await page.getByTestId("lane-trends-range-selector")
+            .waitFor({state: "visible", timeout: 4_000})
+            .catch(() => undefined);
+          const diurnalEl = page.getByTestId("lane-diurnal-heatmap");
+          const diurnalPresent = await diurnalEl.waitFor({state: "visible", timeout: 4_000})
+            .then(() => true)
+            .catch(() => false);
+
+          if (diurnalPresent) {
+            const summaryBadge = diurnalEl.getByTestId("diurnal-summary-badge");
+            const summaryBadgeVisible = await summaryBadge.waitFor({state: "visible", timeout: 3_000})
+              .then(() => true)
+              .catch(() => false);
+            const summaryBadgeText = summaryBadgeVisible
+              ? (await summaryBadge.innerText().catch(() => "")).trim()
+              : "";
+
+            const profileChartVisible = await diurnalEl.getByTestId("diurnal-profile-chart")
+              .waitFor({state: "visible", timeout: 3_000})
+              .then(() => true)
+              .catch(() => false);
+
+            const timezoneToggleVisible = await diurnalEl.getByTestId("diurnal-timezone-toggle")
+              .waitFor({state: "visible", timeout: 3_000})
+              .then(() => true)
+              .catch(() => false);
+            const tzLocalBtn = diurnalEl.getByTestId("diurnal-tz-local");
+            const tzUtcBtn = diurnalEl.getByTestId("diurnal-tz-utc");
+            const readPressed = async (loc: Locator): Promise<boolean> =>
+              (await loc.getAttribute("aria-pressed").catch(() => null)) === "true";
+
+            let defaultLocalPressed = false;
+            let defaultUtcPressed = false;
+            let afterUtcClickUtcPressed = false;
+            let afterUtcClickLocalPressed = false;
+            let afterLocalClickLocalPressed = false;
+            let afterLocalClickUtcPressed = false;
+            if (timezoneToggleVisible) {
+              defaultLocalPressed = await readPressed(tzLocalBtn);
+              defaultUtcPressed = await readPressed(tzUtcBtn);
+
+              await tzUtcBtn.click();
+              await poll(
+                () => readPressed(tzUtcBtn),
+                (pressed) => pressed,
+                {timeoutMs: 5_000, intervalMs: 100, description: "diurnal-tz-utc aria-pressed=true"},
+              ).catch(() => false);
+              afterUtcClickUtcPressed = await readPressed(tzUtcBtn);
+              afterUtcClickLocalPressed = await readPressed(tzLocalBtn);
+
+              await tzLocalBtn.click();
+              await poll(
+                () => readPressed(tzLocalBtn),
+                (pressed) => pressed,
+                {timeoutMs: 5_000, intervalMs: 100, description: "diurnal-tz-local aria-pressed=true"},
+              ).catch(() => false);
+              afterLocalClickLocalPressed = await readPressed(tzLocalBtn);
+              afterLocalClickUtcPressed = await readPressed(tzUtcBtn);
+            }
+
+            const advancedMatrix = diurnalEl.getByTestId("diurnal-advanced-matrix");
+            const advancedMatrixVisible = await advancedMatrix.waitFor({state: "visible", timeout: 3_000})
+              .then(() => true)
+              .catch(() => false);
+            const readDetailsOpen = async (): Promise<boolean | null> =>
+              advancedMatrix
+                .evaluate((el) => el.hasAttribute("open") && Boolean((el as HTMLDetailsElement).open))
+                .catch(() => null);
+            const advancedMatrixInitiallyOpen = advancedMatrixVisible ? await readDetailsOpen() : null;
+            let advancedMatrixOpenAfterClick: boolean | null = null;
+            let advancedMatrixOpenAfterSecondClick: boolean | null = null;
+            if (advancedMatrixVisible && advancedMatrixInitiallyOpen === false) {
+              const matrixSummary = advancedMatrix.locator("summary").first();
+              await matrixSummary.click();
+              await poll(
+                readDetailsOpen,
+                (isOpen) => isOpen === true,
+                {timeoutMs: 3_000, intervalMs: 50, description: "diurnal-advanced-matrix <details> open"},
+              ).catch(() => null);
+              advancedMatrixOpenAfterClick = await readDetailsOpen();
+
+              await matrixSummary.click();
+              await poll(
+                readDetailsOpen,
+                (isOpen) => isOpen === false,
+                {timeoutMs: 3_000, intervalMs: 50, description: "diurnal-advanced-matrix <details> closed"},
+              ).catch(() => null);
+              advancedMatrixOpenAfterSecondClick = await readDetailsOpen();
+            }
+
+            diurnal = {
+              present: true,
+              summaryBadgeVisible,
+              summaryBadgeText,
+              profileChartVisible,
+              timezoneToggleVisible,
+              defaultLocalPressed,
+              defaultUtcPressed,
+              afterUtcClickUtcPressed,
+              afterUtcClickLocalPressed,
+              afterLocalClickLocalPressed,
+              afterLocalClickUtcPressed,
+              advancedMatrixVisible,
+              advancedMatrixInitiallyOpen,
+              advancedMatrixOpenAfterClick,
+              advancedMatrixOpenAfterSecondClick,
+            };
+          }
+        }
+
         const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
-        const zeroPageErrors = afterPageErrors === beforePageErrors;
-        const passed = sectionVisible && zeroPageErrors;
-        const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-lane-view");
+        const assessment = assessLaneViewIsa101Hmi({
+          sectionVisible,
+          eventsTop: layout.eventsTop,
+          healthSectionTop: layout.healthSectionTop,
+          checkEngineBannerVisible: layout.checkEngineBannerVisible,
+          checkEngineBannerTop: layout.checkEngineBannerTop,
+          toggleVisible,
+          initialExpanded,
+          expandedAfterToggle,
+          nominalSummaryVisible,
+          diurnal,
+          newPageErrors: afterPageErrors - beforePageErrors,
+        });
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-lane-view");
         return {
-          passed,
-          observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+          passed: assessment.passed,
+          observed: `url=${page.url()}; ${assessment.summary}`,
           evidence,
         };
       });
@@ -8025,6 +8239,77 @@ export class RegressionScenarios {
         const trigger = await this.triggerAlarm(type);
         if (trigger === undefined) throw new Error(`${type} trigger returned no occupancy identity`);
         generated.push({type, trigger});
+      }
+      if (isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2)) {
+        await this.check({
+          scenario: "rpm-alarms",
+          category: "viewer",
+          action: "verify GlobalActiveAlarmBanner exposes both Watch Live and Alarm Queue actions on live alarm",
+          target: "GlobalActiveAlarmBanner (/health)",
+          expected: "when global-active-alarm-banner appears during the live alarm latch, both global-alarm-open-lane-btn (Watch Live) and global-alarm-open-queue-btn (Alarm Queue -> /) are visible with 0 new page errors (non-blocking if brief live alarm already auto-cleared)",
+        }, async () => {
+          const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+          const banner = page.getByTestId("global-active-alarm-banner");
+          const awaitedVisible = await banner.waitFor({state: "visible", timeout: 3_000})
+            .then(() => true)
+            .catch(() => false);
+          // Read banner & both action buttons atomically in a single browser turn to avoid a latch-expiry race
+          const snapshot = awaitedVisible
+            ? await page.evaluate(() => {
+              const isVisibleEl = (el: Element | null): boolean => {
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 &&
+                  style.visibility !== "hidden" && style.display !== "none";
+              };
+              const bannerEl = document.querySelector('[data-testid="global-active-alarm-banner"]');
+              if (!isVisibleEl(bannerEl)) {
+                return {
+                  bannerVisible: false,
+                  openLaneBtnVisible: false,
+                  openLaneHref: null as string | null,
+                  openQueueBtnVisible: false,
+                  openQueueHref: null as string | null,
+                };
+              }
+              const laneEl = bannerEl!.querySelector('[data-testid="global-alarm-open-lane-btn"]');
+              const queueEl = bannerEl!.querySelector('[data-testid="global-alarm-open-queue-btn"]');
+              return {
+                bannerVisible: true,
+                openLaneBtnVisible: isVisibleEl(laneEl),
+                openLaneHref: laneEl?.getAttribute("href") ?? null,
+                openQueueBtnVisible: isVisibleEl(queueEl),
+                openQueueHref: queueEl?.getAttribute("href") ?? null,
+              };
+            }).catch(() => ({
+              bannerVisible: false,
+              openLaneBtnVisible: false,
+              openLaneHref: null as string | null,
+              openQueueBtnVisible: false,
+              openQueueHref: null as string | null,
+            }))
+            : {
+              bannerVisible: false,
+              openLaneBtnVisible: false,
+              openLaneHref: null as string | null,
+              openQueueBtnVisible: false,
+              openQueueHref: null as string | null,
+            };
+          const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+          const assessment = assessGlobalActiveAlarmBanner({
+            ...snapshot,
+            newPageErrors: afterPageErrors - beforePageErrors,
+          });
+          const evidence = assessment.passed
+            ? ""
+            : await this.screenshotOnFailure(page, "rpm-alarms-global-alarm-banner");
+          return {
+            passed: assessment.passed,
+            observed: assessment.summary,
+            evidence,
+          };
+        });
       }
       for (const {type, trigger} of generated) {
         const {occupancyCount} = trigger;

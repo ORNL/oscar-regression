@@ -2,8 +2,9 @@
  * Pure validation oracles and contract helpers for OSCAR v4.1.0+ Predictive
  * Subsystem Health ("Long-Term Status of Health") diagnostics, RBAC,
  * privacy-preserving fleet reliability export redaction, zero interactive
- * DuckDB open checks, and v4.1.1 NMT Maintenance Handoff & Closed-Loop Service
- * Receipt Ed25519/Base45/QR contracts.
+ * DuckDB open checks, v4.1.1 NMT Maintenance Handoff & Closed-Loop Service
+ * Receipt Ed25519/Base45/QR contracts, and v4.1.2 ISA-101 High-Performance
+ * HMI /lane-view & GlobalActiveAlarmBanner checks.
  */
 
 import {createHash, createPublicKey, timingSafeEqual, verify as cryptoVerify} from "node:crypto";
@@ -3263,5 +3264,341 @@ export function assessMaintenanceHandoffRoundTrip(
     createdAnnotationId,
     summary,
     failures,
+  };
+}
+
+// ============================================================================
+// 5. OSCAR v4.1.2 ISA-101 High-Performance HMI Refinements
+//    (Check Engine / Events-first /lane-view layout, 24h local-time Diurnal
+//     Profile + collapsed matrix <details>, and GlobalActiveAlarmBanner dual
+//     Watch Live + Alarm Queue routing)
+// ============================================================================
+
+export interface LaneViewDiurnalProfileObservation {
+  /** Whether `lane-diurnal-heatmap` rendered (false when the lane has no diurnal rollup buckets yet). */
+  present: boolean;
+  summaryBadgeVisible?: boolean;
+  summaryBadgeText?: string;
+  profileChartVisible?: boolean;
+  timezoneToggleVisible?: boolean;
+  defaultLocalPressed?: boolean;
+  defaultUtcPressed?: boolean;
+  afterUtcClickUtcPressed?: boolean;
+  afterUtcClickLocalPressed?: boolean;
+  afterLocalClickLocalPressed?: boolean;
+  afterLocalClickUtcPressed?: boolean;
+  advancedMatrixVisible?: boolean;
+  advancedMatrixInitiallyOpen?: boolean | null;
+  advancedMatrixOpenAfterClick?: boolean | null;
+  advancedMatrixOpenAfterSecondClick?: boolean | null;
+}
+
+export interface LaneViewIsa101HmiObservation {
+  sectionVisible: boolean;
+  eventsTop: number | null;
+  healthSectionTop: number | null;
+  checkEngineBannerVisible: boolean;
+  checkEngineBannerTop?: number | null;
+  toggleVisible: boolean;
+  initialExpanded: boolean | null;
+  expandedAfterToggle?: boolean | null;
+  nominalSummaryVisible?: boolean;
+  diurnal: LaneViewDiurnalProfileObservation;
+  newPageErrors: number;
+}
+
+export interface LaneViewIsa101HmiAssessment {
+  passed: boolean;
+  layoutOrderOk: boolean;
+  checkEngineOrCollapsedOk: boolean;
+  diurnalChecked: boolean;
+  diurnalOk: boolean;
+  zeroPageErrors: boolean;
+  mode: "degraded" | "nominal";
+  failures: string[];
+  summary: string;
+}
+
+/**
+ * Assess OSCAR v4.1.2 ISA-101 High-Performance HMI refinements on `/lane-view`:
+ *  1. Lane Events/Faults table renders above `lane-long-term-health-section`
+ *     (`eventsTop < healthSectionTop`), and when degraded, `lane-check-engine-banner`
+ *     renders above the Events/Faults table (`checkEngineBannerTop < eventsTop`).
+ *  2. Degraded lanes with active MAINTENANCE/CRITICAL indicators surface
+ *     `lane-check-engine-banner` and auto-expand `lane-long-term-health-toggle`;
+ *     nominal lanes collapse by default (`aria-expanded="false"`) and expand cleanly
+ *     when clicking `lane-long-term-health-toggle`.
+ *  3. Once expanded, if `lane-diurnal-heatmap` is present (lane has diurnal rollup data),
+ *     it renders `diurnal-summary-badge`, `diurnal-profile-chart`, `diurnal-timezone-toggle`
+ *     (defaults to Local, switches cleanly to UTC and back to Local), and
+ *     `diurnal-advanced-matrix` (`<details>` starts closed `[open]` absent, opens cleanly
+ *     on `<summary>` click, and closes cleanly on second click).
+ *  4. Zero new `viewer-page` JS errors throughout.
+ */
+export function assessLaneViewIsa101Hmi(
+  obs: LaneViewIsa101HmiObservation,
+): LaneViewIsa101HmiAssessment {
+  const failures: string[] = [];
+  const mode: "degraded" | "nominal" = obs.checkEngineBannerVisible ? "degraded" : "nominal";
+
+  if (!obs.sectionVisible) {
+    failures.push("lane-long-term-health-section not visible");
+  }
+
+  // 1. Vertical ISA-101 layout hierarchy
+  const layoutStart = failures.length;
+  const eventsTopValid = typeof obs.eventsTop === "number" && Number.isFinite(obs.eventsTop);
+  const healthTopValid = typeof obs.healthSectionTop === "number" && Number.isFinite(obs.healthSectionTop);
+  if (!eventsTopValid) {
+    failures.push("Lane Events/Faults table vertical position unavailable");
+  }
+  if (!healthTopValid) {
+    failures.push("lane-long-term-health-section vertical position unavailable");
+  }
+  if (eventsTopValid && healthTopValid && !(obs.eventsTop! < obs.healthSectionTop!)) {
+    failures.push(
+      `ISA-101 layout regression: Lane Events/Faults table (top=${Math.round(obs.eventsTop!)}) is not above lane-long-term-health-section (top=${Math.round(obs.healthSectionTop!)})`,
+    );
+  }
+  if (obs.checkEngineBannerVisible) {
+    const bannerTopValid =
+      typeof obs.checkEngineBannerTop === "number" && Number.isFinite(obs.checkEngineBannerTop);
+    if (!bannerTopValid) {
+      failures.push("lane-check-engine-banner vertical position unavailable");
+    } else if (eventsTopValid && !(obs.checkEngineBannerTop! < obs.eventsTop!)) {
+      failures.push(
+        `ISA-101 layout regression: lane-check-engine-banner (top=${Math.round(obs.checkEngineBannerTop!)}) is not above Lane Events/Faults table (top=${Math.round(obs.eventsTop!)})`,
+      );
+    }
+  }
+  const layoutOrderOk = failures.length === layoutStart;
+
+  // 2. Check Engine banner (degraded) OR collapsed-by-default toggle (nominal) -> expand cleanly
+  const collapseStart = failures.length;
+  if (!obs.toggleVisible) {
+    failures.push("lane-long-term-health-toggle not visible");
+  } else if (obs.checkEngineBannerVisible) {
+    if (obs.initialExpanded !== true) {
+      failures.push(
+        `degraded lane with Check Engine banner expected lane-long-term-health-toggle aria-expanded="true", got ${String(obs.initialExpanded)}`,
+      );
+    }
+  } else {
+    if (obs.initialExpanded !== false) {
+      failures.push(
+        `nominal lane expected lane-long-term-health-toggle aria-expanded="false" by default, got ${String(obs.initialExpanded)}`,
+      );
+    }
+    if (obs.expandedAfterToggle !== true) {
+      failures.push(
+        `clicking lane-long-term-health-toggle did not expand section (aria-expanded=${String(obs.expandedAfterToggle)})`,
+      );
+    }
+  }
+  const checkEngineOrCollapsedOk = failures.length === collapseStart;
+
+  // 3. Expanded 24h Diurnal Profile (when lane has diurnal rollup data)
+  const diurnalChecked = obs.diurnal.present;
+  const diurnalStart = failures.length;
+  if (obs.diurnal.present) {
+    if (obs.diurnal.summaryBadgeVisible !== true) {
+      failures.push("diurnal-summary-badge not visible");
+    } else if (
+      obs.diurnal.summaryBadgeText !== undefined &&
+      obs.diurnal.summaryBadgeText.trim().length === 0
+    ) {
+      failures.push("diurnal-summary-badge text is empty");
+    }
+
+    if (obs.diurnal.profileChartVisible !== true) {
+      failures.push("diurnal-profile-chart not visible");
+    }
+
+    if (obs.diurnal.timezoneToggleVisible !== true) {
+      failures.push("diurnal-timezone-toggle not visible");
+    } else {
+      if (obs.diurnal.defaultLocalPressed !== true || obs.diurnal.defaultUtcPressed === true) {
+        failures.push(
+          `diurnal-timezone-toggle did not default to Local (local=${String(obs.diurnal.defaultLocalPressed)}, utc=${String(obs.diurnal.defaultUtcPressed)})`,
+        );
+      }
+      if (obs.diurnal.afterUtcClickUtcPressed !== true || obs.diurnal.afterUtcClickLocalPressed === true) {
+        failures.push(
+          `diurnal-timezone-toggle did not toggle cleanly to UTC (utc=${String(obs.diurnal.afterUtcClickUtcPressed)}, local=${String(obs.diurnal.afterUtcClickLocalPressed)})`,
+        );
+      }
+      if (obs.diurnal.afterLocalClickLocalPressed !== true || obs.diurnal.afterLocalClickUtcPressed === true) {
+        failures.push(
+          `diurnal-timezone-toggle did not toggle cleanly back to Local (local=${String(obs.diurnal.afterLocalClickLocalPressed)}, utc=${String(obs.diurnal.afterLocalClickUtcPressed)})`,
+        );
+      }
+    }
+
+    if (obs.diurnal.advancedMatrixVisible !== true) {
+      failures.push("diurnal-advanced-matrix not visible");
+    } else if (obs.diurnal.advancedMatrixInitiallyOpen !== false) {
+      failures.push(
+        `diurnal-advanced-matrix <details> must start closed ([open] absent), got open=${String(obs.diurnal.advancedMatrixInitiallyOpen)}`,
+      );
+    } else {
+      if (obs.diurnal.advancedMatrixOpenAfterClick !== true) {
+        failures.push(
+          `diurnal-advanced-matrix <details> did not open on <summary> click (open=${String(obs.diurnal.advancedMatrixOpenAfterClick)})`,
+        );
+      }
+      if (obs.diurnal.advancedMatrixOpenAfterSecondClick !== false) {
+        failures.push(
+          `diurnal-advanced-matrix <details> did not close cleanly on second <summary> click (open=${String(obs.diurnal.advancedMatrixOpenAfterSecondClick)})`,
+        );
+      }
+    }
+  }
+  const diurnalOk = failures.length === diurnalStart;
+
+  // 4. Zero new viewer-page JS errors
+  const zeroPageErrors = obs.newPageErrors === 0;
+  if (!zeroPageErrors) {
+    failures.push(`raised ${obs.newPageErrors} new viewer-page JS error(s)`);
+  }
+
+  const fmtTop = (v: number | null | undefined): string =>
+    typeof v === "number" && Number.isFinite(v) ? `${Math.round(v)}px` : "none";
+
+  const diurnalSummary = obs.diurnal.present
+    ? `present(badge=${String(obs.diurnal.summaryBadgeVisible)},chart=${String(obs.diurnal.profileChartVisible)},` +
+      `tz=${String(obs.diurnal.defaultLocalPressed)}->utc:${String(obs.diurnal.afterUtcClickUtcPressed)}->local:${String(obs.diurnal.afterLocalClickLocalPressed)},` +
+      `matrixOpen=${String(obs.diurnal.advancedMatrixInitiallyOpen)}->${String(obs.diurnal.advancedMatrixOpenAfterClick)}->${String(obs.diurnal.advancedMatrixOpenAfterSecondClick)})`
+    : "absent(no-rollup-data)";
+
+  const summary = [
+    `mode=${mode}`,
+    `section=${obs.sectionVisible}`,
+    `layout(bannerTop=${fmtTop(obs.checkEngineBannerTop)},eventsTop=${fmtTop(obs.eventsTop)},healthTop=${fmtTop(obs.healthSectionTop)},ok=${layoutOrderOk})`,
+    `toggle(visible=${obs.toggleVisible},initialExpanded=${String(obs.initialExpanded)},afterClick=${String(obs.expandedAfterToggle ?? obs.initialExpanded)},ok=${checkEngineOrCollapsedOk})`,
+    `diurnal=${diurnalSummary}`,
+    `newPageErrors=${obs.newPageErrors}`,
+    ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
+  ].join("; ");
+
+  return {
+    passed: failures.length === 0,
+    layoutOrderOk,
+    checkEngineOrCollapsedOk,
+    diurnalChecked,
+    diurnalOk,
+    zeroPageErrors,
+    mode,
+    failures,
+    summary,
+  };
+}
+
+/** Return true if a same-origin relative href routes to `/lane-view` (optional trailing slash & query). */
+export function isRelativeLaneViewHref(href: string | null | undefined): boolean {
+  if (!isNonEmptyString(href)) return false;
+  const trimmed = href.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  try {
+    const parsed = new URL(trimmed, "https://portal.example.test");
+    if (parsed.origin !== "https://portal.example.test") return false;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    return normalizedPath === "/lane-view";
+  } catch {
+    return false;
+  }
+}
+
+/** Return true if a same-origin relative href routes to the Dashboard Alarm Queue (`/`, optionally with `?view=...`). */
+export function isDashboardQueueHref(href: string | null | undefined): boolean {
+  if (!isNonEmptyString(href)) return false;
+  const trimmed = href.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  try {
+    const parsed = new URL(trimmed, "https://portal.example.test");
+    if (parsed.origin !== "https://portal.example.test") return false;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    return normalizedPath === "/";
+  } catch {
+    return false;
+  }
+}
+
+export interface GlobalActiveAlarmBannerObservation {
+  bannerVisible: boolean;
+  openLaneBtnVisible: boolean;
+  openLaneHref?: string | null;
+  openQueueBtnVisible: boolean;
+  openQueueHref?: string | null;
+  newPageErrors?: number;
+}
+
+export interface GlobalActiveAlarmBannerAssessment {
+  passed: boolean;
+  bannerCaptured: boolean;
+  openLaneOk: boolean;
+  openQueueOk: boolean;
+  failures: string[];
+  summary: string;
+}
+
+/**
+ * Assess OSCAR v4.1.2 `GlobalActiveAlarmBanner` dual-action routing:
+ * when the live alarm banner is captured on screen, both `global-alarm-open-lane-btn`
+ * (`Watch Live: ...` -> `/lane-view?...`) and `global-alarm-open-queue-btn`
+ * (`Alarm Queue` -> `/` or `/?view=...`) MUST be visible. Non-blocking when a brief
+ * live alarm banner already auto-cleared before DOM capture (provided 0 new JS errors).
+ */
+export function assessGlobalActiveAlarmBanner(
+  obs: GlobalActiveAlarmBannerObservation,
+): GlobalActiveAlarmBannerAssessment {
+  const failures: string[] = [];
+  if (obs.newPageErrors !== undefined && obs.newPageErrors !== 0) {
+    failures.push(`raised ${obs.newPageErrors} new viewer-page JS error(s)`);
+  }
+
+  if (!obs.bannerVisible) {
+    return {
+      passed: failures.length === 0,
+      bannerCaptured: false,
+      openLaneOk: true,
+      openQueueOk: true,
+      failures,
+      summary: [
+        "bannerVisible=false (brief live alarm already cleared before DOM capture; non-blocking)",
+        ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
+        ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
+      ].join("; "),
+    };
+  }
+
+  const laneStart = failures.length;
+  if (!obs.openLaneBtnVisible) {
+    failures.push("global-alarm-open-lane-btn (Watch Live) not visible on global-active-alarm-banner");
+  } else if (obs.openLaneHref !== undefined && !isRelativeLaneViewHref(obs.openLaneHref)) {
+    failures.push(`global-alarm-open-lane-btn href invalid: ${String(obs.openLaneHref)}`);
+  }
+  const openLaneOk = failures.length === laneStart;
+
+  const queueStart = failures.length;
+  if (!obs.openQueueBtnVisible) {
+    failures.push("global-alarm-open-queue-btn (Alarm Queue) not visible on global-active-alarm-banner");
+  } else if (obs.openQueueHref !== undefined && !isDashboardQueueHref(obs.openQueueHref)) {
+    failures.push(`global-alarm-open-queue-btn href invalid: ${String(obs.openQueueHref)}`);
+  }
+  const openQueueOk = failures.length === queueStart;
+
+  return {
+    passed: failures.length === 0,
+    bannerCaptured: true,
+    openLaneOk,
+    openQueueOk,
+    failures,
+    summary: [
+      "bannerVisible=true",
+      `openLane(visible=${obs.openLaneBtnVisible},href=${String(obs.openLaneHref ?? "n/a")},ok=${openLaneOk})`,
+      `openQueue(visible=${obs.openQueueBtnVisible},href=${String(obs.openQueueHref ?? "n/a")},ok=${openQueueOk})`,
+      ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
+      ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
+    ].join("; "),
   };
 }
