@@ -344,6 +344,7 @@ test("platform probe binds roots, the stable lock, and exact helper provenance a
     "backup_identity",
     "/run/lock/oscar-storage",
     "$deployment_id.lock",
+    'flock -w "${OSCAR_STORAGE_LOCK_WAIT_SECONDS:-300}" 8',
     "Another OSCAR storage administration command is already running.",
     "/usr/local/bin/oscar-archive-object",
     "/usr/local/bin/oscar-prepare-restore",

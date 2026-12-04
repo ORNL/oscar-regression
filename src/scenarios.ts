@@ -14606,12 +14606,15 @@ export class RegressionScenarios {
         });
 
         if (isOsc40PlusRelease(this.config.storageExpectedRelease)) {
+          const expect411Plus = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 1);
+          const expectedSupCount = expect411Plus ? 6 : 5;
+          const expectedTotalLabs = 8 + expectedSupCount + 9;
           await this.check({
             scenario: "training-sandbox",
-            category: "guided-academy-22-labs",
-            action: "verify holistic 22-lab (8/5/9) Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Lab 3.9 Release Channels",
+            category: expect411Plus ? "guided-academy-23-labs" : "guided-academy-22-labs",
+            action: `verify holistic ${expectedTotalLabs}-lab (8/${expectedSupCount}/9) Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Lab 3.9 Release Channels`,
             target: `${sandboxBaseUrl}/`,
-            expected: "tracks expose 8 Operator + 5 Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades",
+            expected: `tracks expose 8 Operator + ${expectedSupCount} Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades`,
           }, async () => {
             await sbPage.getByTestId("training-track-btn-operator").click();
             const opCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
@@ -14638,7 +14641,7 @@ export class RegressionScenarios {
 
             const passed =
               opCount === 8 &&
-              supCount === 5 &&
+              supCount === expectedSupCount &&
               admCount === 9 &&
               roleScopeVisible &&
               nativeProgressVisible &&
@@ -14646,7 +14649,7 @@ export class RegressionScenarios {
               keyTermsVisible &&
               keyTermsDtCount >= 2 &&
               lifecycleCoversChannels;
-            const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-22-labs-failed");
+            const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, `training-sandbox-${expectedTotalLabs}-labs-failed`);
             return {
               passed,
               observed: `labCounts=${opCount}/${supCount}/${admCount}; roleScope=${roleScopeVisible}; progress=${nativeProgressVisible}; pitfalls=${pitfallsVisible}; keyTermsDt=${keyTermsDtCount}; lifecycleChannels=${lifecycleCoversChannels}`,

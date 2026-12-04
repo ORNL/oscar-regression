@@ -2994,7 +2994,9 @@ export function assessMaintenanceHandoffRoundTrip(
   if (!obs.qrPackage.noStore) {
     failures.push("handoff QR package missing Cache-Control: no-store");
   }
-  const qrVerify = verifyHandoffEnvelopeEd25519(obs.qrPackage.body, pinnedPublicKeyB64);
+  const qrBody = isRecord(obs.qrPackage.body) ? obs.qrPackage.body : null;
+  const qrEnvelopeObj = qrBody && isRecord(qrBody.envelope) ? qrBody.envelope : qrBody;
+  const qrVerify = verifyHandoffEnvelopeEd25519(qrEnvelopeObj, pinnedPublicKeyB64);
   if (!qrVerify.valid) {
     failures.push(`handoff QR REST envelope Ed25519 verification failed: ${qrVerify.reason ?? "unknown"}`);
   }
@@ -3003,7 +3005,6 @@ export function assessMaintenanceHandoffRoundTrip(
   // 3. QR Frame Decode + Parity Check
   const qrParityStartErrs = failures.length;
   let qrFrameCount = 0;
-  const qrBody = isRecord(obs.qrPackage.body) ? obs.qrPackage.body : null;
   const rawQrFrames = qrBody && Array.isArray(qrBody.qrFrames) ? qrBody.qrFrames : null;
   if (!rawQrFrames || rawQrFrames.length === 0 || !rawQrFrames.every((f): f is string => typeof f === "string")) {
     failures.push("handoff QR package missing non-empty qrFrames[] string array");
@@ -3012,6 +3013,9 @@ export function assessMaintenanceHandoffRoundTrip(
     const qrMeta = qrBody && isRecord(qrBody.qrMeta) ? qrBody.qrMeta : null;
     if (qrMeta && typeof qrMeta.frameCount === "number" && qrMeta.frameCount !== qrFrameCount) {
       failures.push(`handoff qrMeta.frameCount (${qrMeta.frameCount}) !== qrFrames.length (${qrFrameCount})`);
+    }
+    if (qrBody && typeof qrBody.frameCount === "number" && qrBody.frameCount !== qrFrameCount) {
+      failures.push(`handoff frameCount (${qrBody.frameCount}) !== qrFrames.length (${qrFrameCount})`);
     }
     try {
       const decodedQr = decodeHandoffQrFrames(rawQrFrames);
@@ -3024,14 +3028,14 @@ export function assessMaintenanceHandoffRoundTrip(
       const decodedVerify = verifyHandoffEnvelopeEd25519(decodedQr.envelope, pinnedPublicKeyB64);
       if (!decodedVerify.valid) {
         failures.push(`decoded QR wire envelope Ed25519 verification failed: ${decodedVerify.reason ?? "unknown"}`);
-      } else if (qrVerify.valid && qrBody) {
-        if (decodedQr.envelope.payloadB64 !== qrBody.payloadB64) {
+      } else if (qrVerify.valid && qrEnvelopeObj) {
+        if (decodedQr.envelope.payloadB64 !== qrEnvelopeObj.payloadB64) {
           failures.push("QR decode parity mismatch: decoded payloadB64 differs from REST envelope");
         }
         if (decodedVerify.payloadSha256 !== qrVerify.payloadSha256) {
           failures.push("QR decode parity mismatch: decoded payloadSha256 differs from REST envelope");
         }
-        const restSig = isRecord(qrBody.signature) ? qrBody.signature : null;
+        const restSig = isRecord(qrEnvelopeObj.signature) ? qrEnvelopeObj.signature : null;
         const wireSig = isRecord(decodedQr.envelope.signature) ? decodedQr.envelope.signature : null;
         if (!restSig || !wireSig || wireSig.signatureB64 !== restSig.signatureB64) {
           failures.push("QR decode parity mismatch: decoded signatureB64 differs from REST envelope");

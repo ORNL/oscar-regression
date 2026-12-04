@@ -1872,7 +1872,10 @@ case $action in
     if command -v flock >/dev/null 2>&1; then
       lock_behavior_tested=true
       exec 8>>"$lock_file"
-      flock -n 8 || fail 'Could not acquire the idle deployment lock for its concurrency oracle.'
+      # Wait cleanly for any in-flight scheduled backup (e.g. oscar-continual-backup.timer)
+      # to release the deployment lock before exercising the concurrency rejection oracle.
+      flock -w "${OSCAR_STORAGE_LOCK_WAIT_SECONDS:-300}" 8 ||
+        fail 'Could not acquire the idle deployment lock for its concurrency oracle.'
       set +e
       (exec 8>&-; bash oscar.sh archive status) >"$lock_log" 2>&1
       concurrent_status=$?

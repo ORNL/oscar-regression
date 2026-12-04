@@ -1806,6 +1806,25 @@ test("assessMaintenanceHandoffRoundTrip validates complete E2E pass and catches 
   assert.equal(pass.qrFrameCount, qrFrames.length);
   assert.equal(pass.createdAnnotationId, "ann-canary-uuid-001");
 
+  // Also passes when GET /handoff/package?format=qr wraps the signed envelope under .envelope (v4.1.1 REST contract)
+  const wrappedQrPass = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    qrPackage: {
+      status: 200,
+      noStore: true,
+      body: {
+        envelope: qrFix.restEnvelope,
+        qrFrames,
+        frameCount: qrFrames.length,
+        totalQrChars: qrFrames.reduce((sum, f) => sum + f.length, 0),
+        maxChunkChars: 900,
+      },
+    },
+  });
+  assert.equal(wrappedQrPass.passed, true, `unexpected wrapped QR failures: ${wrappedQrPass.failures.join("; ")}`);
+  assert.equal(wrappedQrPass.packagesOk, true);
+  assert.equal(wrappedQrPass.qrParityOk, true);
+
   // Also passes with WILL_APPLY dryRun status and skipped viewer checks (e.g. OIDC-only host)
   const willApplyPass = assessMaintenanceHandoffRoundTrip({
     ...happyObs,
