@@ -87,6 +87,17 @@ import {
   type EventLogDeepOffsetProbeObservation,
   type MultiCameraFeedObservation,
 } from "./coverage-oracles.js";
+import {
+  assessDiagnosticsRuntimeExtension,
+  buildInvalidOutOfBoundsDiagnosticsPack,
+  buildValidDiagnosticsTuningPack,
+  DIAGNOSTICS_CANARY_OVERRIDE_VALUE,
+  DIAGNOSTICS_CANARY_PARAM_NAME,
+  DIAGNOSTICS_CANARY_RULE_ID,
+  DIAGNOSTICS_EXTENSION_ENDPOINTS,
+  extractDiagnosticsStatus,
+  type DiagnosticsExtHttpObservation,
+} from "./diagnostics-extension.js";
 import {assessKnownClearTamperBaseline, RpmEmulatorClient} from "./emulator.js";
 import {REQUIRED_OPERATIONAL_VIEW_KEYS} from "./lane-config.js";
 import {MetricsSampler} from "./metrics.js";
@@ -13260,6 +13271,8 @@ export class RegressionScenarios {
   private async runtimeExtensions(): Promise<void> {
     const page = await this.browser.oscarPage();
     const extHeaders = {"X-Requested-With": "OSCAR-Viewer"};
+    const diagCsrfHeaders = {"X-Requested-With": "XMLHttpRequest"};
+    const requireDiagnosticsExtension = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2);
     const mapFileName = "regression-region.pmtiles";
     const certFileName = "regression-ephemeral-ca.pem";
     let preOcrCustom = false;
@@ -13267,6 +13280,7 @@ export class RegressionScenarios {
     let preSpecCustom = false;
     let preTrustCustom = false;
     let prePolicyCustom = false;
+    let preDiagnosticsCustom = false;
 
     try {
       await this.check({
@@ -13283,12 +13297,15 @@ export class RegressionScenarios {
         };
       });
 
+      const expectedTabCount = requireDiagnosticsExtension ? 8 : 7;
       await this.check({
         scenario: "runtime-extensions",
         category: "viewer",
         action: "render /extensions accessible tabs and starter templates",
         target: "/extensions",
-        expected: "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 7 domains (including Cargo NII WCO UFF disabled by default), and downloadable OCR starter template ZIP",
+        expected: requireDiagnosticsExtension
+          ? "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 8 domains (including Cargo NII WCO UFF and Predictive Maintenance Diagnostics), and downloadable OCR starter template ZIP"
+          : "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 7 domains (including Cargo NII WCO UFF disabled by default), and downloadable OCR starter template ZIP",
       }, async () => {
         const status = await this.goto(page, "/extensions");
         const headingVisible = await page
@@ -13299,16 +13316,21 @@ export class RegressionScenarios {
           .catch(() => false);
         const tabCount = await page.locator('[role="tablist"] [role="tab"]').count();
         const uffTabVisible = await page.getByTestId("ext-tab-uff").isVisible().catch(() => false);
+        const diagnosticsTabVisible = !requireDiagnosticsExtension || await page
+          .getByTestId("extensions-tab-diagnostics")
+          .isVisible()
+          .catch(() => false);
         const tplRes = await page.context().request.get(
           this.viewerUrl("/sensorhub/oscar/extensions/templates/ocr-pack.zip"),
         );
         const tplBytes = tplRes.ok() ? (await tplRes.body()).length : 0;
         await tplRes.dispose();
-        const passed = status >= 200 && status < 400 && headingVisible && tabCount === 7 && uffTabVisible && tplBytes > 100;
+        const passed = status >= 200 && status < 400 && headingVisible && tabCount === expectedTabCount &&
+          uffTabVisible && diagnosticsTabVisible && tplBytes > 100;
         const evidence = passed ? "" : await this.screenshotOnFailure(page, "runtime-extensions-ui-failed");
         return {
           passed,
-          observed: `HTTP ${status}; heading=${headingVisible}; tabs=${tabCount}; uffTab=${uffTabVisible}; templateZipBytes=${tplBytes}`,
+          observed: `HTTP ${status}; heading=${headingVisible}; tabs=${tabCount}/${expectedTabCount}; uffTab=${uffTabVisible}; diagTab=${diagnosticsTabVisible}; templateZipBytes=${tplBytes}`,
           evidence,
         };
       });
@@ -13326,6 +13348,7 @@ export class RegressionScenarios {
       preSpecCustom = Boolean(initialStatus.spectroscopy?.customActive);
       preTrustCustom = Boolean(initialStatus.trustedCerts?.customActive);
       prePolicyCustom = Boolean(initialStatus.policyPacks?.customActive);
+      preDiagnosticsCustom = Boolean(initialStatus.diagnostics?.customActive);
 
       await this.check({
         scenario: "runtime-extensions",
@@ -13590,6 +13613,243 @@ export class RegressionScenarios {
           observed: `reservedRejected=${badStatus}; upload=${upStatus}; export=${expStatus}`,
         };
       });
+
+      if (requireDiagnosticsExtension) {
+        await this.check({
+          scenario: "runtime-extensions",
+          category: "diagnostics",
+          action: "verify Predictive Maintenance Rules & Advisors (Domain #8) status, template, export, RBAC, invalid-pack rejection, live tuning override, reset revert, and /extensions?tab=diagnostics UI",
+          target: `${DIAGNOSTICS_EXTENSION_ENDPOINTS.status}, ${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}, ${DIAGNOSTICS_EXTENSION_ENDPOINTS.action}, ${DIAGNOSTICS_EXTENSION_ENDPOINTS.liveRules}, and /extensions?tab=diagnostics`,
+          expected: "diagnostics status exposes >=19 rules & >=6 advisors; template & export return valid org.oscar.diagnostics-pack v1; unauth (401/403/302) & viewer (403) are rejected; out-of-bounds upload returns 400 with zero mutation; valid tuning upload activates json-pack and updates live /diagnostics/rules to 15.5; reset restores builtin default; /extensions?tab=diagnostics renders cleanly with 0 page errors",
+        }, async () => {
+          const fetchJsonObs = async (path: string): Promise<DiagnosticsExtHttpObservation> => {
+            const res = await page.context().request.get(this.viewerUrl(path), {
+              headers: {Accept: "application/json"},
+            });
+            const status = res.status();
+            const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+            await res.dispose();
+            return {status, body};
+          };
+
+          const adminJsonCsrfHeaders = {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            ...diagCsrfHeaders,
+          };
+
+          const [diagInitialStatus, baselineRules, templatePack, exportPack] = await Promise.all([
+            fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.status),
+            fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.liveRules),
+            fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.template),
+            fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.exportPack),
+          ]);
+
+          const validPack = buildValidDiagnosticsTuningPack(DIAGNOSTICS_CANARY_OVERRIDE_VALUE);
+          const validPackBuf = Buffer.from(JSON.stringify(validPack), "utf8");
+          const invalidPackBuf = Buffer.from(JSON.stringify(buildInvalidOutOfBoundsDiagnosticsPack()), "utf8");
+
+          const [unauthExport, unauthUpload, unauthAction] = await Promise.all([
+            this.browser.unauthenticatedOscarGet(DIAGNOSTICS_EXTENSION_ENDPOINTS.exportPack),
+            this.browser.unauthenticatedOscarPost(
+              `${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=unauth-probe.json`,
+              validPack,
+            ),
+            this.browser.unauthenticatedOscarPost(
+              DIAGNOSTICS_EXTENSION_ENDPOINTS.action,
+              {action: "reset"},
+            ),
+          ]);
+
+          const shortId = randomUUID().slice(0, 8);
+          const ephemeralViewer = `regextv${shortId}`;
+          const ephemeralPassword = `RegExt!${randomUUID().replaceAll("-", "").slice(0, 14)}9A`;
+          let viewerCreated = false;
+          let viewerChecksExecuted = false;
+          let viewerGetExportStatus: number | undefined;
+          let viewerPostUploadStatus: number | undefined;
+          let viewerPostActionStatus: number | undefined;
+
+          try {
+            const createRes = await page.context().request.post(
+              this.viewerUrl("/sensorhub/session/admin/users"),
+              {
+                headers: adminJsonCsrfHeaders,
+                data: {
+                  username: ephemeralViewer,
+                  displayName: "Regression Diagnostics Extension Viewer",
+                  role: "viewer",
+                  allowedViews: [],
+                  password: ephemeralPassword,
+                  mustChangePassword: false,
+                },
+              },
+            ).catch(() => null);
+            if (createRes) {
+              viewerCreated = createRes.status() === 200 || createRes.status() === 201;
+              await createRes.dispose();
+            }
+
+            if (viewerCreated) {
+              await this.browser.withAuthenticatedUserContext(ephemeralViewer, ephemeralPassword, async (ctx) => {
+                const expRes = await ctx.request.get(this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.exportPack), {
+                  headers: {Accept: "application/json"},
+                });
+                viewerGetExportStatus = expRes.status();
+                await expRes.dispose();
+
+                const upRes = await ctx.request.post(
+                  this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=viewer-probe.json`),
+                  {
+                    headers: {...diagCsrfHeaders, "Content-Type": "application/octet-stream"},
+                    data: validPackBuf,
+                  },
+                );
+                viewerPostUploadStatus = upRes.status();
+                await upRes.dispose();
+
+                const actRes = await ctx.request.post(
+                  this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.action),
+                  {
+                    headers: adminJsonCsrfHeaders,
+                    data: {action: "reset"},
+                  },
+                );
+                viewerPostActionStatus = actRes.status();
+                await actRes.dispose();
+
+                viewerChecksExecuted = true;
+              });
+            }
+          } finally {
+            if (viewerCreated) {
+              await page.context().request.delete(
+                this.viewerUrl(`/sensorhub/session/admin/users/${encodeURIComponent(ephemeralViewer)}`),
+                {headers: adminJsonCsrfHeaders, data: {}},
+              ).then((r) => r.dispose()).catch(() => undefined);
+            }
+          }
+
+          const badUploadRes = await page.context().request.post(
+            this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=invalid.json`),
+            {
+              headers: {...diagCsrfHeaders, "Content-Type": "application/octet-stream"},
+              data: invalidPackBuf,
+            },
+          );
+          const invalidUploadStatus = badUploadRes.status();
+          await badUploadRes.dispose();
+          const postInvalidStatus = await fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.status);
+
+          let validUpload: DiagnosticsExtHttpObservation | undefined;
+          let rulesAfterUpload: DiagnosticsExtHttpObservation | undefined;
+          let resetAction: DiagnosticsExtHttpObservation | undefined;
+          let rulesAfterReset: DiagnosticsExtHttpObservation | undefined;
+
+          if (!preDiagnosticsCustom) {
+            let uploadedCustomDiagnostics = false;
+            let resetCompleted = false;
+            try {
+              uploadedCustomDiagnostics = true;
+              const upRes = await page.context().request.post(
+                this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=reg-diag-tuning.json`),
+                {
+                  headers: {...diagCsrfHeaders, "Content-Type": "application/octet-stream"},
+                  data: validPackBuf,
+                },
+              );
+              const upStatus = upRes.status();
+              const upBody: unknown = upStatus === 200 ? await upRes.json().catch(() => null) : null;
+              await upRes.dispose();
+              validUpload = {status: upStatus, body: upBody};
+
+              rulesAfterUpload = await fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.liveRules);
+
+              const resetRes = await page.context().request.post(
+                this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.action),
+                {
+                  headers: adminJsonCsrfHeaders,
+                  data: {action: "reset"},
+                },
+              );
+              const resetStatus = resetRes.status();
+              const resetBody: unknown = resetStatus === 200 ? await resetRes.json().catch(() => null) : null;
+              await resetRes.dispose();
+              resetAction = {status: resetStatus, body: resetBody};
+              if (resetStatus === 200 && extractDiagnosticsStatus(resetBody)?.customActive === false) {
+                resetCompleted = true;
+              }
+
+              rulesAfterReset = await fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.liveRules);
+            } finally {
+              if (uploadedCustomDiagnostics && !resetCompleted) {
+                await page.context().request.post(
+                  this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.action),
+                  {
+                    headers: adminJsonCsrfHeaders,
+                    data: {action: "reset"},
+                  },
+                ).then((r) => r.dispose()).catch(() => undefined);
+              }
+            }
+          }
+
+          const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+          const uiNavStatus = await this.goto(page, "/extensions?tab=diagnostics");
+          const diagnosticsTabVisible = await page
+            .getByTestId("extensions-tab-diagnostics")
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          const diagnosticsPanelVisible = await page
+            .getByTestId("diagnostics-extension-panel")
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+
+          const assessment = assessDiagnosticsRuntimeExtension({
+            initialStatus: diagInitialStatus,
+            baselineRules,
+            templatePack,
+            exportPack,
+            unauthGetExportStatus: unauthExport.status,
+            unauthPostUploadStatus: unauthUpload.status,
+            unauthPostActionStatus: unauthAction.status,
+            viewerChecksExecuted,
+            ...(viewerGetExportStatus !== undefined ? {viewerGetExportStatus} : {}),
+            ...(viewerPostUploadStatus !== undefined ? {viewerPostUploadStatus} : {}),
+            ...(viewerPostActionStatus !== undefined ? {viewerPostActionStatus} : {}),
+            invalidUploadStatus,
+            postInvalidStatus,
+            ...(preDiagnosticsCustom ? {preservedPreExistingCustom: true} : {}),
+            targetRuleId: DIAGNOSTICS_CANARY_RULE_ID,
+            targetParamName: DIAGNOSTICS_CANARY_PARAM_NAME,
+            expectedOverrideValue: DIAGNOSTICS_CANARY_OVERRIDE_VALUE,
+            ...(validUpload !== undefined ? {validUpload} : {}),
+            ...(rulesAfterUpload !== undefined ? {rulesAfterUpload} : {}),
+            ...(resetAction !== undefined ? {resetAction} : {}),
+            ...(rulesAfterReset !== undefined ? {rulesAfterReset} : {}),
+            ui: {
+              navStatus: uiNavStatus,
+              diagnosticsTabVisible,
+              diagnosticsPanelVisible,
+              newPageErrors: afterPageErrors - beforePageErrors,
+            },
+          });
+
+          const evidence = assessment.passed
+            ? ""
+            : await this.screenshotOnFailure(page, "runtime-extensions-diagnostics-failed");
+          return {
+            passed: assessment.passed,
+            observed: assessment.failures.length > 0
+              ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+              : assessment.summary,
+            evidence,
+          };
+        });
+      }
     } finally {
       if (!preOcrCustom) {
         await page.context().request.post(this.viewerUrl("/sensorhub/oscar/extensions/ocr/action"), {
@@ -13623,6 +13883,12 @@ export class RegressionScenarios {
           data: {action: "reset"},
         }).then(r => r.dispose()).catch(() => {});
       }
+      if (requireDiagnosticsExtension && !preDiagnosticsCustom) {
+        await page.context().request.post(this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.action), {
+          headers: {...diagCsrfHeaders, "Content-Type": "application/json"},
+          data: {action: "reset"},
+        }).then(r => r.dispose()).catch(() => {});
+      }
     }
 
     await this.check({
@@ -13644,10 +13910,11 @@ export class RegressionScenarios {
       const specOk = preSpecCustom || st.spectroscopy?.customActive === false;
       const trustOk = preTrustCustom || st.trustedCerts?.customActive === false;
       const polOk = prePolicyCustom || st.policyPacks?.customActive === false;
-      const passed = code === 200 && ocrOk && mapsOk && specOk && trustOk && polOk;
+      const diagOk = !requireDiagnosticsExtension || preDiagnosticsCustom || st.diagnostics?.customActive === false;
+      const passed = code === 200 && ocrOk && mapsOk && specOk && trustOk && polOk && diagOk;
       return {
         passed,
-        observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}`,
+        observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}${requireDiagnosticsExtension ? `; diagnostics=${String(st.diagnostics?.customActive)}` : ""}`,
       };
     });
 
