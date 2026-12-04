@@ -94,7 +94,11 @@ import {navigateWithBoundedRetry} from "./navigation.js";
 import {RunReporter} from "./reporter.js";
 import {StorageProbeClient} from "./storage-probe.js";
 import {
+  assessBulkAcknowledgeRoundTrip,
+  assessDiagnosticsGreekLocalizationUi,
+  assessDiskCapacityForecastGuard,
   assessIndicatorLifecycleTransitions,
+  assessMaintenancePopoverRouting,
   assessSubsystemDiagnosticsRbac,
   assessZeroInteractiveDuckDbOpens,
   buildAdversarialPrivacyAnnotation,
@@ -102,21 +106,27 @@ import {
   expectedBackfillUiTestId,
   extractBackfillStatus,
   extractDuckDbOpenCounter,
+  GREEK_LETTER_PATTERN,
   hasNoStoreCacheControl,
   isHealthIssuesDeepLink,
   pickActiveIndicatorForLifecycleTest,
+  pickActiveIndicatorsForBulkTest,
   pickSafeBackfillControlSequence,
   validateAdvisorsPayload,
   validateAssessmentRulesPayload,
   validateBackfillStatus,
   validateFleetExportPreviewPayload,
   validateHostTrendsPayload,
+  validateIndicatorMetricsContract,
   validateLaneTrendsPayload,
   validateNationalSummaryPayload,
+  validateNonLaneDrilldownContract,
   validateSubsystemsPayload,
+  type DiagnosticsCardUiSample,
   type HealthPageTab,
   type InteractiveUiRequestRecord,
   type JsonHttpObservation,
+  type MaintenancePopoverItem,
 } from "./subsystem-diagnostics.js";
 import {
   archiveScratchRestartIsSafe,
@@ -547,6 +557,121 @@ export function buildCargoUffRestorePayload(
     ...(smbFallback.cargoUffSmbPassword ? {password: smbFallback.cargoUffSmbPassword} : {}),
     correlationWindowMinutes,
     allowFuzzyOcrMatch,
+  };
+}
+
+export interface CargoUffInitialIndexingValidationResult {
+  valid: boolean;
+  enabled: boolean;
+  indexedCount: number;
+  indexing: boolean;
+  initialIndexing: boolean | null;
+  reason?: string;
+}
+
+/**
+ * Validate Cargo UFF status payloads from `/sensorhub/oscar/extensions/status` (`uff`)
+ * or `/sensorhub/oscar/extensions/uff/active` for the v4.1.0 adaptive-refresh
+ * `initialIndexing` contract: boolean `initialIndexing` alongside `indexing` and
+ * `indexedCount`, and whenever `indexedCount > 0`, `initialIndexing === false`.
+ */
+export function validateCargoUffInitialIndexingContract(
+  payload: unknown,
+  options?: {requireFieldsWhenDisabled?: boolean},
+): CargoUffInitialIndexingValidationResult {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return {
+      valid: false,
+      enabled: false,
+      indexedCount: 0,
+      indexing: false,
+      initialIndexing: null,
+      reason: "Cargo UFF status payload must be an object",
+    };
+  }
+  const raw = payload as Record<string, unknown>;
+  const uff = raw.uff && typeof raw.uff === "object" && !Array.isArray(raw.uff)
+    ? (raw.uff as Record<string, unknown>)
+    : raw;
+
+  const enabled = uff.enabled === true;
+  if (
+    !enabled &&
+    !options?.requireFieldsWhenDisabled &&
+    uff.indexing === undefined &&
+    uff.indexedCount === undefined &&
+    uff.initialIndexing === undefined
+  ) {
+    return {
+      valid: true,
+      enabled: false,
+      indexedCount: 0,
+      indexing: false,
+      initialIndexing: null,
+    };
+  }
+
+  const indexing = uff.indexing;
+  const indexedCount = uff.indexedCount;
+  const initialIndexing = uff.initialIndexing;
+
+  if (typeof indexing !== "boolean") {
+    return {
+      valid: false,
+      enabled,
+      indexedCount: typeof indexedCount === "number" && Number.isFinite(indexedCount) ? indexedCount : 0,
+      indexing: false,
+      initialIndexing: typeof initialIndexing === "boolean" ? initialIndexing : null,
+      reason: `indexing must be a boolean (got ${typeof indexing})`,
+    };
+  }
+  if (typeof indexedCount !== "number" || !Number.isFinite(indexedCount) || !Number.isInteger(indexedCount) || indexedCount < 0) {
+    return {
+      valid: false,
+      enabled,
+      indexedCount: 0,
+      indexing,
+      initialIndexing: typeof initialIndexing === "boolean" ? initialIndexing : null,
+      reason: `indexedCount must be a non-negative integer (got ${String(indexedCount)})`,
+    };
+  }
+  if (typeof initialIndexing !== "boolean") {
+    return {
+      valid: false,
+      enabled,
+      indexedCount,
+      indexing,
+      initialIndexing: null,
+      reason: `initialIndexing must be a boolean (got ${typeof initialIndexing})`,
+    };
+  }
+  if (indexedCount > 0 && initialIndexing !== false) {
+    return {
+      valid: false,
+      enabled,
+      indexedCount,
+      indexing,
+      initialIndexing,
+      reason: `initialIndexing must be false when indexedCount=${indexedCount} (> 0)`,
+    };
+  }
+  const expectedInitial = indexing && indexedCount === 0;
+  if (initialIndexing !== expectedInitial) {
+    return {
+      valid: false,
+      enabled,
+      indexedCount,
+      indexing,
+      initialIndexing,
+      reason: `initialIndexing=${String(initialIndexing)} inconsistent with indexing=${String(indexing)} and indexedCount=${indexedCount}`,
+    };
+  }
+  return {
+    valid: true,
+    enabled,
+    indexedCount,
+    indexing,
+    initialIndexing,
   };
 }
 
@@ -3963,6 +4088,7 @@ export class RegressionScenarios {
       }
 
       // 1. Core REST API contracts, backfill status contract, & registered modular advisors
+      let hostTrendsPayload: unknown = null;
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "api-contract",
@@ -3995,6 +4121,7 @@ export class RegressionScenarios {
           fetchJson(`${DIAGNOSTICS_ENDPOINTS.hostTrends}?days=30`),
           fetchJson(`${DIAGNOSTICS_ENDPOINTS.laneTrends(resolvedLaneUid)}?days=30`),
         ]);
+        hostTrendsPayload = hostTrends.body;
 
         const nationalCheck = validateNationalSummaryPayload(national.body);
         const advisorsCheck = validateAdvisorsPayload(advisors.body);
@@ -4030,15 +4157,19 @@ export class RegressionScenarios {
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "security",
-        action: "enforce RBAC on subsystem diagnostics write, fleet export, and historical backfill control endpoints",
-        target: "POST /service-annotations, POST /fleet-export/preview, and POST /backfill",
-        expected: "unauthenticated and viewer requests are rejected (401/403), operator may post annotations but receives 403 on export and backfill control, and admin succeeds with HTTP 200 + Cache-Control: no-store",
+        action: "enforce RBAC on subsystem diagnostics write, bulk acknowledge, fleet export, and historical backfill control endpoints",
+        target: "POST /service-annotations, POST /subsystems/acknowledge-batch, POST /fleet-export/preview, and POST /backfill",
+        expected: "unauthenticated and viewer requests are rejected (401/403), operator may post annotations and acknowledge-batch (200 + no-store) but receives 403 on export and backfill control, and admin succeeds with HTTP 200 + Cache-Control: no-store",
       }, async () => {
         const exportReqBody = {
           windowDays: 90,
           pseudonymMode: "EPHEMERAL_PER_EXPORT",
           climateTags: ["HUMID_COASTAL"],
           dailyThroughputTier: "1K_TO_5K",
+        };
+        const batchRbacBody = {
+          indicatorIds: ["reg-nonexistent-bulk-rbac-id"],
+          action: "DEFER_FOR_MAINTENANCE",
         };
         const {payload: canaryAnnotation, sentinels} = buildAdversarialPrivacyAnnotation(
           resolvedLaneUid,
@@ -4047,11 +4178,12 @@ export class RegressionScenarios {
         );
         adversarialSentinels = [...sentinels, this.config.targetHost];
 
-        const [unauthGet, unauthAnn, unauthExport, unauthBackfill] = await Promise.all([
+        const [unauthGet, unauthAnn, unauthExport, unauthBackfill, unauthBatch] = await Promise.all([
           this.browser.unauthenticatedOscarGet(DIAGNOSTICS_ENDPOINTS.subsystems),
           this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.serviceAnnotations, canaryAnnotation),
           this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.fleetExportPreview, exportReqBody),
           this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.backfill, {action: "pause"}),
+          this.browser.unauthenticatedOscarPost(DIAGNOSTICS_ENDPOINTS.acknowledgeBatch, batchRbacBody),
         ]);
 
         const shortId = randomUUID().slice(0, 8);
@@ -4064,9 +4196,12 @@ export class RegressionScenarios {
         let viewerPostAnnotationStatus: number | undefined;
         let viewerPostFleetExportStatus: number | undefined;
         let viewerPostBackfillStatus: number | undefined;
+        let viewerPostAcknowledgeBatchStatus: number | undefined;
         let operatorPostAnnotationStatus: number | undefined;
         let operatorPostFleetExportStatus: number | undefined;
         let operatorPostBackfillStatus: number | undefined;
+        let operatorPostAcknowledgeBatchStatus: number | undefined;
+        let operatorBatchNoStore = true;
 
         const createEphemeralUser = async (username: string, role: "viewer" | "operator"): Promise<boolean> => {
           const res = await page.context().request.post(
@@ -4126,6 +4261,13 @@ export class RegressionScenarios {
               });
               viewerPostBackfillStatus = bRes.status();
               await bRes.dispose();
+
+              const batchRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.acknowledgeBatch), {
+                headers: csrfHeaders,
+                data: batchRbacBody,
+              });
+              viewerPostAcknowledgeBatchStatus = batchRes.status();
+              await batchRes.dispose();
             });
           }
 
@@ -4164,6 +4306,14 @@ export class RegressionScenarios {
               });
               operatorPostBackfillStatus = bRes.status();
               await bRes.dispose();
+
+              const batchRes = await ctx.request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.acknowledgeBatch), {
+                headers: csrfHeaders,
+                data: batchRbacBody,
+              });
+              operatorPostAcknowledgeBatchStatus = batchRes.status();
+              operatorBatchNoStore = hasNoStoreCacheControl(batchRes.headers());
+              await batchRes.dispose();
             });
           }
         } finally {
@@ -4171,8 +4321,8 @@ export class RegressionScenarios {
           if (operatorCreated) await deleteEphemeralUser(ephemeralOperator);
         }
 
-        // Admin writes the adversarial canary service annotation, previews fleet export,
-        // and exercises safe non-destructive historical backfill control actions
+        // Admin writes the adversarial canary service annotation, exercises acknowledge-batch,
+        // previews fleet export, and exercises safe non-destructive historical backfill control actions
         const adminAnnRes = await page.context().request.post(
           this.viewerUrl(DIAGNOSTICS_ENDPOINTS.serviceAnnotations),
           {headers: csrfHeaders, data: canaryAnnotation},
@@ -4188,6 +4338,14 @@ export class RegressionScenarios {
           if (id) createdAnnotationIds.push(id);
         }
         await adminAnnRes.dispose();
+
+        const adminBatchRes = await page.context().request.post(
+          this.viewerUrl(DIAGNOSTICS_ENDPOINTS.acknowledgeBatch),
+          {headers: csrfHeaders, data: batchRbacBody},
+        );
+        const adminPostAcknowledgeBatchStatus = adminBatchRes.status();
+        const adminBatchNoStore = hasNoStoreCacheControl(adminBatchRes.headers());
+        await adminBatchRes.dispose();
 
         const adminExportRes = await page.context().request.post(
           this.viewerUrl(DIAGNOSTICS_ENDPOINTS.fleetExportPreview),
@@ -4232,23 +4390,34 @@ export class RegressionScenarios {
           unauthPostAnnotationStatus: unauthAnn.status,
           unauthPostFleetExportStatus: unauthExport.status,
           unauthPostBackfillStatus: unauthBackfill.status,
+          unauthPostAcknowledgeBatchStatus: unauthBatch.status,
           adminPostAnnotationStatus,
           adminPostFleetExportStatus,
+          adminPostAcknowledgeBatchStatus,
           ...(adminPostBackfillStatus !== undefined ? {adminPostBackfillStatus} : {}),
           viewerChecksExecuted: viewerCreated,
           ...(viewerGetSubsystemsStatus !== undefined ? {viewerGetSubsystemsStatus} : {}),
           ...(viewerPostAnnotationStatus !== undefined ? {viewerPostAnnotationStatus} : {}),
           ...(viewerPostFleetExportStatus !== undefined ? {viewerPostFleetExportStatus} : {}),
           ...(viewerPostBackfillStatus !== undefined ? {viewerPostBackfillStatus} : {}),
+          ...(viewerPostAcknowledgeBatchStatus !== undefined ? {viewerPostAcknowledgeBatchStatus} : {}),
           operatorChecksExecuted: operatorCreated,
           ...(operatorPostAnnotationStatus !== undefined ? {operatorPostAnnotationStatus} : {}),
           ...(operatorPostFleetExportStatus !== undefined ? {operatorPostFleetExportStatus} : {}),
           ...(operatorPostBackfillStatus !== undefined ? {operatorPostBackfillStatus} : {}),
+          ...(operatorPostAcknowledgeBatchStatus !== undefined ? {operatorPostAcknowledgeBatchStatus} : {}),
         });
 
         return {
-          passed: rbac.passed && adminAnnNoStore && adminPreviewNoStore && adminBackfillNoStore && adminBackfillValid,
-          observed: `${rbac.summary}; adminAnnNoStore=${adminAnnNoStore}; adminPreviewNoStore=${adminPreviewNoStore}; ` +
+          passed: rbac.passed &&
+            adminAnnNoStore &&
+            adminBatchNoStore &&
+            (!operatorCreated || operatorBatchNoStore) &&
+            adminPreviewNoStore &&
+            adminBackfillNoStore &&
+            adminBackfillValid,
+          observed: `${rbac.summary}; adminAnnNoStore=${adminAnnNoStore}; adminBatchNoStore=${adminBatchNoStore}; ` +
+            `operatorBatchNoStore=${operatorCreated ? String(operatorBatchNoStore) : "skipped"}; adminPreviewNoStore=${adminPreviewNoStore}; ` +
             `backfillActions=[${adminBackfillLog.join(",") || "disabled"}]; backfillNoStore=${adminBackfillNoStore}; backfillValid=${adminBackfillValid}`,
         };
       });
@@ -4332,9 +4501,13 @@ export class RegressionScenarios {
                 {timeoutMs: 10_000, intervalMs: 150, description: "collapsed-lane-exception-strip to restore"},
               ).catch(() => false);
 
-              // Verify exception strip deep-link to `/health?tab=issues` (either direct strip link or popover link)
+              // Verify exception strip deep-link to `/health?tab=issues`, non-lane drilldown contract,
+              // maintenance popover routing (never /lane-view for non-lane targets), and formatted timestamps
+              const nonLaneContract = validateNonLaneDrilldownContract(probeJson);
               let deepLinkOk = true;
               let deepLinkDetail = "skipped(not-collapsed)";
+              let popoverRoutingOk = true;
+              let popoverRoutingDetail = "skipped(no-issue-pill)";
               if (restoredCollapsed) {
                 const issuePillIds = [
                   "exception-pill-maintenance",
@@ -4379,6 +4552,7 @@ export class RegressionScenarios {
 
                 if (visibleIssuePill) {
                   await visibleIssuePill.click();
+                  const popover = freshPage.getByTestId("collapsed-lane-exception-popover");
                   const popoverLink = freshPage.getByTestId("exception-popover-health-link");
                   const popoverLinkVisible = await popoverLink.waitFor({state: "visible", timeout: 5_000})
                     .then(() => true)
@@ -4388,7 +4562,35 @@ export class RegressionScenarios {
                     : null;
                   popoverHrefOk = popoverLinkVisible && isHealthIssuesDeepLink(popoverHref);
                   if (popoverLinkVisible) {
+                    const dialogCandidate = popover.locator('[role="dialog"]').first();
+                    const popoverRoot = (await dialogCandidate.count()) > 0 ? dialogCandidate : popover;
+                    const popoverText = await popoverRoot.innerText().catch(() => "");
+                    const listItems = popoverRoot.locator("li");
+                    const liCount = await listItems.count();
+                    const popoverItems: MaintenancePopoverItem[] = [];
+                    for (let i = 0; i < liCount; i++) {
+                      const li = listItems.nth(i);
+                      const primarySpan = li.locator(".MuiListItemText-primary span").first();
+                      const labelText = (await primarySpan.count()) > 0
+                        ? await primarySpan.innerText().catch(() => "")
+                        : await li.innerText().catch(() => "");
+                      const itemLink = li.locator('a[data-testid^="exception-popover-"]').first();
+                      const hasItemLink = (await itemLink.count()) > 0;
+                      const href = hasItemLink ? await itemLink.getAttribute("href").catch(() => null) : null;
+                      const testId = hasItemLink ? await itemLink.getAttribute("data-testid").catch(() => null) : null;
+                      popoverItems.push({labelText, href, testId});
+                    }
+                    const popoverAssessment = assessMaintenancePopoverRouting({
+                      popoverText,
+                      items: popoverItems,
+                      nonLaneLabels: nonLaneContract.nonLaneLabels,
+                    });
+                    popoverRoutingOk = popoverAssessment.passed;
+                    popoverRoutingDetail = popoverAssessment.summary;
                     linkToClick = popoverLink;
+                  } else {
+                    popoverRoutingOk = false;
+                    popoverRoutingDetail = "popover-not-visible";
                   }
                 }
 
@@ -4425,14 +4627,18 @@ export class RegressionScenarios {
                 alarmTableAboveFold &&
                 expandedCardsCount > 0 &&
                 restoredCollapsed &&
-                deepLinkOk;
+                deepLinkOk &&
+                nonLaneContract.valid &&
+                popoverRoutingOk;
               const evidence = passed ? "" : await this.screenshotOnFailure(freshPage, "subsystem-diagnostics-dashboard-strip");
               return {
                 passed,
                 observed: `stripDefault=${stripVisibleByDefault}; collapsedInitially=${cardsCollapsedInitially}; ` +
                   `alarmTableTitle=${alarmTableTitleVisible}; ` +
                   `alarmTableAboveFold=${alarmTableAboveFold}(y=${eventBox ? Math.round(eventBox.y) : "none"}); ` +
-                  `expandedCards=${expandedCardsCount}; restoredCollapsed=${restoredCollapsed}; deepLink=${deepLinkDetail}`,
+                  `expandedCards=${expandedCardsCount}; restoredCollapsed=${restoredCollapsed}; deepLink=${deepLinkDetail}; ` +
+                  `nonLaneContract=${nonLaneContract.valid}(ind=${nonLaneContract.checkedIndicators},summary=${nonLaneContract.checkedSummaryItems}${nonLaneContract.violations.length ? `,violations=${nonLaneContract.violations.join(" | ")}` : ""}); ` +
+                  `popoverRouting=${popoverRoutingOk}(${popoverRoutingDetail})`,
                 evidence,
               };
             } finally {
@@ -4816,6 +5022,272 @@ export class RegressionScenarios {
           observed: assessment.failures.length > 0
             ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
             : assessment.summary,
+        };
+      });
+
+      // 9. Bulk Multi-Select Maintenance Issue Triage (`POST /subsystems/acknowledge-batch` & `/health?tab=issues` UI)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify non-destructive bulk POST /subsystems/acknowledge-batch lifecycle and /health?tab=issues bulk selection bar",
+        target: `${DIAGNOSTICS_ENDPOINTS.acknowledgeBatch} and /health?tab=issues`,
+        expected: "POST /acknowledge-batch returns HTTP 200 + Cache-Control: no-store with exact updatedCount and synthetic notFoundIds, restores ACTIVE state cleanly in finally, and selecting a dtc-select-* checkbox reveals and clears diagnostics-bulk-action-bar",
+      }, async () => {
+        const fetchSubsystemsDefault = async (): Promise<JsonHttpObservation> => {
+          const res = await page.context().request.get(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const postAcknowledgeBatch = async (
+          indicatorIds: readonly string[],
+          action: "DEFER_FOR_MAINTENANCE" | "REOPEN",
+          note: string,
+        ): Promise<JsonHttpObservation> => {
+          const res = await page.context().request.post(this.viewerUrl(DIAGNOSTICS_ENDPOINTS.acknowledgeBatch), {
+            headers: csrfHeaders,
+            data: {indicatorIds, action, note},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const baseline = await fetchSubsystemsDefault();
+        if (baseline.status !== 200) {
+          return {
+            passed: false,
+            observed: `baseline GET /subsystems returned HTTP ${baseline.status}`,
+          };
+        }
+
+        const pickedIndicators = pickActiveIndicatorsForBulkTest(baseline.body, 2);
+        const pickedIds = pickedIndicators.map((ind) => ind.indicatorId);
+        const syntheticNotFoundId = "reg-nonexistent-bulk-id";
+
+        let deferPost: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let afterDeferDefault: JsonHttpObservation | null = null;
+        let reopenPost: JsonHttpObservation | null = null;
+        let afterReopenDefault: JsonHttpObservation | null = null;
+
+        try {
+          deferPost = await postAcknowledgeBatch(
+            [...pickedIds, syntheticNotFoundId],
+            "DEFER_FOR_MAINTENANCE",
+            "regression bulk defer check",
+          );
+          if (pickedIds.length > 0) {
+            afterDeferDefault = await fetchSubsystemsDefault();
+          }
+        } finally {
+          if (pickedIds.length > 0) {
+            reopenPost = await postAcknowledgeBatch(pickedIds, "REOPEN", "regression bulk restore").catch(() => null);
+            afterReopenDefault = await fetchSubsystemsDefault().catch(() => null);
+          }
+        }
+
+        const apiAssessment = assessBulkAcknowledgeRoundTrip({
+          pickedIds,
+          syntheticNotFoundId,
+          deferPost,
+          afterDeferDefault,
+          reopenPost,
+          afterReopenDefault,
+        });
+
+        // UI check on /health?tab=issues after API state is restored cleanly to ACTIVE
+        await this.goto(page, "/health?tab=issues");
+        const consoleVisible = await page.getByTestId("diagnostics-console")
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true)
+          .catch(() => false);
+        const checkboxes = page.locator('[data-testid^="dtc-select-"]');
+        if (consoleVisible && pickedIds.length > 0) {
+          await checkboxes.first().waitFor({state: "visible", timeout: 5_000}).catch(() => undefined);
+        }
+        const checkboxCount = consoleVisible ? await checkboxes.count() : 0;
+        let firstVisibleCheckbox: Locator | null = null;
+        for (let i = 0; i < checkboxCount; i++) {
+          const candidate = checkboxes.nth(i);
+          if (await candidate.isVisible().catch(() => false)) {
+            firstVisibleCheckbox = candidate;
+            break;
+          }
+        }
+
+        let uiOk = consoleVisible;
+        let uiDetail = "nominal(0-checkboxes)";
+        if (firstVisibleCheckbox) {
+          const bulkBar = page.getByTestId("diagnostics-bulk-action-bar");
+          const clearBtn = page.getByTestId("diagnostics-bulk-clear-btn");
+          let bulkBarVisible = false;
+          let bulkBarCleared = false;
+          try {
+            await firstVisibleCheckbox.click();
+            bulkBarVisible = await bulkBar.waitFor({state: "visible", timeout: 5_000})
+              .then(() => true)
+              .catch(() => false);
+          } finally {
+            if (await clearBtn.isVisible().catch(() => false)) {
+              await clearBtn.click().catch(() => undefined);
+            } else {
+              const inputChecked = await firstVisibleCheckbox.locator('input[type="checkbox"]').isChecked().catch(() => false);
+              if (inputChecked) {
+                await firstVisibleCheckbox.click().catch(() => undefined);
+              }
+            }
+            bulkBarCleared = await bulkBar.waitFor({state: "hidden", timeout: 5_000})
+              .then(() => true)
+              .catch(() => false);
+          }
+          uiOk = consoleVisible && bulkBarVisible && bulkBarCleared;
+          uiDetail = `checkboxes=${checkboxCount},bulkBarVisible=${bulkBarVisible},cleared=${bulkBarCleared}`;
+        } else if (pickedIds.length > 0) {
+          uiOk = false;
+          uiDetail = `expected >= 1 visible dtc-select-* checkbox for ${pickedIds.length} active indicator(s), found 0`;
+        }
+
+        const passed = apiAssessment.passed && uiOk;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-bulk-triage");
+        return {
+          passed,
+          observed: `api(${apiAssessment.summary}${apiAssessment.failures.length ? `; failures=${apiAssessment.failures.join(" | ")}` : ""}); ui=${uiOk}(${uiDetail})`,
+          evidence,
+        };
+      });
+
+      // 10. Universal 4-Language Diagnostics Localization & Structured `metrics` Contract (`#98`/`#85`)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "i18n",
+        action: "verify built-in indicator structured metrics contract and Greek (el) localization on /health?tab=issues",
+        target: "/health?tab=issues (el -> en)",
+        expected: "every built-in DIAG-* indicator carries a plain metrics object; switching Viewer to Greek (el) renders localized Greek diagnostics with non-bare-DTC card titles and 0 leaked ack enum literals; English (en) restores cleanly",
+      }, async () => {
+        const metricsContract = validateIndicatorMetricsContract(probeJson);
+        await this.goto(page, "/health?tab=issues");
+        const consoleEl = page.getByTestId("diagnostics-console");
+        const langSelector = page.getByTestId("navbar-language-selector");
+        await consoleEl.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        await langSelector.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+
+        const selectViewerLanguage = async (locale: "el" | "en"): Promise<boolean> => {
+          const selectTrigger = langSelector.locator(".MuiSelect-select").first();
+          await selectTrigger.waitFor({state: "visible", timeout: 5_000});
+          await selectTrigger.click();
+          const option = page.locator(`.MuiList-root .MuiMenuItem-root[data-value="${locale}"]:visible`).first();
+          const optionVisible = await option.waitFor({state: "visible", timeout: 5_000})
+            .then(() => true)
+            .catch(() => false);
+          if (!optionVisible) {
+            await page.keyboard.press("Escape").catch(() => undefined);
+            return false;
+          }
+          await option.click();
+          return poll(
+            () => page.evaluate(() => document.documentElement.lang).catch(() => ""),
+            (lang) => lang === locale,
+            {timeoutMs: 6_000, intervalMs: 100, description: `document.documentElement.lang=${locale}`},
+          ).then(() => true, () => false);
+        };
+
+        let switchedToGreek = false;
+        let tabHeaderText = "";
+        let consoleText = "";
+        const cardSamples: DiagnosticsCardUiSample[] = [];
+        let restoredEnglishOk = false;
+
+        try {
+          switchedToGreek = await selectViewerLanguage("el");
+          await poll(
+            async () => {
+              const tabsTxt = await page.getByTestId("health-page-tabs").innerText().catch(() => "");
+              const conTxt = await consoleEl.innerText().catch(() => "");
+              return GREEK_LETTER_PATTERN.test(tabsTxt) || GREEK_LETTER_PATTERN.test(conTxt);
+            },
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 150, description: "Greek diagnostics UI text to render"},
+          ).catch(() => false);
+
+          const tabsTxt = await page.getByTestId("health-page-tabs").innerText().catch(() => "");
+          const postureTxt = await page.getByTestId("health-posture-strip").innerText().catch(() => "");
+          tabHeaderText = `${tabsTxt}\n${postureTxt}`.trim();
+          consoleText = await consoleEl.innerText().catch(() => "");
+
+          const cardLocators = page.locator('[data-testid^="dtc-card-"]');
+          const cardCount = await cardLocators.count();
+          for (let i = 0; i < cardCount; i++) {
+            const card = cardLocators.nth(i);
+            if (!(await card.isVisible().catch(() => false))) continue;
+            const testId = (await card.getAttribute("data-testid").catch(() => null)) ?? `dtc-card-${i}`;
+            const titleLoc = card.getByTestId("dtc-issue-title");
+            const headlineText = (await titleLoc.count()) > 0
+              ? await titleLoc.first().innerText().catch(() => "")
+              : await card.locator("summary").first().innerText().catch(() => "");
+            const visibleText = await card.innerText().catch(() => "");
+            cardSamples.push({testId, headlineText, visibleText});
+          }
+        } finally {
+          let enSelected = await selectViewerLanguage("en").catch(() => false);
+          if (!enSelected) {
+            await page.evaluate(() => {
+              window.localStorage.setItem("language", "en");
+              document.cookie = "osh-language=en; Path=/; Max-Age=31536000; SameSite=Lax";
+              document.documentElement.lang = "en";
+            }).catch(() => undefined);
+            await this.goto(page, "/health?tab=issues").catch(() => undefined);
+            enSelected = (await page.evaluate(() => document.documentElement.lang).catch(() => "")) === "en";
+          }
+          const englishTabsRestored = await poll(
+            async () => {
+              const lang = await page.evaluate(() => document.documentElement.lang).catch(() => "");
+              const tabsTxt = await page.getByTestId("health-page-tabs").innerText().catch(() => "");
+              return lang === "en" && tabsTxt.trim().length > 0 && !GREEK_LETTER_PATTERN.test(tabsTxt);
+            },
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 150, description: "English (en) UI restoration on /health?tab=issues"},
+          ).then(() => true, () => false);
+          restoredEnglishOk = enSelected && englishTabsRestored;
+        }
+
+        const uiAssessment = assessDiagnosticsGreekLocalizationUi({
+          tabHeaderText,
+          consoleText,
+          cards: cardSamples,
+          restoredEnglishOk,
+        });
+
+        const passed = metricsContract.valid && switchedToGreek && uiAssessment.passed;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-greek-i18n");
+        return {
+          passed,
+          observed: `metricsContract=${metricsContract.valid}(checked=${metricsContract.checkedCount}${metricsContract.violations.length ? `,violations=${metricsContract.violations.join(" | ")}` : ""}); switchedToEl=${switchedToGreek}; ${uiAssessment.summary}`,
+          evidence,
+        };
+      });
+
+      // 11. Disk Capacity Forecast 3-Day Minimum History Guard (`#98`)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify 3-day (72h) minimum history guard on disk capacity forecast",
+        target: `${DIAGNOSTICS_ENDPOINTS.hostTrends} and ${DIAGNOSTICS_ENDPOINTS.subsystems}`,
+        expected: "when observed host telemetry span < 72h and diskUsedPct < 85%, projectedDaysTo85PctDisk is null and no disk-capacity forecast indicator fires; when >= 72h history or >= 85% disk, reports span and disk % cleanly",
+      }, async () => {
+        const forecastGuard = assessDiskCapacityForecastGuard({
+          subsystemsPayload: probeJson,
+          hostTrendsPayload,
+        });
+        return {
+          passed: forecastGuard.passed,
+          observed: forecastGuard.summary,
         };
       });
     } finally {
@@ -13186,6 +13658,85 @@ export class RegressionScenarios {
         };
       });
 
+      const verifyAdaptiveRefreshAndQuietBanner = async (expectIndexedUi: boolean): Promise<void> => {
+        await this.check({
+          scenario: "cargo-uff",
+          category: "adaptive-refresh",
+          action: "verify Cargo UFF initialIndexing status contract and quiet /event-details banner when indexedCount > 0",
+          target: `/sensorhub/oscar/extensions/status, /sensorhub/oscar/extensions/uff/active, and /event-details?eventId=${eventId}`,
+          expected: "Cargo UFF status exposes boolean initialIndexing alongside indexing and indexedCount (initialIndexing === false when indexedCount > 0), and /event-details shows 0 adjudication-uff-indexing-notice banners when archives are already indexed",
+        }, async () => {
+          const requireV41Uff = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 0);
+          const [stRes, actRes] = await Promise.all([
+            page.context().request.get(this.viewerUrl("/sensorhub/oscar/extensions/status"), {
+              headers: {Accept: "application/json"},
+            }),
+            page.context().request.get(this.viewerUrl("/sensorhub/oscar/extensions/uff/active"), {
+              headers: {Accept: "application/json"},
+            }),
+          ]);
+          const stStatus = stRes.status();
+          const stBody: unknown = stRes.ok() ? await stRes.json().catch(() => null) : null;
+          const actStatus = actRes.status();
+          const actBody: unknown = actRes.ok() ? await actRes.json().catch(() => null) : null;
+          await Promise.all([stRes.dispose(), actRes.dispose()]);
+
+          const stUff = stBody && typeof stBody === "object" && !Array.isArray(stBody)
+            ? (stBody as {uff?: Record<string, unknown>}).uff
+            : undefined;
+          const actRec = actBody && typeof actBody === "object" && !Array.isArray(actBody)
+            ? (actBody as Record<string, unknown>)
+            : undefined;
+          if (
+            !requireV41Uff &&
+            stUff?.initialIndexing === undefined &&
+            actRec?.initialIndexing === undefined
+          ) {
+            return {
+              passed: true,
+              observed: `pre-4.1.0 build (${this.config.storageExpectedRelease}) does not expose initialIndexing; skipped gracefully`,
+            };
+          }
+
+          const statusContract = validateCargoUffInitialIndexingContract(stBody, {
+            requireFieldsWhenDisabled: true,
+          });
+          const activeContract = validateCargoUffInitialIndexingContract(actBody);
+          const indexedPositiveOk = !expectIndexedUi || (
+            statusContract.indexedCount > 0 &&
+            statusContract.initialIndexing === false &&
+            activeContract.indexedCount > 0 &&
+            activeContract.initialIndexing === false
+          );
+
+          let indexingNoticeCount: number | null = null;
+          let quietBannerOk = true;
+          if (expectIndexedUi) {
+            await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId)}`);
+            await page.getByTestId("open-cargo-uff-picker-btn").waitFor({timeout: this.config.uiTimeoutMs});
+            indexingNoticeCount = await page.getByTestId("adjudication-uff-indexing-notice").count();
+            quietBannerOk = indexingNoticeCount === 0;
+          }
+
+          const passed = stStatus === 200 &&
+            actStatus === 200 &&
+            statusContract.valid &&
+            activeContract.valid &&
+            indexedPositiveOk &&
+            quietBannerOk;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "cargo-uff-adaptive-refresh-failed");
+          return {
+            passed,
+            observed: [
+              `extensionsStatus=${stStatus}/valid=${statusContract.valid}(indexed=${statusContract.indexedCount},indexing=${statusContract.indexing},initialIndexing=${String(statusContract.initialIndexing)}${statusContract.reason ? `,reason=${statusContract.reason}` : ""})`,
+              `uffActive=${actStatus}/valid=${activeContract.valid}(indexed=${activeContract.indexedCount},indexing=${activeContract.indexing},initialIndexing=${String(activeContract.initialIndexing)}${activeContract.reason ? `,reason=${activeContract.reason}` : ""})`,
+              `quietBanner=${expectIndexedUi ? `adjudication-uff-indexing-notice:${String(indexingNoticeCount)}` : "not-applicable(uff-disabled)"}`,
+            ].join("; "),
+            evidence,
+          };
+        });
+      };
+
       // 3. Live SMBv2/SMBv3 Commercial Operator Workflow
       if (preservePreIndexedArchive) {
         // Exercise live SMB fuzzy OCR correlation, Event Log UFF UUID omnibox lookup, and zero-download
@@ -13245,6 +13796,8 @@ export class RegressionScenarios {
             evidence,
           };
         });
+
+        await verifyAdaptiveRefreshAndQuietBanner(true);
 
         await this.check({
           scenario: "cargo-uff",
@@ -13392,6 +13945,8 @@ export class RegressionScenarios {
           };
         });
 
+        await verifyAdaptiveRefreshAndQuietBanner(true);
+
         await this.check({
           scenario: "cargo-uff",
           category: "smb-adjudication",
@@ -13450,6 +14005,8 @@ export class RegressionScenarios {
             evidence,
           };
         });
+      } else {
+        await verifyAdaptiveRefreshAndQuietBanner(false);
       }
     } finally {
       if (!preservePreIndexedArchive) {
