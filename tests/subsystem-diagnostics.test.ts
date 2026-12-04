@@ -1,24 +1,36 @@
 import assert from "node:assert/strict";
+import {createHash, generateKeyPairSync, sign as cryptoSign} from "node:crypto";
 import test from "node:test";
+import {deflateSync} from "node:zlib";
 import {
   assessBulkAcknowledgeRoundTrip,
   assessDiagnosticsGreekLocalizationUi,
   assessDiskCapacityForecastGuard,
   assessIndicatorLifecycleTransitions,
   assessInteractiveUiNetworkForDuckDbSafety,
+  assessMaintenanceHandoffRoundTrip,
   assessMaintenancePopoverRouting,
   assessSubsystemDiagnosticsRbac,
   assessZeroInteractiveDuckDbOpens,
+  base45Decode,
+  base45Encode,
   buildAdversarialPrivacyAnnotation,
+  buildNonDestructiveCanaryServiceReceipt,
+  computeEd25519SpkiFingerprintSha256,
   computeHostTelemetrySpanHours,
   countDuckDbOpenLogLines,
+  decodeHandoffQrFrames,
+  decodeServiceReceiptQrFrames,
   DIAGNOSTIC_DTC_CODES,
   DIAGNOSTICS_ENDPOINTS,
+  encodeHandoffQrFrames,
+  encodeServiceReceiptQrFrames,
   expectedBackfillUiTestId,
   extractAcknowledgedIndicator,
   extractBackfillStatus,
   extractDuckDbOpenCounter,
   extractExceptionStripCounts,
+  extractRawEd25519PublicKeyFromPem,
   findIndicatorById,
   findUntranslatedAckEnumLiterals,
   hasNoStoreCacheControl,
@@ -28,10 +40,16 @@ import {
   isHealthIssuesDeepLink,
   isLaneViewHref,
   isNonLaneDiagnosticTarget,
+  MAINTENANCE_HANDOFF_CSV_HEADER,
+  MAINTENANCE_HANDOFF_PAYLOAD_ENCODING,
+  MAINTENANCE_HANDOFF_QR_PREFIX,
+  MAINTENANCE_HANDOFF_SCHEMA,
   pickActiveIndicatorForLifecycleTest,
   pickActiveIndicatorsForBulkTest,
   pickSafeBackfillControlSequence,
   REQUIRED_DIAGNOSTIC_ADVISOR_IDS,
+  SERVICE_RECEIPT_QR_PREFIX,
+  SERVICE_RECEIPT_SCHEMA,
   SYNTHETIC_PRIVACY_SENTINELS,
   UNTRANSLATED_ACK_ENUM_LITERALS,
   VALID_BACKFILL_STATES,
@@ -46,6 +64,7 @@ import {
   validateNationalSummaryPayload,
   validateNonLaneDrilldownContract,
   validateSubsystemsPayload,
+  verifyHandoffEnvelopeEd25519,
 } from "../src/subsystem-diagnostics.js";
 
 function validBackfillFixture() {
@@ -1348,4 +1367,589 @@ test("computeHostTelemetrySpanHours and assessDiskCapacityForecastGuard enforce 
   });
   assert.equal(immediateDiskPass.passed, true);
   assert.equal(immediateDiskPass.guardEnforced, false);
+});
+
+function createSignedHandoffFixture(
+  handoffId = "mh-20261204T120000Z-a1b2c3d4",
+  keyPair = generateKeyPairSync("ed25519"),
+) {
+  const spkiDer = keyPair.publicKey.export({format: "der", type: "spki"});
+  const publicKeyPem = keyPair.publicKey.export({format: "pem", type: "spki"}).toString();
+  const rawPub32 = spkiDer.subarray(12);
+  const publicKeyB64 = rawPub32.toString("base64url");
+  const keyFingerprintSha256 = createHash("sha256").update(spkiDer).digest("hex");
+  const keyId = keyFingerprintSha256.slice(0, 16);
+
+  const payload = {
+    schema: MAINTENANCE_HANDOFF_SCHEMA,
+    version: 1,
+    handoffId,
+    generatedAt: "2026-12-04T12:00:00Z",
+    site: {
+      deploymentName: "Regression Test Site",
+      oscarVersion: "4.1.1",
+      nodeId: "reg-node-01",
+      totalLanes: 50,
+      onlineLanes: 50,
+      degradedLanes: 1,
+    },
+    scope: {
+      statuses: ["ACTIVE", "DEFERRED_MAINTENANCE"],
+      operationalView: null,
+      filteredIndicatorIds: [],
+    },
+    summary: {
+      totalIssues: 1,
+      critical: 0,
+      maintenance: 1,
+      advisory: 0,
+      targetsNeedingService: ["Lane1"],
+    },
+    issues: [
+      {
+        indicatorId: "ind-lane1-diurnal",
+        targetUid: "urn:osh:system:lane:lane-1",
+        targetLabel: "Lane1",
+        domain: "SENSORS",
+        subsystemType: "GAMMA",
+        equipmentFamily: "RAPISCAN_RPM",
+        dtcCode: "DIAG-GAMMA-DIURNAL",
+        ruleId: "oscar.builtin.gamma.diurnal-oscillation",
+        ruleVersion: "4.1.0",
+        severity: "MAINTENANCE",
+        state: "ACTIVE",
+        observedText: "Gamma diurnal swing exceeded threshold.",
+        operatorImpact: "Reduced alarm margin.",
+        metrics: {maxSwingPct: 28.4, peerRatio: 3.8},
+        possibleCauses: ["Blocked ventilation filter"],
+        recommendedChecks: ["Check cabinet airflow"],
+        firstSeenAt: "2026-12-01T12:00:00Z",
+        lastSeenAt: "2026-12-04T12:00:00Z",
+        occurrenceCount: 4,
+        ack: {action: null, author: null, timestampUtc: null, note: null},
+      },
+    ],
+    recentServiceHistory: [],
+    sandboxMode: false,
+  };
+
+  const payloadBytes = Buffer.from(JSON.stringify(payload), "utf8");
+  const payloadB64 = payloadBytes.toString("base64url");
+  const payloadSha256 = createHash("sha256").update(payloadBytes).digest("hex");
+  const sigBytes = cryptoSign(null, payloadBytes, keyPair.privateKey);
+  const signatureB64 = sigBytes.toString("base64url");
+
+  const wireEnvelope = {
+    schema: MAINTENANCE_HANDOFF_SCHEMA,
+    version: 1,
+    payloadEncoding: MAINTENANCE_HANDOFF_PAYLOAD_ENCODING,
+    payloadB64,
+    payloadSha256,
+    signature: {
+      algorithm: "Ed25519",
+      keyId,
+      keyFingerprintSha256,
+      publicKeyB64,
+      signatureB64,
+    },
+  };
+
+  const restEnvelope = {
+    ...wireEnvelope,
+    payload: structuredClone(payload),
+  };
+
+  return {
+    keyPair,
+    publicKeyB64,
+    publicKeyPem,
+    keyFingerprintSha256,
+    keyId,
+    payload,
+    wireEnvelope,
+    restEnvelope,
+  };
+}
+
+test("verifyHandoffEnvelopeEd25519 validates Ed25519 signatures, SPKI fingerprints, pinned keys, and rejects tampering", () => {
+  assert.equal(DIAGNOSTICS_ENDPOINTS.handoffPublicKey, "/sensorhub/oscar/diagnostics/handoff/public-key");
+  assert.equal(DIAGNOSTICS_ENDPOINTS.handoffPackage, "/sensorhub/oscar/diagnostics/handoff/package");
+  assert.equal(DIAGNOSTICS_ENDPOINTS.handoffImportReceipt, "/sensorhub/oscar/diagnostics/handoff/import-receipt");
+
+  const fixture = createSignedHandoffFixture();
+  assert.equal(extractRawEd25519PublicKeyFromPem(fixture.publicKeyPem), fixture.publicKeyB64);
+  assert.equal(computeEd25519SpkiFingerprintSha256(fixture.publicKeyB64), fixture.keyFingerprintSha256);
+
+  // Wire envelope (no embedded payload mirror) and REST envelope (with payload mirror) both verify
+  const wireResult = verifyHandoffEnvelopeEd25519(fixture.wireEnvelope, fixture.publicKeyB64);
+  assert.equal(wireResult.valid, true);
+  assert.equal(wireResult.keyId, fixture.keyId);
+  assert.equal(wireResult.keyFingerprintSha256, fixture.keyFingerprintSha256);
+  assert.equal(wireResult.payload?.handoffId, fixture.payload.handoffId);
+
+  const restResult = verifyHandoffEnvelopeEd25519(fixture.restEnvelope, fixture.publicKeyB64);
+  assert.equal(restResult.valid, true);
+
+  // Also verify official OSCAR v4.1.1 cross-language reference signature vector
+  const officialVector = {
+    schema: "org.oscar.maintenance-handoff",
+    version: 1,
+    payloadEncoding: "utf8-json-base64url",
+    payloadB64:
+      "eyJzY2hlbWEiOiJvcmcub3NjYXIubWFpbnRlbmFuY2UtaGFuZG9mZiIsInZlcnNpb24iOjEsImhhbmRvZmZJZCI6Im1oLTIwMjYxMjA0VDEyMDAwMFotMWM5N2YzN2MiLCJnZW5lcmF0ZWRBdCI6IjIwMjYtMTItMDRUMTI6MDA6MDBaIiwic2l0ZSI6eyJkZXBsb3ltZW50TmFtZSI6IkV4YW1wbGUgUG9ydCBUZXJtaW5hbCIsIm9zY2FyVmVyc2lvbiI6IjQuMS4xIiwibm9kZUlkIjoiZXhhbXBsZS1zaXRlLTAxIiwidG90YWxMYW5lcyI6OCwib25saW5lTGFuZXMiOjcsImRlZ3JhZGVkTGFuZXMiOjN9LCJzY29wZSI6eyJzdGF0dXNlcyI6WyJBQ1RJVkUiLCJERUZFUlJFRF9NQUlOVEVOQU5DRSJdLCJvcGVyYXRpb25hbFZpZXciOm51bGwsImZpbHRlcmVkSW5kaWNhdG9ySWRzIjpbXX0sInN1bW1hcnkiOnsidG90YWxJc3N1ZXMiOjMsImNyaXRpY2FsIjoxLCJtYWludGVuYW5jZSI6MSwiYWR2aXNvcnkiOjEsInRhcmdldHNOZWVkaW5nU2VydmljZSI6WyJMYW5lIDIiLCJMYW5lIDQiLCJMYW5lIDciXX0sImlzc3VlcyI6W3siaW5kaWNhdG9ySWQiOiJpbmQtbGFuZTItaHYiLCJ0YXJnZXRVaWQiOiJ1cm46b3NoOnN5c3RlbTpsYW5lOmV4YW1wbGUtbGFuZS0wMiIsInRhcmdldExhYmVsIjoiTGFuZSAyIiwiZG9tYWluIjoiU0VOU09SUyIsInN1YnN5c3RlbVR5cGUiOiJHQU1NQSIsImVxdWlwbWVudEZhbWlseSI6IlJBUElTQ0FOX1JQTSIsImR0Y0NvZGUiOiJESUFHLUdBTU1BLUhWLVNIT1JUIiwicnVsZUlkIjoib3NjYXIuYnVpbHRpbi5nYW1tYS5odi1zaG9ydC1hbmQtZ2wiLCJydWxlVmVyc2lvbiI6IjQuMS4wIiwic2V2ZXJpdHkiOiJDUklUSUNBTCIsInN0YXRlIjoiQUNUSVZFIiwib2JzZXJ2ZWRUZXh0IjoiRGV0ZWN0b3IgZzIgZXhoaWJpdHMgYmlkaXJlY3Rpb25hbCBIViBzd2luZ3Mgd2l0aCBGYW5vIHJhdGlvIDkuNCBhY3Jvc3MgMTAgaG91cnMgaW4gMjRoLiIsIm9wZXJhdG9ySW1wYWN0IjoiSGlnaC12b2x0YWdlIGluc3RhYmlsaXR5IGNhbiBjYXVzZSBmYWxzZSBHYW1tYSBMb3cgZmF1bHRzIGFuZCBkZWdyYWRlZCBkZXRlY3Rpb24gc2Vuc2l0aXZpdHkuIiwibWV0cmljcyI6eyJtYXhGYW5vUmF0aW8iOjkuNCwiYmFkSG91cnMyNGgiOjEwLCJhZmZlY3RlZENoYW5uZWwiOiJnMiJ9LCJwb3NzaWJsZUNhdXNlcyI6WyJGYWlsaW5nIFBNVCBoaWdoLXZvbHRhZ2UgZGl2aWRlciBib2FyZCIsIk1vaXN0dXJlIGluZ3Jlc3MgaW4gSFYgY29heGlhbCBjb25uZWN0b3IiXSwicmVjb21tZW5kZWRDaGVja3MiOlsiSW5zcGVjdCBnMiBIViBjb25uZWN0b3IgZm9yIG1vaXN0dXJlIG9yIGFyY2luZyIsIk1lYXN1cmUgUE1UIEhWIHJhaWwgc3RhYmlsaXR5Il0sImZpcnN0U2VlbkF0IjoiMjAyNi0xMi0wM1QxODowMDowMFoiLCJsYXN0U2VlbkF0IjoiMjAyNi0xMi0wNFQxMjowMDowMFoiLCJvY2N1cnJlbmNlQ291bnQiOjEwLCJhY2siOnsiYWN0aW9uIjpudWxsLCJhdXRob3IiOm51bGwsInRpbWVzdGFtcFV0YyI6bnVsbCwibm90ZSI6bnVsbH19LHsiaW5kaWNhdG9ySWQiOiJpbmQtbGFuZTQtZGl1cm5hbCIsInRhcmdldFVpZCI6InVybjpvc2g6c3lzdGVtOmxhbmU6ZXhhbXBsZS1sYW5lLTA0IiwidGFyZ2V0TGFiZWwiOiJMYW5lIDQiLCJkb21haW4iOiJTRU5TT1JTIiwic3Vic3lzdGVtVHlwZSI6IkdBTU1BIiwiZXF1aXBtZW50RmFtaWx5IjoiUkFQSVNDQU5fUlBNIiwiZHRjQ29kZSI6IkRJQUctR0FNTUEtRElVUk5BTCIsInJ1bGVJZCI6Im9zY2FyLmJ1aWx0aW4uZ2FtbWEuZGl1cm5hbC1vc2NpbGxhdGlvbiIsInJ1bGVWZXJzaW9uIjoiNC4xLjAiLCJzZXZlcml0eSI6Ik1BSU5URU5BTkNFIiwic3RhdGUiOiJBQ1RJVkUiLCJvYnNlcnZlZFRleHQiOiJDbGVhbi1kYXkgZ2FtbWEgYmFja2dyb3VuZCBkaXVybmFsIHN3aW5nIGF2ZXJhZ2VkIDI4LjQlIGFjcm9zcyA0IGNvbnNlY3V0aXZlIGRheXMgKDQuMXggc2l0ZSBwZWVyIG1lZGlhbikuIiwib3BlcmF0b3JJbXBhY3QiOiJUaGVybWFsIGdhaW4gZHJpZnQgbmFycm93cyBhbGFybSBtYXJnaW4gZHVyaW5nIHBlYWsgZGF5dGltZSBjYWJpbmV0IHRlbXBlcmF0dXJlcy4iLCJtZXRyaWNzIjp7Im1heFN3aW5nUGN0IjoyOC40LCJwZWVyUmF0aW8iOjQuMSwiZmxhZ2dlZERheXMiOjR9LCJwb3NzaWJsZUNhdXNlcyI6WyJCbG9ja2VkIHBpbGxhciB2ZW50aWxhdGlvbiBmaWx0ZXIiLCJBZ2luZyBQTVQgdGhlcm1hbCBnYWluIGRyaWZ0Il0sInJlY29tbWVuZGVkQ2hlY2tzIjpbIkNoZWNrIHBpbGxhciBpbnRha2UgZmlsdGVyIGFpcmZsb3ciLCJDb21wYXJlIDctZGF5IGRpdXJuYWwgaGVhdG1hcCBhZ2FpbnN0IHBlZXIgbGFuZXMiXSwiZmlyc3RTZWVuQXQiOiIyMDI2LTEyLTAxVDE0OjAwOjAwWiIsImxhc3RTZWVuQXQiOiIyMDI2LTEyLTA0VDEyOjAwOjAwWiIsIm9jY3VycmVuY2VDb3VudCI6NCwiYWNrIjp7ImFjdGlvbiI6bnVsbCwiYXV0aG9yIjpudWxsLCJ0aW1lc3RhbXBVdGMiOm51bGwsIm5vdGUiOm51bGx9fSx7ImluZGljYXRvcklkIjoiaW5kLWxhbmU3LXRhbXBlciIsInRhcmdldFVpZCI6InVybjpvc2g6c3lzdGVtOmxhbmU6ZXhhbXBsZS1sYW5lLTA3IiwidGFyZ2V0TGFiZWwiOiJMYW5lIDciLCJkb21haW4iOiJTRU5TT1JTIiwic3Vic3lzdGVtVHlwZSI6IlRBTVBFUiIsImVxdWlwbWVudEZhbWlseSI6IlJBUElTQ0FOX1JQTSIsImR0Y0NvZGUiOiJESUFHLVRBTVBFUi1GTEFQIiwicnVsZUlkIjoib3NjYXIuYnVpbHRpbi50YW1wZXIuc3dpdGNoLWNoYXR0ZXIiLCJydWxlVmVyc2lvbiI6IjQuMS4wIiwic2V2ZXJpdHkiOiJBRFZJU09SWSIsInN0YXRlIjoiREVGRVJSRURfTUFJTlRFTkFOQ0UiLCJvYnNlcnZlZFRleHQiOiJNYXN0ZXIgY2FiaW5ldCB0YW1wZXIgc3dpdGNoIHJlY29yZGVkIDkgYnJpZWYgdHJhbnNpdGlvbnMgKG1lZGlhbiBkd2VsbCA2LjAgcykgaW4gMjRoLiIsIm9wZXJhdG9ySW1wYWN0IjoiSW50ZXJtaXR0ZW50IHN3aXRjaCBjaGF0dGVyIHByb2R1Y2VzIG51aXNhbmNlIHRhbXBlciBldmVudHMgd2hlbiBjYWJpbmV0IGRvb3JzIGFyZSBjbG9zZWQuIiwibWV0cmljcyI6eyJ0cmFuc2l0aW9uczI0aCI6OSwibWVkaWFuRHdlbGxTZWMiOjYuMH0sInBvc3NpYmxlQ2F1c2VzIjpbIk1pc2FsaWduZWQgbWFnbmV0aWMgcmVlZCBzd2l0Y2ggc3RyaWtlciBwbGF0ZSIsIkxvb3NlIGNhYmluZXQgZG9vciBsYXRjaCJdLCJyZWNvbW1lbmRlZENoZWNrcyI6WyJJbnNwZWN0IE1hc3RlciBkb29yIGxhdGNoIHRlbnNpb24iLCJSZS1hbGlnbiB0YW1wZXIgcmVlZCBzd2l0Y2ggc3RyaWtlciJdLCJmaXJzdFNlZW5BdCI6IjIwMjYtMTItMDNUMDY6MDA6MDBaIiwibGFzdFNlZW5BdCI6IjIwMjYtMTItMDRUMTI6MDA6MDBaIiwib2NjdXJyZW5jZUNvdW50Ijo5LCJhY2siOnsiYWN0aW9uIjoiREVGRVJfRk9SX01BSU5URU5BTkNFIiwiYXV0aG9yIjoic2hpZnQtbGVhZCIsInRpbWVzdGFtcFV0YyI6IjIwMjYtMTItMDRUMTE6MzA6MDBaIiwibm90ZSI6IlNjaGVkdWxlZCB3aXRoIE5NVCBjcmV3In19XSwicmVjZW50U2VydmljZUhpc3RvcnkiOlt7ImFubm90YXRpb25JZCI6ImFubi1leGFtcGxlLTAwMSIsInNjb3BlVHlwZSI6IkxBTkUiLCJ0YXJnZXRVaWQiOiJ1cm46b3NoOnN5c3RlbTpsYW5lOmV4YW1wbGUtbGFuZS0wNCIsInRhcmdldExhYmVsIjoiTGFuZSA0Iiwic2VydmljZVRpbWVVdGMiOiIyMDI2LTExLTI4VDA5OjE1OjAwWiIsImNhdGVnb3J5IjoiQ0FMSUJSQVRJT04iLCJzdW1tYXJ5IjoiVmVyaWZpZWQgYmFzZWxpbmUgc2lnbWEgYW5kIGhpZ2gtdm9sdGFnZSBwbGF0ZWF1IGR1cmluZyBtb250aGx5IHByZXZlbnRpdmUgaW5zcGVjdGlvbi4iLCJhdXRob3IiOiJvcGVyYXRvciIsImxpbmtlZEluZGljYXRvcklkcyI6W119XSwic2FuZGJveE1vZGUiOmZhbHNlfQ",
+    payloadSha256: "182b4e1b05b7dbfc7db0de1e32d733add99bd6810d9cf152e1963eb01169e9fb",
+    signature: {
+      algorithm: "Ed25519",
+      keyId: "674f1e7becb48a17",
+      keyFingerprintSha256: "674f1e7becb48a1763afbab878cdaf5b1e9990349edd68db201150fc6cf98872",
+      publicKeyB64: "rGgU1yYe8_KwhQN_DSdNTJkW8hugTubgFUyDx-B0wy8",
+      signatureB64: "kzDwxItWPP26ygNkVqlRWNG-b6AcLn8Olt5176WPTpsCwyI1_10rCYWAS-b8811oF3rZRLWt2KY7YqSoAfsFBw",
+    },
+  };
+  const vectorResult = verifyHandoffEnvelopeEd25519(
+    officialVector,
+    "rGgU1yYe8_KwhQN_DSdNTJkW8hugTubgFUyDx-B0wy8",
+  );
+  assert.equal(vectorResult.valid, true);
+  assert.equal(vectorResult.payload?.handoffId, "mh-20261204T120000Z-1c97f37c");
+
+  // Reject wrong schema / version
+  assert.equal(verifyHandoffEnvelopeEd25519({...fixture.wireEnvelope, schema: "org.other"}).valid, false);
+  assert.equal(verifyHandoffEnvelopeEd25519({...fixture.wireEnvelope, version: 2}).valid, false);
+
+  // Reject tampered payloadB64 (digest mismatch)
+  const alteredPayloadBytes = Buffer.from(JSON.stringify({...fixture.payload, sandboxMode: true}), "utf8");
+  const alteredB64 = alteredPayloadBytes.toString("base64url");
+  assert.equal(verifyHandoffEnvelopeEd25519({...fixture.wireEnvelope, payloadB64: alteredB64}).valid, false);
+
+  // Reject tampered payloadB64 even when payloadSha256 is recomputed (Ed25519 signature failure)
+  const alteredSha = createHash("sha256").update(alteredPayloadBytes).digest("hex");
+  const forgedDigest = verifyHandoffEnvelopeEd25519({
+    ...fixture.wireEnvelope,
+    payloadB64: alteredB64,
+    payloadSha256: alteredSha,
+  });
+  assert.equal(forgedDigest.valid, false);
+  assert.ok(forgedDigest.reason?.includes("Ed25519 signature verification failed"));
+
+  // Reject corrupted signature byte
+  const badSigBytes = Buffer.from(fixture.wireEnvelope.signature.signatureB64, "base64url");
+  badSigBytes[0] = (badSigBytes[0]! ^ 0xff) & 0xff;
+  assert.equal(
+    verifyHandoffEnvelopeEd25519({
+      ...fixture.wireEnvelope,
+      signature: {...fixture.wireEnvelope.signature, signatureB64: badSigBytes.toString("base64url")},
+    }).valid,
+    false,
+  );
+
+  // Reject wrong keyFingerprintSha256 or mismatched keyId prefix
+  assert.equal(
+    verifyHandoffEnvelopeEd25519({
+      ...fixture.wireEnvelope,
+      signature: {...fixture.wireEnvelope.signature, keyFingerprintSha256: "0".repeat(64)},
+    }).valid,
+    false,
+  );
+  assert.equal(
+    verifyHandoffEnvelopeEd25519({
+      ...fixture.wireEnvelope,
+      signature: {...fixture.wireEnvelope.signature, keyId: "deadbeef12345678"},
+    }).valid,
+    false,
+  );
+
+  // Reject unpinned / different trusted public key
+  const otherKey = createSignedHandoffFixture("mh-other");
+  assert.equal(verifyHandoffEnvelopeEd25519(fixture.wireEnvelope, otherKey.publicKeyB64).valid, false);
+
+  // Reject tampered human-readable payload mirror disagreeing with signed payloadB64
+  const tamperedMirror = structuredClone(fixture.restEnvelope);
+  tamperedMirror.payload.sandboxMode = true;
+  const mirrorResult = verifyHandoffEnvelopeEd25519(tamperedMirror, fixture.publicKeyB64);
+  assert.equal(mirrorResult.valid, false);
+  assert.ok(mirrorResult.reason?.includes("mirror"));
+});
+
+test("Base45, zlib, OSCAR-MH:1: handoff QR decoding, and OSCAR-SR:1: service receipt QR framing round-trip and reject corruption", () => {
+  // RFC 9285 Section 4 test vectors
+  assert.equal(base45Encode(Buffer.from("AB", "ascii")), "BB8");
+  assert.equal(base45Encode(Buffer.from("Hello!!", "ascii")), "%69 VD92EX0");
+  assert.equal(base45Encode(Buffer.from("base-45", "ascii")), "UJCLQE7W581");
+  assert.equal(base45Encode(Buffer.from("ietf!", "ascii")), "QED8WEX0");
+  assert.equal(Buffer.from(base45Decode("%69 VD92EX0")).toString("ascii"), "Hello!!");
+  assert.equal(Buffer.from(base45Decode("QED8WEX0")).toString("ascii"), "ietf!");
+
+  // Strict Base45 validation
+  assert.throws(() => base45Decode("A"), /Invalid Base45 length/);
+  assert.throws(() => base45Decode("abc"), /Invalid Base45 character/);
+  assert.throws(() => base45Decode("ZZZ"), /overflows uint16/);
+  assert.throws(() => base45Decode("ZZ"), /overflows uint8/);
+
+  // Multi-frame OSCAR-MH:1: round-trip (out-of-order + duplicate frame + newline transport)
+  const fixture = createSignedHandoffFixture();
+  const handoffFrames = encodeHandoffQrFrames(fixture.wireEnvelope, {maxChunkChars: 140});
+  assert.ok(handoffFrames.length >= 3, `expected multi-frame handoff QR, got ${handoffFrames.length}`);
+  assert.ok(handoffFrames.every((f) => f.startsWith(MAINTENANCE_HANDOFF_QR_PREFIX)));
+
+  const shuffledWithDuplicate = [...handoffFrames].reverse();
+  shuffledWithDuplicate.push(handoffFrames[0]!);
+  const decodedHandoff = decodeHandoffQrFrames(shuffledWithDuplicate);
+  assert.equal(decodedHandoff.prefix, MAINTENANCE_HANDOFF_QR_PREFIX);
+  assert.equal(decodedHandoff.frameCount, handoffFrames.length);
+  assert.equal(decodedHandoff.envelope.payloadSha256, fixture.wireEnvelope.payloadSha256);
+  assert.equal(verifyHandoffEnvelopeEd25519(decodedHandoff.envelope, fixture.publicKeyB64).valid, true);
+
+  // Newline transport string also decodes cleanly
+  const decodedFromTransport = decodeHandoffQrFrames(handoffFrames.join("\r\n"));
+  assert.equal(decodedFromTransport.msgId, decodedHandoff.msgId);
+
+  // OSCAR-SR:1: service receipt encode/decode round-trip
+  const receipt = buildNonDestructiveCanaryServiceReceipt({
+    receiptId: "reg-receipt-1733313600000-abcd1234",
+    handoffId: fixture.payload.handoffId,
+    targetUid: "urn:osh:system:lane:lane-1",
+    targetLabel: "Lane1",
+    serviceTimestamp: "2026-12-04T12:15:00Z",
+  });
+  const receiptFrames = encodeServiceReceiptQrFrames(receipt, {maxChunkChars: 120});
+  assert.ok(receiptFrames.length >= 2);
+  assert.ok(receiptFrames.every((f) => f.startsWith(SERVICE_RECEIPT_QR_PREFIX)));
+  const decodedReceipt = decodeServiceReceiptQrFrames([...receiptFrames].reverse());
+  assert.equal(decodedReceipt.prefix, SERVICE_RECEIPT_QR_PREFIX);
+  assert.equal(decodedReceipt.receipt.schema, SERVICE_RECEIPT_SCHEMA);
+  assert.equal(decodedReceipt.receipt.receiptId, receipt.receiptId);
+  assert.equal((decodedReceipt.receipt.entries as Array<{resolutionAction: string}>)[0]?.resolutionAction, "ANNOTATION_ONLY");
+
+  // Prefix isolation & integrity failure guards
+  assert.throws(() => decodeHandoffQrFrames(receiptFrames), /expected prefix/);
+  assert.throws(() => decodeServiceReceiptQrFrames(handoffFrames), /expected prefix/);
+  assert.throws(() => decodeHandoffQrFrames(handoffFrames.slice(0, -1)), /Incomplete QR sequence/);
+  assert.throws(
+    () => decodeHandoffQrFrames([handoffFrames[0]!, `${handoffFrames[0]!.slice(0, -1)}0`]),
+    /Conflicting duplicate/,
+  );
+
+  // Corrupted payload triggers MSG_ID checksum mismatch
+  const tamperedLast = `${handoffFrames[handoffFrames.length - 1]!.slice(0, -1)}${
+    handoffFrames[handoffFrames.length - 1]!.endsWith("0") ? "1" : "0"
+  }`;
+  assert.throws(
+    () => decodeHandoffQrFrames([...handoffFrames.slice(0, -1), tamperedLast]),
+    /MSG_ID checksum mismatch|Invalid Base45|overflow/,
+  );
+
+  // Zip-bomb guard rejects decompressed payload > 262,144 bytes
+  const bombCompressed = deflateSync(Buffer.alloc(300_000, 0x41));
+  const bombMsgId = createHash("sha256").update(bombCompressed).digest("hex").slice(0, 8).toUpperCase();
+  const bombB45 = base45Encode(bombCompressed);
+  const bombFrame = `${MAINTENANCE_HANDOFF_QR_PREFIX}1/1/${bombMsgId}:${bombB45}`;
+  assert.throws(() => decodeHandoffQrFrames([bombFrame]), /zip-bomb limit/);
+});
+
+test("assessMaintenanceHandoffRoundTrip validates complete E2E pass and catches crypto, parity, RBAC, mutation, replay, and UI failures", () => {
+  const keyPair = generateKeyPairSync("ed25519");
+  const jsonFix = createSignedHandoffFixture("mh-20261204T120000Z-11112222", keyPair);
+  const qrFix = createSignedHandoffFixture("mh-20261204T120001Z-33334444", keyPair);
+  const qrFrames = encodeHandoffQrFrames(qrFix.wireEnvelope);
+  const decodedQrMeta = decodeHandoffQrFrames(qrFrames);
+  const receiptId = "reg-receipt-1733313600000-feedcafe";
+
+  const happyObs = {
+    publicKeyJson: {
+      status: 200,
+      noStore: true,
+      body: {
+        schemaVersion: 1,
+        algorithm: "Ed25519",
+        keyId: jsonFix.keyId,
+        keyFingerprintSha256: jsonFix.keyFingerprintSha256,
+        publicKeyB64: jsonFix.publicKeyB64,
+        publicKeyPem: jsonFix.publicKeyPem,
+      },
+    },
+    publicKeyPem: {
+      status: 200,
+      noStore: true,
+      text: jsonFix.publicKeyPem,
+      contentType: "application/x-pem-file; charset=US-ASCII",
+    },
+    jsonPackage: {
+      status: 200,
+      noStore: true,
+      body: jsonFix.restEnvelope,
+    },
+    csvPackage: {
+      status: 200,
+      noStore: true,
+      text: `${MAINTENANCE_HANDOFF_CSV_HEADER}\r\n`,
+      contentType: "text/csv; charset=UTF-8",
+    },
+    qrPackage: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...qrFix.restEnvelope,
+        qrFrames,
+        qrTransport: qrFrames.join("\n"),
+        qrMeta: {
+          prefix: MAINTENANCE_HANDOFF_QR_PREFIX,
+          frameCount: qrFrames.length,
+          msgId: decodedQrMeta.msgId,
+          compressedBytes: decodedQrMeta.compressedBytes,
+        },
+      },
+    },
+    unauthPostImportReceiptStatus: 401,
+    unauthGetPublicKeyStatus: 401,
+    unauthGetPackageStatus: 401,
+    viewerChecksExecuted: true,
+    viewerPostImportReceiptStatus: 403,
+    receiptId,
+    dryRunImport: {
+      status: 200,
+      noStore: true,
+      body: {
+        schema: SERVICE_RECEIPT_SCHEMA,
+        version: 1,
+        receiptId,
+        sourceSystem: "NMT-REGRESSION",
+        handoffId: jsonFix.payload.handoffId,
+        dryRun: true,
+        alreadyImported: false,
+        entryCount: 1,
+        appliedEntries: 0,
+        annotationsCreated: 0,
+        indicatorsUpdated: 0,
+        unmatchedEntries: 0,
+        wouldApplyEntries: 0,
+        wouldAnnotateOnlyEntries: 1,
+        results: [
+          {
+            index: 0,
+            status: "WILL_ANNOTATE_ONLY",
+            resolutionAction: "ANNOTATION_ONLY",
+            annotationId: null,
+          },
+        ],
+      },
+    },
+    realImport: {
+      status: 200,
+      noStore: true,
+      body: {
+        schema: SERVICE_RECEIPT_SCHEMA,
+        version: 1,
+        receiptId,
+        sourceSystem: "NMT-REGRESSION",
+        handoffId: jsonFix.payload.handoffId,
+        dryRun: false,
+        alreadyImported: false,
+        entryCount: 1,
+        appliedEntries: 1,
+        annotationsCreated: 1,
+        indicatorsUpdated: 0,
+        unmatchedEntries: 0,
+        results: [
+          {
+            index: 0,
+            status: "ANNOTATED_ONLY",
+            resolutionAction: "ANNOTATION_ONLY",
+            annotationId: "ann-canary-uuid-001",
+          },
+        ],
+      },
+    },
+    replayImport: {
+      status: 200,
+      noStore: true,
+      body: {
+        schema: SERVICE_RECEIPT_SCHEMA,
+        version: 1,
+        receiptId,
+        dryRun: false,
+        alreadyImported: true,
+        appliedEntries: 0,
+        annotationsCreated: 0,
+        indicatorsUpdated: 0,
+        unmatchedEntries: 0,
+        originalImport: {
+          receiptId,
+          appliedEntries: 1,
+          annotationsCreated: 1,
+          indicatorsUpdated: 0,
+        },
+        results: [],
+      },
+    },
+    ui: {
+      openBtnVisible: true,
+      dialogVisible: true,
+      signedChipVisible: true,
+      qrImageVisible: true,
+      dialogClosed: true,
+      newPageErrors: 0,
+    },
+  };
+
+  const pass = assessMaintenanceHandoffRoundTrip(happyObs);
+  assert.equal(pass.passed, true, `unexpected failures: ${pass.failures.join("; ")}`);
+  assert.equal(pass.publicKeyOk, true);
+  assert.equal(pass.packagesOk, true);
+  assert.equal(pass.qrParityOk, true);
+  assert.equal(pass.rbacOk, true);
+  assert.equal(pass.dryRunOk, true);
+  assert.equal(pass.realImportOk, true);
+  assert.equal(pass.replayOk, true);
+  assert.equal(pass.uiOk, true);
+  assert.equal(pass.keyId, jsonFix.keyId);
+  assert.equal(pass.qrFrameCount, qrFrames.length);
+  assert.equal(pass.createdAnnotationId, "ann-canary-uuid-001");
+
+  // Also passes with WILL_APPLY dryRun status and skipped viewer checks (e.g. OIDC-only host)
+  const willApplyPass = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    viewerChecksExecuted: false,
+    dryRunImport: {
+      ...happyObs.dryRunImport,
+      body: {
+        ...happyObs.dryRunImport.body,
+        wouldApplyEntries: 1,
+        wouldAnnotateOnlyEntries: 0,
+        results: [{index: 0, status: "WILL_APPLY", resolutionAction: "RESOLVE", annotationId: null}],
+      },
+    },
+  });
+  assert.equal(willApplyPass.passed, true);
+
+  // Fails when PEM endpoint key does not match publicKey JSON
+  const otherKey = createSignedHandoffFixture("mh-other-key");
+  const badPem = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    publicKeyPem: {...happyObs.publicKeyPem, text: otherKey.publicKeyPem},
+  });
+  assert.equal(badPem.passed, false);
+  assert.equal(badPem.publicKeyOk, false);
+
+  // Fails when QR frames encode a different envelope than the REST QR response (parity violation)
+  const mismatchedQrFrames = encodeHandoffQrFrames(jsonFix.wireEnvelope);
+  const badParity = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    qrPackage: {
+      ...happyObs.qrPackage,
+      body: {...happyObs.qrPackage.body, qrFrames: mismatchedQrFrames},
+    },
+  });
+  assert.equal(badParity.passed, false);
+  assert.equal(badParity.qrParityOk, false);
+  assert.ok(badParity.failures.some((f) => f.includes("parity") || f.includes("msgId")));
+
+  // Fails when RBAC allows unauthenticated or viewer POST /handoff/import-receipt
+  const badRbac = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    unauthPostImportReceiptStatus: 200,
+    viewerPostImportReceiptStatus: 200,
+  });
+  assert.equal(badRbac.passed, false);
+  assert.equal(badRbac.rbacOk, false);
+  assert.ok(badRbac.failures.some((f) => f.includes("unauth POST")));
+  assert.ok(badRbac.failures.some((f) => f.includes("viewer POST")));
+
+  // Fails when dryRun mutates state
+  const badDryRun = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    dryRunImport: {
+      ...happyObs.dryRunImport,
+      body: {...happyObs.dryRunImport.body, appliedEntries: 1, annotationsCreated: 1},
+    },
+  });
+  assert.equal(badDryRun.passed, false);
+  assert.equal(badDryRun.dryRunOk, false);
+
+  // Fails when non-destructive ANNOTATION_ONLY canary mutates an active indicator
+  const badRealImport = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    realImport: {
+      ...happyObs.realImport,
+      body: {...happyObs.realImport.body, indicatorsUpdated: 1},
+    },
+  });
+  assert.equal(badRealImport.passed, false);
+  assert.equal(badRealImport.realImportOk, false);
+  assert.ok(badRealImport.failures.some((f) => f.includes("indicatorsUpdated")));
+
+  // Fails when idempotent replay re-applies entries
+  const badReplay = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    replayImport: {
+      ...happyObs.replayImport,
+      body: {...happyObs.replayImport.body, alreadyImported: false, appliedEntries: 1},
+    },
+  });
+  assert.equal(badReplay.passed, false);
+  assert.equal(badReplay.replayOk, false);
+
+  // Fails when UI button/dialog fails to open or close cleanly
+  const badUi = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    ui: {openBtnVisible: true, dialogVisible: true, signedChipVisible: false, dialogClosed: false, newPageErrors: 1},
+  });
+  assert.equal(badUi.passed, false);
+  assert.equal(badUi.uiOk, false);
+  assert.ok(badUi.failures.some((f) => f.includes("handoff-signed-chip")));
+  assert.ok(badUi.failures.some((f) => f.includes("did not close")));
+
+  // Fails on malformed CSV header, wrong signing key, viewer 401 instead of 403, missing annotationId, and missing no-store
+  const badCsvAndKey = assessMaintenanceHandoffRoundTrip({
+    ...happyObs,
+    csvPackage: {...happyObs.csvPackage, text: "wrong,header\r\n"},
+    jsonPackage: {...happyObs.jsonPackage, body: otherKey.restEnvelope, noStore: false},
+    viewerPostImportReceiptStatus: 401,
+    realImport: {
+      ...happyObs.realImport,
+      body: {
+        ...happyObs.realImport.body,
+        results: [{index: 0, status: "ANNOTATED_ONLY", resolutionAction: "ANNOTATION_ONLY", annotationId: null}],
+      },
+    },
+  });
+  assert.equal(badCsvAndKey.passed, false);
+  assert.equal(badCsvAndKey.packagesOk, false);
+  assert.equal(badCsvAndKey.rbacOk, false);
+  assert.equal(badCsvAndKey.realImportOk, false);
+  assert.ok(badCsvAndKey.failures.some((f) => f.includes("CSV header mismatch")));
+  assert.ok(badCsvAndKey.failures.some((f) => f.includes("no-store")));
+  assert.ok(badCsvAndKey.failures.some((f) => f.includes("expected 403")));
+  assert.ok(badCsvAndKey.failures.some((f) => f.includes("annotationId missing")));
+});
+
+test("decodeHandoffQrFrames and decodeServiceReceiptQrFrames interoperate with Java-generated v4.1.1 golden QR vectors", () => {
+  const goldenHandoffQrFrames = [
+    "OSCAR-MH:1:1/6/BCC73942:NCF6-L5MRVVKZ+2B.219LD00$.63-CJHGNV0978G:5UN1C24.YK38D%GBEEV70A5/1$SF/MP1+FZV51CLCYO7%VDUS95HIJBWVTIPS:YO7 4J%EIW966J:ZTBYDLX9337D5T.72DMRRVN.KV8OSSEF-3JK8T$XM8YP1D48FR84Q8$94CQR+43YQ*1FJ+U*6FJ174QIECN4.1S26CPS/*7VU7KY506QK%GGIOI4GG%5%YSR7R 85Z9BV76L2AA6M:OI+-CV.L.J8D$DIY9/Z8/TBL-KM*QGCHX*HB89.FC5-RO0INYBWC978K3G7TOKL.7AQDO8OIWTXOEE:BA1S1GSK4D2C7C4OJUTDY6KQEDF9L:P3%P%96OPJD04-ZM3-GH9N/YHR2S6BT3SE8BNU%QUNUXXHTOUX$OCEFAPAJ91LUKK92QT2BPP6B3O$2X51JJBTOTK.B/XO+-2MJHE7T$%40LRLGEQEO1QCUSAKM2C:BYEPK2UIUR0GM8A7.GD91R+WE.1B728V/SNKE:/KW6VMO2S26:72VQS2$1F2N 38%PFOX96L80LDNQ2A8LK4J9R7D+HWGR..LR-9NIHZ$K5WPBNQE3510Q$6S NBCSUTS1C1T48PAWQ:74OT5D3JWB3:J9%W1DME%%70YRAVA0B3U/L-6RB CQ6E.W5C6UFJD9-8BEUOLLY$EY9CD03P2AK 1OCIPWPTP4DPRMYVA5HI:D:2OC3TASKE8VEF065FJ6E0/U.74IB09:NH*O./2Y$MIQP:QEZ0QY4963JL9P7ICDTL65WE-Q$CHEWB32ELWVDYI63SE 6LBA-1LX95/BS/TSGK7**M:/2W$B0+EXQM .MYUF4 V%E3%UUYZL7*VP-SKRD12ARTPU7WZ3VAQEBRU",
+    "OSCAR-MH:1:2/6/BCC73942:FQD$L9*-B$8K2KM3BO5 C7FRBU4$NL6FL:DOUQ7SCD0843CGXHOFVSY 38.L8SC:SFAXD4CA2405BRHO46WMV9SBYQ8KS5:2: SF-3Q*T/YG13998J48I PEQ371:36Z34ONF9F63B2Y32XQH$9L9R3T7EYI/-5N082LNA.MJ3154SA$U%Z42.ND+6JOHH5D5V1Q4JHLHJSC9-IY 5.KQW:LB:NB12V3R:UT:AJ71MO4CGJJ$.EQ*C +2SRO5.UXAD3XJZ*H YF-4U%7I82P+N15NIY QD8PLVED5AWHSWPE2T50:DMXETLFAIJO*CHOS /K1*JKFGI5HP-B6Q3B8N-4MMLBGNF.XUR-L /8-1MKWP5 N :SVNI5M37JIQ$DRBMPHT4SB*EOCN9% 0Q+3YFUGT2NHR7+E7U7ZBB/*0XH1E3F*:99/RU*I5+4FNAS563*VXSS8PKB3DP%F+FKI-TA3AKRI*DA77EU-5A%3Y2WFK48B6* PL7VPLN XM0TH2%UNLGF7UY72-94+CKJR3* 66U8QH2ZG1T2D-CR:81IP8*JRIAJ.NTGYAP-KWJBNAN7DA3AEP9W-YV9G52G66 UZ+AP-QZ:K2%6KG9NNV%+0W86$93-PTFC3XFL JH.J59H4JYSPCR4DVOQ2K44IL8BQRA55$.F-Q608V2DOMOPF+RA1R-PT8RT*V5*/FCHQ E0+Q9SUMO0D-PUSD5426.8KRP53SQ3K1T8E:%F-M1$:S5RCR+0P.N VE5LMCHH+$3KYVN42LGIF82K-D1EDDNH7N84J56WKB$8ZATBT7BDS%G5E8RQTR%FL7UA9:8OQE.KBNJQ91VT8HK/J6$FHJ0AI0D51NV8XMDRAP$4P79NK:0L/2+S5CY9SJTT 1A-H/HF",
+    "OSCAR-MH:1:3/6/BCC73942:Z:739ITRPT2M0+R-6W1WN BE5PU76BRAB2:6F3GVSN$%L+61YJMWMP1RT8M2G%4M-E1EQ90JGI5C207UA/-IW.QVKOKFE ZBUAV3TII$Q2QUWCH75GBAO.0MRZS SN.P3GCH$96TL7S3N:TCBED47EPF1+N4SFBV5CLYP72IHA1EP7/3FKBCNIL17EB.R527E49SHKEZA751-SN2Q3.%44:9WD79EW6VH7NC79O282T8RRKDK7KIAM32L9-0-SMA7MD:E7PE 2T8YE/EM69R%WTH.U W3SCJJTB-86J*GVY14:2D/4RM2.P73+7SAFJ0GE-0GRND5NPJQ:I7K5TZJ6.SP9 7JD7T+URXNVT6UULFI58IGCDTB-HB-3M8R-CR2I9ZC7+Z6L/V$ONKMMY.NXRF%E3*:VE4NANE-2RBUA%2UXJBX2PT6NJ/RQPPB$9AUN*LT*FOW%6S L:$7T2A1$KZGUOAL/F3%ALMT7H1FAI7JYIATDNGQTRBRVN2ED42H01PZKJH-GLIOJ/QEGS .B5PH*:H-+SKYL.Q9K UJHMLDRT4I48WFBB*/7OIMN:M%:C5YV4.O.DQ7HM8QG0BO- 0NUAAKM3+EEHOHF7::0KEBXGJ96N: JXMJ9D3V7WXV2VST/IM$EGARTY 8FFD81KV3R2KOCOSIJ4DQOA0FXA15/V3P2J14UIFL.L%J1* 6U%H5+OQUUBMA9.GA MU6CECOJ-UCCP:NG7Y3MRSA9R STA+3S%H**Q+ME+/Q3AS4QRZX0.8RM2I0QQC9UEMU:+3OUBXIKVZGNBLQ QC5W8K7GK2LX7L5HFJO8WFKSSLPRFILJ 5HS23MB51C6LS+SHEURE6U:WB-XNZTCMEI5BAAAUOI9AP19901K47RG+UUYHE",
+    "OSCAR-MH:1:4/6/BCC73942:H8W/*85E2J.8EFAYLN%CEDY5Z31 GOIU3VH9+IVUG0X3C-DH%IIXJB6TLQUQ2 O3LI4.6JL4JQ2DR4%V1S%6TL5YQJG$SC5B+HSQ%Q53AV4B *3OFVQDCWVUAY8GLJ2U3P2DAXV:CDONOG3L4AUMU7QYGKUHU$M8JBS5M7ID44E.IOK%UAP5BW3DR4/YG:5AV Q+D6HNPIQIWZNPXLM.7RFL CDQ7AC%EG/E$KBR1DSNVFAF.FC/SFLGQXCQJA5C%V84WAZUG+FQYN 6U*81V.88RJZ1H2FU2LR-QVQ0G6UN2DRAUE7QE.547SUU/4W5G3A2N8G326*ZPK:F1ZES/VZCWR1TRSE9OJW67/NVA9KRRL*-8NQI-6K0XR2C2U EZETO+MK$1-2M-LTS9RA-CLPDWFAHWU*ES::N9-MK D5OA$6GR.55+SDEGJJVZ+T4HD 1GOVOAS0PO5WDWE2CQUD+I6.14V6QK1GO1KGQJHA353U+YRHSL:PD1XL2I9 2MW/3$SKZZUQFUUW1*+B$IV3AR8$UW6BWDW%NCCLUY 3.+13ITL14:93.606CEM67N49IUU*PEC*I2ZG71DPMF57LC4VH*V.+UQ5KKHLHKV.+M+DM4JU9WNN4Q *O5MNXX42V5MFVL9HX PE9FX7FOBDWW3IG1NCO:UUWA3RBPS-1PFLC3DH*50XPL%UUNJGVHA2RDZNN-7K:NJ$OKI96J71J6U:K-6OE2O% 7NZUHEGDFSKEDZ8FZCTYW8IYFZZE%WTQ$NSH5PO2%8RAOU*TS.-0911MZ0+EVF2H7HHDK6L7H5YR+.5HG8205*U0SOD /1ZHKORUPHUD4BY$HONS8Q82AC6OG6WPS R.:7Z3V-DTT 1H6F/LVN/B3EVYZKR7F6 6",
+    "OSCAR-MH:1:5/6/BCC73942:D5LZEF/ FFPI%IQTESYEFZQQDRTS:CT0WNR0 ME3$8UH31DKECU0IVB LBBWCCTHQBCHBZ0OM7QF:0AZ6.LSFAU7EIW4A6GWT$FIF4/M76E6D ONNRL2Q2ECY6N3-F L18NUTPD2NML513MFF3FL*RENC31QN2J8K8*SF37EYTSQPUN6PY:T3XF504HK65DF/I51V63X878SVSMK%J0FSH$N/5SNUUH4IW J9/JC2SRBGY6VP1GPNI%6K 1QVN7ZXNUROWIAUL3$P9MMID:B-*BG1FPO50$77W2 SNLWVM.DN:F -EN9UL+Q0FUOQJDTE4*FQYBMQDOGT56KRKUCVS2O1X6EM 6RO4-VK3XB6DE26D+NR:LBW537$C/ 5OWV+A97E6V:11:3A37V4V+.92-S9I39ATQ5HEU1F$I0-65*CE0FID4:-O*+SNH4V7I7LNK8D4R9GV3O33%G8RL2NHSUFCDLV.-T:9TN8I-:V1FA++NUI7$3W27PUX5-9VJW9%UFCFU .IPZ7ZHE+*PR:FJ*Q3Y68SHB5B 1E3Y3OJI%KVEZUTGV$Y4N+H6417%SWP92B51B15/8-Q14+T4660UMR1J0ZD1P4*IJ70E+II B27NUKQI%MKP:I-RU9LO98PM6E+9VEPMKLVSAT-+P/0W:JRC 641K:QQDT4JFNYRR1MFUO54CP6:A8R7.RJR83X0P*SCT*IX.6O8T7HUL.6XOBKDW BTM32NRI3GF3WF:UMDM77%O$T5ZPO155HH6%4J7D25D3KXR-YJL1TS6L9GH%W78ZL:8OZSNX%A4TH0VND/2T1K9DW7A5X7R2NA3XME/8*/7 7LY$FCNE/1U*9RPMH1OTP%76/QDXBW2LXWLLVV60WD-HF+R-ZN:EJORBC7L",
+    "OSCAR-MH:1:6/6/BCC73942:3.V5+5M159/C773S8S:OTG/KU0PO$8:YC$VVS5QB.SXA9GFV6FS6NMY.FE FV04*18V4W98VDH5B7HOAW2/1FEB33",
+  ];
+  const decodedHandoff = decodeHandoffQrFrames(goldenHandoffQrFrames);
+  assert.equal(decodedHandoff.msgId, "BCC73942");
+  assert.equal(decodedHandoff.frameCount, 6);
+  const verifiedHandoff = verifyHandoffEnvelopeEd25519(
+    decodedHandoff.envelope,
+    "rGgU1yYe8_KwhQN_DSdNTJkW8hugTubgFUyDx-B0wy8",
+  );
+  assert.equal(verifiedHandoff.valid, true);
+  assert.equal(verifiedHandoff.payload?.handoffId, "mh-20261204T120000Z-1c97f37c");
+
+  const goldenReceiptQrFrames = [
+    "OSCAR-SR:1:1/2/AF12C388:NCF/-KA3E.VRJ52T9OJ.IP53XJK.LBRGJAY5QOI-B1M 99AAEI7Y3PKJCD1NJ76.6F*E7BGJVOP4JBEV8TPVSXMGQV:-F ZLCFKAA8SAD1E7X-ASQE9NOU%KKJD3DGJMNG758TGDKAS24ZZ3BCQD$K1T3SB7R*OLLQ$329A3SPG.$G98SPKBOTGJ62W$L 86:-54.LX*1CFFJLCZNSCRQY.RBIT$CRNE2RIVO6LSNU-VBPVH.I9%8V7Q35*PYERQLT3ZKEPF*%H:K4XVK8GGIWISPI5UV8IV-.F+UI+.AYZOWUA4KE%JGDMK9/18VAUS21HDZAQM6G:.SEK8G+TVA58.6G+5M04V96WSQZGH6COQGP/OKP9U:+1$YG683.1C1RHTC5WEHU1B.T9:S0.LJ6VD5ATHUPC 75MKACTHQOT20Y$15SSSC5U%21 N.QED16Z/NX26NT9DOOIXD1JN$-OPL5W 88W9HT4QUS68J0:Q-SNPOAAXQG7M6GO .S$G57LAMEPTQ8XPNMUFA KWQFREGCSDQY9YYMEY2PI54%0I615C0TAH47RI7LFDD7E1WUBRLC$VI$33VRRS SGO9MU6Z162:6- 90FTKCP8SE4BC1ADAX0::FOAB35SDOL4TOLJ3Q75DRHNJF5DWZ L.V3 5HS1OCL7E+UO:3P6S5Z6$-IMQUV FTOR176WLQLGPWKP*IID+UHIC*.00Z9POJDX2%R9MQV-BDYXC1KENZKUUFE KXW5A/Q5JQ:IJRDOP950-R9 OJ7C86SIZ6RSD%GT$KT5UUAFM:R4/M9FQ9LF6PZF57HIW9GDBYZL.RHQ-I%P4%YS11T46GDZEHA29E6MFF0%74FD963%GVA KB C%VDD2J82TBAHH3HY*K5XPTYF",
+    "OSCAR-SR:1:2/2/AF12C388:FH80%U :RAZ8%K5VD1ZXCFKFKNGW%KS$K49NUAGWHP%G94F3:OUULRBP1497 YUH:VFUKXADXTOX6HZ4WULQF1OB048:3/60C1Q95",
+  ];
+  const decodedReceipt = decodeServiceReceiptQrFrames(goldenReceiptQrFrames);
+  assert.equal(decodedReceipt.msgId, "AF12C388");
+  assert.equal(decodedReceipt.frameCount, 2);
+  assert.equal(decodedReceipt.receipt.schema, SERVICE_RECEIPT_SCHEMA);
+  assert.equal(decodedReceipt.receipt.receiptId, "nmt-rcpt-20261204-example-001");
+  assert.equal((decodedReceipt.receipt.entries as unknown[]).length, 3);
 });

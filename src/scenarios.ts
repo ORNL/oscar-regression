@@ -98,11 +98,14 @@ import {
   assessDiagnosticsGreekLocalizationUi,
   assessDiskCapacityForecastGuard,
   assessIndicatorLifecycleTransitions,
+  assessMaintenanceHandoffRoundTrip,
   assessMaintenancePopoverRouting,
   assessSubsystemDiagnosticsRbac,
   assessZeroInteractiveDuckDbOpens,
   buildAdversarialPrivacyAnnotation,
+  buildNonDestructiveCanaryServiceReceipt,
   DIAGNOSTICS_ENDPOINTS,
+  encodeServiceReceiptQrFrames,
   expectedBackfillUiTestId,
   extractBackfillStatus,
   extractDuckDbOpenCounter,
@@ -127,6 +130,7 @@ import {
   type InteractiveUiRequestRecord,
   type JsonHttpObservation,
   type MaintenancePopoverItem,
+  type TextHttpObservation,
 } from "./subsystem-diagnostics.js";
 import {
   archiveScratchRestartIsSafe,
@@ -4153,6 +4157,8 @@ export class RegressionScenarios {
       let adversarialSentinels: string[] = [];
       let adminPreviewPayload: unknown = null;
       let adminPreviewNoStore = false;
+      let viewerHandoffRbacExecuted = false;
+      let viewerPostHandoffImportStatus: number | undefined;
 
       await this.check({
         scenario: "subsystem-diagnostics",
@@ -4268,6 +4274,24 @@ export class RegressionScenarios {
               });
               viewerPostAcknowledgeBatchStatus = batchRes.status();
               await batchRes.dispose();
+
+              const handoffImportRes = await ctx.request.post(
+                this.viewerUrl(DIAGNOSTICS_ENDPOINTS.handoffImportReceipt),
+                {
+                  headers: csrfHeaders,
+                  data: {
+                    dryRun: true,
+                    receipt: buildNonDestructiveCanaryServiceReceipt({
+                      receiptId: `reg-rbac-${shortId}`,
+                      targetUid: resolvedLaneUid,
+                      targetLabel: this.config.testLaneLabel,
+                    }),
+                  },
+                },
+              );
+              viewerPostHandoffImportStatus = handoffImportRes.status();
+              viewerHandoffRbacExecuted = true;
+              await handoffImportRes.dispose();
             });
           }
 
@@ -5288,6 +5312,186 @@ export class RegressionScenarios {
         return {
           passed: forecastGuard.passed,
           observed: forecastGuard.summary,
+        };
+      });
+
+      // 12. NMT Maintenance Handoff & Closed-Loop Service Receipt E2E (v4.1.1)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify NMT Maintenance Handoff Ed25519 public-key/JSON/CSV/QR export, QR decode parity, RBAC, non-destructive ANNOTATION_ONLY receipt dryRun/commit/replay, and /health?tab=issues dialog",
+        target: `${DIAGNOSTICS_ENDPOINTS.handoffPublicKey}, ${DIAGNOSTICS_ENDPOINTS.handoffPackage}, ${DIAGNOSTICS_ENDPOINTS.handoffImportReceipt}, and /health?tab=issues`,
+        expected: "public-key JSON+PEM match; JSON/CSV/QR packages verify under Ed25519 with exact OSCAR-MH:1: QR decode parity; unauthenticated (401) and viewer (403) POST /handoff/import-receipt are rejected; dryRun previews WILL_ANNOTATE_ONLY with 0 mutations; OSCAR-SR:1: QR commit applies ANNOTATION_ONLY with indicatorsUpdated=0; replay returns alreadyImported=true and appliedEntries=0; open-maintenance-handoff-btn opens and closes maintenance-handoff-dialog cleanly",
+      }, async () => {
+        const fetchJsonObs = async (path: string): Promise<JsonHttpObservation> => {
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const fetchTextObs = async (path: string, accept: string): Promise<TextHttpObservation> => {
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: accept},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const contentType = res.headers()["content-type"] ?? "";
+          const text = status === 200 ? await res.text().catch(() => "") : "";
+          await res.dispose();
+          return {status, noStore, text, contentType};
+        };
+
+        const postReceiptObs = async (payload: Record<string, unknown>): Promise<JsonHttpObservation> => {
+          const res = await page.context().request.post(
+            this.viewerUrl(DIAGNOSTICS_ENDPOINTS.handoffImportReceipt),
+            {headers: csrfHeaders, data: payload},
+          );
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const publicKeyJson = await fetchJsonObs(DIAGNOSTICS_ENDPOINTS.handoffPublicKey);
+        const requireHandoff = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 1);
+        if (publicKeyJson.status === 404 && !requireHandoff) {
+          return {
+            passed: true,
+            observed: `pre-4.1.1 release (${this.config.storageExpectedRelease}) does not expose ${DIAGNOSTICS_ENDPOINTS.handoffPublicKey}; check not applicable`,
+          };
+        }
+
+        const [publicKeyPem, jsonPackage, csvPackage, qrPackage] = await Promise.all([
+          fetchTextObs(`${DIAGNOSTICS_ENDPOINTS.handoffPublicKey}?format=pem`, "application/x-pem-file, text/plain"),
+          fetchJsonObs(`${DIAGNOSTICS_ENDPOINTS.handoffPackage}?format=json`),
+          fetchTextObs(`${DIAGNOSTICS_ENDPOINTS.handoffPackage}?format=csv&download=false`, "text/csv"),
+          fetchJsonObs(`${DIAGNOSTICS_ENDPOINTS.handoffPackage}?format=qr`),
+        ]);
+
+        const jsonPayloadObj = jsonPackage.body && typeof jsonPackage.body === "object" && !Array.isArray(jsonPackage.body)
+          ? (jsonPackage.body as {payload?: {handoffId?: unknown}}).payload
+          : null;
+        const correlatedHandoffId = typeof jsonPayloadObj?.handoffId === "string" && jsonPayloadObj.handoffId.trim().length > 0
+          ? jsonPayloadObj.handoffId.trim()
+          : null;
+
+        const receiptId = `reg-receipt-${Date.now()}-${randomUUID().slice(0, 8)}`;
+        const canaryReceipt = buildNonDestructiveCanaryServiceReceipt({
+          receiptId,
+          handoffId: correlatedHandoffId,
+          targetUid: resolvedLaneUid,
+          targetLabel: this.config.testLaneLabel,
+        });
+        const receiptQrFrames = encodeServiceReceiptQrFrames(canaryReceipt);
+
+        const [unauthPubKey, unauthPkg, unauthImport] = await Promise.all([
+          this.browser.unauthenticatedOscarGet(DIAGNOSTICS_ENDPOINTS.handoffPublicKey),
+          this.browser.unauthenticatedOscarGet(`${DIAGNOSTICS_ENDPOINTS.handoffPackage}?format=json`),
+          this.browser.unauthenticatedOscarPost(
+            DIAGNOSTICS_ENDPOINTS.handoffImportReceipt,
+            {dryRun: true, receipt: canaryReceipt},
+          ),
+        ]);
+
+        const dryRunImport = await postReceiptObs({dryRun: true, receipt: canaryReceipt});
+        const realImport = await postReceiptObs({dryRun: false, qrFrames: receiptQrFrames});
+        const replayImport = await postReceiptObs({dryRun: false, receipt: canaryReceipt});
+
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        await this.goto(page, "/health?tab=issues");
+        await page.getByTestId("diagnostics-console")
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .catch(() => undefined);
+
+        const openBtn = page.getByTestId("open-maintenance-handoff-btn");
+        const openBtnVisible = await openBtn
+          .waitFor({state: "visible", timeout: 10_000})
+          .then(() => true)
+          .catch(() => false);
+        let dialogVisible = false;
+        let signedChipVisible = false;
+        let qrImageVisible = false;
+        let dialogClosed = false;
+
+        if (openBtnVisible) {
+          const dialog = page.getByTestId("maintenance-handoff-dialog");
+          try {
+            await openBtn.click();
+            dialogVisible = await dialog
+              .waitFor({state: "visible", timeout: 10_000})
+              .then(() => true)
+              .catch(() => false);
+            if (dialogVisible) {
+              signedChipVisible = await dialog.getByTestId("handoff-signed-chip")
+                .waitFor({state: "visible", timeout: 15_000})
+                .then(() => true)
+                .catch(() => false);
+              qrImageVisible = await dialog.getByTestId("handoff-qr-image")
+                .waitFor({state: "visible", timeout: 15_000})
+                .then(() => true)
+                .catch(() => false);
+            }
+          } finally {
+            const closeBtn = dialog.getByTestId("handoff-close-btn");
+            if (await closeBtn.isVisible().catch(() => false)) {
+              await closeBtn.click().catch(() => undefined);
+            } else {
+              await page.keyboard.press("Escape").catch(() => undefined);
+            }
+            dialogClosed = await dialog
+              .waitFor({state: "hidden", timeout: 5_000})
+              .then(() => true)
+              .catch(() => false);
+          }
+        }
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+
+        const assessment = assessMaintenanceHandoffRoundTrip({
+          publicKeyJson,
+          publicKeyPem,
+          jsonPackage,
+          csvPackage,
+          qrPackage,
+          unauthPostImportReceiptStatus: unauthImport.status,
+          unauthGetPublicKeyStatus: unauthPubKey.status,
+          unauthGetPackageStatus: unauthPkg.status,
+          viewerChecksExecuted: viewerHandoffRbacExecuted,
+          ...(viewerPostHandoffImportStatus !== undefined
+            ? {viewerPostImportReceiptStatus: viewerPostHandoffImportStatus}
+            : {}),
+          receiptId,
+          dryRunImport,
+          realImport,
+          replayImport,
+          ui: {
+            openBtnVisible,
+            dialogVisible,
+            signedChipVisible,
+            qrImageVisible,
+            dialogClosed,
+            newPageErrors: afterPageErrors - beforePageErrors,
+          },
+        });
+
+        if (assessment.createdAnnotationId) {
+          createdAnnotationIds.push(assessment.createdAnnotationId);
+        }
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-nmt-handoff");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
         };
       });
     } finally {

@@ -1,9 +1,13 @@
 /**
- * Pure validation oracles and contract helpers for OSCAR v4.1.0 Predictive
+ * Pure validation oracles and contract helpers for OSCAR v4.1.0+ Predictive
  * Subsystem Health ("Long-Term Status of Health") diagnostics, RBAC,
- * privacy-preserving fleet reliability export redaction, and zero interactive
- * DuckDB open checks.
+ * privacy-preserving fleet reliability export redaction, zero interactive
+ * DuckDB open checks, and v4.1.1 NMT Maintenance Handoff & Closed-Loop Service
+ * Receipt Ed25519/Base45/QR contracts.
  */
+
+import {createHash, createPublicKey, timingSafeEqual, verify as cryptoVerify} from "node:crypto";
+import {constants as zlibConstants, deflateSync, inflateSync} from "node:zlib";
 
 export const REQUIRED_DIAGNOSTIC_ADVISOR_IDS = [
   "rapiscan-rpm",
@@ -84,6 +88,9 @@ export const DIAGNOSTICS_ENDPOINTS = {
   fleetExportPreview: "/sensorhub/oscar/diagnostics/fleet-export/preview",
   fleetExportDownload: "/sensorhub/oscar/diagnostics/fleet-export/download",
   backfill: "/sensorhub/oscar/diagnostics/backfill",
+  handoffPublicKey: "/sensorhub/oscar/diagnostics/handoff/public-key",
+  handoffPackage: "/sensorhub/oscar/diagnostics/handoff/package",
+  handoffImportReceipt: "/sensorhub/oscar/diagnostics/handoff/import-receipt",
 } as const;
 
 /**
@@ -2088,5 +2095,1169 @@ export function assessDiskCapacityForecastGuard(input: {
     projectedDaysTo85PctDisk,
     violations,
     summary,
+  };
+}
+
+// ============================================================================
+// 5. NMT Maintenance Handoff & Closed-Loop Service Receipt (v4.1.1)
+// ============================================================================
+
+export const MAINTENANCE_HANDOFF_SCHEMA = "org.oscar.maintenance-handoff" as const;
+export const SERVICE_RECEIPT_SCHEMA = "org.oscar.service-receipt" as const;
+export const MAINTENANCE_HANDOFF_VERSION = 1 as const;
+export const MAINTENANCE_HANDOFF_PAYLOAD_ENCODING = "utf8-json-base64url" as const;
+export const MAINTENANCE_HANDOFF_QR_PREFIX = "OSCAR-MH:1:" as const;
+export const SERVICE_RECEIPT_QR_PREFIX = "OSCAR-SR:1:" as const;
+export const BASE45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" as const;
+export const MAX_HANDOFF_QR_FRAMES = 32;
+export const MAX_HANDOFF_QR_CHUNK_CHARS = 900;
+export const MAX_HANDOFF_QR_COMPRESSED_BYTES = 32_768;
+export const MAX_HANDOFF_QR_DECOMPRESSED_BYTES = 262_144;
+
+export const MAINTENANCE_HANDOFF_CSV_HEADER = [
+  "handoffId",
+  "generatedAt",
+  "deploymentName",
+  "oscarVersion",
+  "targetUid",
+  "targetLabel",
+  "domain",
+  "subsystemType",
+  "equipmentFamily",
+  "dtcCode",
+  "severity",
+  "state",
+  "observedText",
+  "possibleCauses",
+  "recommendedChecks",
+  "firstSeenAt",
+  "lastSeenAt",
+  "ackAction",
+  "ackAuthor",
+  "ackNote",
+].join(",");
+
+// RFC 8410 Ed25519 X.509 SubjectPublicKeyInfo (SPKI) 12-byte DER header
+const ED25519_SPKI_DER_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const HEX64_LOWER_PATTERN = /^[0-9a-f]{64}$/;
+const HEX_KEY_ID_PATTERN = /^[0-9a-f]{8,64}$/;
+const BASE64URL_UNPADDED_PATTERN = /^[A-Za-z0-9_-]+$/;
+const QR_MSG_ID_PATTERN = /^[0-9A-F]{8}$/;
+const POSITIVE_INT_STR_PATTERN = /^[1-9]\d*$/;
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {fatal: true});
+
+const BASE45_DECODE_TABLE = new Int16Array(128).fill(-1);
+for (let i = 0; i < BASE45_ALPHABET.length; i++) {
+  BASE45_DECODE_TABLE[BASE45_ALPHABET.charCodeAt(i)] = i;
+}
+
+function sha256HexLower(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function constantTimeHexEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  const leftBuf = Buffer.from(left, "utf8");
+  const rightBuf = Buffer.from(right, "utf8");
+  return leftBuf.length === rightBuf.length && timingSafeEqual(leftBuf, rightBuf);
+}
+
+function decodeBase64UrlStrict(value: unknown, label: string): Buffer {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 === 1 || !BASE64URL_UNPADDED_PATTERN.test(value)) {
+    throw new Error(`${label} must be a valid unpadded base64url string`);
+  }
+  const decoded = Buffer.from(value, "base64url");
+  if (decoded.toString("base64url") !== value) {
+    throw new Error(`${label} has non-canonical base64url encoding`);
+  }
+  return decoded;
+}
+
+function buildEd25519SpkiDer(rawPub32: Uint8Array): Buffer {
+  if (rawPub32.length !== 32) {
+    throw new Error(`Ed25519 raw public key must be 32 bytes (got ${rawPub32.length})`);
+  }
+  return Buffer.concat([ED25519_SPKI_DER_PREFIX, Buffer.from(rawPub32.buffer, rawPub32.byteOffset, rawPub32.byteLength)]);
+}
+
+function jsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (!jsonValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftRec = left as JsonRecord;
+  const rightRec = right as JsonRecord;
+  const leftKeys = Object.keys(leftRec);
+  const rightKeys = Object.keys(rightRec);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!(key in rightRec)) return false;
+    if (!jsonValuesEqual(leftRec[key], rightRec[key])) return false;
+  }
+  return true;
+}
+
+/** Encode arbitrary bytes using RFC 9285 Base45 (100% QR Code Alphanumeric mode safe). */
+export function base45Encode(bytes: Uint8Array): string {
+  let output = "";
+  for (let i = 0; i < bytes.length; i += 2) {
+    const b0 = bytes[i]!;
+    if (i + 1 < bytes.length) {
+      const b1 = bytes[i + 1]!;
+      const x = (b0 << 8) | b1;
+      const c = x % 45;
+      const d = Math.floor(x / 45) % 45;
+      const e = Math.floor(x / 2025);
+      output += BASE45_ALPHABET.charAt(c) + BASE45_ALPHABET.charAt(d) + BASE45_ALPHABET.charAt(e);
+    } else {
+      const c = b0 % 45;
+      const d = Math.floor(b0 / 45);
+      output += BASE45_ALPHABET.charAt(c) + BASE45_ALPHABET.charAt(d);
+    }
+  }
+  return output;
+}
+
+/**
+ * Strictly decode an RFC 9285 Base45 string into bytes.
+ * Never trims spaces, because SPACE (0x20) is a valid Base45 alphabet character (value 36).
+ */
+export function base45Decode(
+  encoded: string,
+  maxOutputBytes = MAX_HANDOFF_QR_COMPRESSED_BYTES,
+): Uint8Array {
+  if (typeof encoded !== "string") {
+    throw new TypeError("Base45 input must be a string");
+  }
+  if (encoded.length === 0) return new Uint8Array(0);
+  if (encoded.length % 3 === 1) {
+    throw new Error(`Invalid Base45 length (${encoded.length}; length % 3 === 1)`);
+  }
+  const expectedBytes = Math.floor(encoded.length / 3) * 2 + (encoded.length % 3 === 2 ? 1 : 0);
+  if (expectedBytes > maxOutputBytes) {
+    throw new Error(`Decoded Base45 payload (${expectedBytes} bytes) exceeds limit (${maxOutputBytes} bytes)`);
+  }
+
+  const out = new Uint8Array(expectedBytes);
+  let outIdx = 0;
+  for (let i = 0; i < encoded.length;) {
+    const remaining = encoded.length - i;
+    const c0 = encoded.charCodeAt(i);
+    const c1 = encoded.charCodeAt(i + 1);
+    const v0 = c0 < 128 ? (BASE45_DECODE_TABLE[c0] ?? -1) : -1;
+    const v1 = c1 < 128 ? (BASE45_DECODE_TABLE[c1] ?? -1) : -1;
+    if (v0 < 0 || v1 < 0) {
+      throw new Error(`Invalid Base45 character at offset ${v0 < 0 ? i : i + 1}`);
+    }
+    if (remaining >= 3) {
+      const c2 = encoded.charCodeAt(i + 2);
+      const v2 = c2 < 128 ? (BASE45_DECODE_TABLE[c2] ?? -1) : -1;
+      if (v2 < 0) {
+        throw new Error(`Invalid Base45 character at offset ${i + 2}`);
+      }
+      const val = v0 + v1 * 45 + v2 * 2025;
+      if (val > 0xffff) {
+        throw new Error(`Base45 triplet overflows uint16 at offset ${i}`);
+      }
+      out[outIdx++] = (val >> 8) & 0xff;
+      out[outIdx++] = val & 0xff;
+      i += 3;
+    } else {
+      const val = v0 + v1 * 45;
+      if (val > 0xff) {
+        throw new Error(`Base45 pair overflows uint8 at offset ${i}`);
+      }
+      out[outIdx++] = val & 0xff;
+      i += 2;
+    }
+  }
+  return out;
+}
+
+/** Compute the lowercase 64-hex SHA-256 fingerprint of a 44-byte X.509 SPKI DER Ed25519 public key. */
+export function computeEd25519SpkiFingerprintSha256(publicKeyB64: string): string {
+  const rawPub32 = decodeBase64UrlStrict(publicKeyB64, "publicKeyB64");
+  const spkiDer = buildEd25519SpkiDer(rawPub32);
+  return sha256HexLower(spkiDer);
+}
+
+/** Extract the unpadded base64url 32-byte raw Ed25519 public key from an X.509 SPKI PEM block. */
+export function extractRawEd25519PublicKeyFromPem(pem: string): string {
+  if (typeof pem !== "string" || !pem.includes("-----BEGIN PUBLIC KEY-----")) {
+    throw new Error("Expected an X.509 SPKI PEM public key");
+  }
+  const matches = [...pem.matchAll(/-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----/g)];
+  if (matches.length !== 1) {
+    throw new Error(`Expected exactly 1 SPKI PEM block (found ${matches.length})`);
+  }
+  const b64Body = (matches[0]?.[1] ?? "").replace(/\s+/g, "");
+  const der = Buffer.from(b64Body, "base64");
+  if (der.length !== 44 || !der.subarray(0, 12).equals(ED25519_SPKI_DER_PREFIX)) {
+    throw new Error("SPKI PEM is not a valid 44-byte Ed25519 X.509 SubjectPublicKeyInfo key");
+  }
+  return der.subarray(12).toString("base64url");
+}
+
+export interface HandoffEnvelopeVerificationResult extends ContractValidationResult {
+  keyId: string | null;
+  keyFingerprintSha256: string | null;
+  publicKeyB64: string | null;
+  payloadSha256: string | null;
+  payload: Record<string, unknown> | null;
+}
+
+function failedEnvelopeVerification(reason: string): HandoffEnvelopeVerificationResult {
+  return {
+    valid: false,
+    reason,
+    keyId: null,
+    keyFingerprintSha256: null,
+    publicKeyB64: null,
+    payloadSha256: null,
+    payload: null,
+  };
+}
+
+/**
+ * Cryptographically verify an `org.oscar.maintenance-handoff` v1 Ed25519 envelope using Node
+ * built-in `node:crypto`:
+ * - `schema === "org.oscar.maintenance-handoff"`, `version === 1`, `payloadEncoding === "utf8-json-base64url"`
+ * - `payloadSha256 === sha256(base64urlDecode(payloadB64))`
+ * - 44-byte X.509 SPKI DER SHA-256 matches `signature.keyFingerprintSha256` & `signature.keyId` prefix
+ * - Optional pinned `expectedPublicKeyB64` constant-time match
+ * - `crypto.verify(null, payloadBytes, spkiKeyObj, sigBytes) === true`
+ * - Embedded human-readable `payload` (when present) matches decoded `payloadB64` structurally
+ */
+export function verifyHandoffEnvelopeEd25519(
+  envelope: unknown,
+  expectedPublicKeyB64?: string | null,
+): HandoffEnvelopeVerificationResult {
+  if (!isRecord(envelope)) {
+    return failedEnvelopeVerification("handoff envelope must be a JSON object");
+  }
+  if (envelope.schema !== MAINTENANCE_HANDOFF_SCHEMA) {
+    return failedEnvelopeVerification(
+      `unexpected envelope schema: ${String(envelope.schema)} (expected ${MAINTENANCE_HANDOFF_SCHEMA})`,
+    );
+  }
+  if (envelope.version !== MAINTENANCE_HANDOFF_VERSION) {
+    return failedEnvelopeVerification(
+      `unexpected envelope version: ${String(envelope.version)} (expected ${MAINTENANCE_HANDOFF_VERSION})`,
+    );
+  }
+  if (envelope.payloadEncoding !== MAINTENANCE_HANDOFF_PAYLOAD_ENCODING) {
+    return failedEnvelopeVerification(
+      `unexpected payloadEncoding: ${String(envelope.payloadEncoding)} (expected ${MAINTENANCE_HANDOFF_PAYLOAD_ENCODING})`,
+    );
+  }
+  if (typeof envelope.payloadSha256 !== "string" || !HEX64_LOWER_PATTERN.test(envelope.payloadSha256)) {
+    return failedEnvelopeVerification("payloadSha256 must be a 64-character lowercase hex SHA-256 digest");
+  }
+
+  const sig = isRecord(envelope.signature) ? envelope.signature : null;
+  if (!sig) {
+    return failedEnvelopeVerification("envelope.signature object is required");
+  }
+  if (sig.algorithm !== "Ed25519") {
+    return failedEnvelopeVerification(`unsupported signature algorithm: ${String(sig.algorithm)}`);
+  }
+  if (typeof sig.keyFingerprintSha256 !== "string" || !HEX64_LOWER_PATTERN.test(sig.keyFingerprintSha256)) {
+    return failedEnvelopeVerification("signature.keyFingerprintSha256 must be a 64-character lowercase hex digest");
+  }
+  if (typeof sig.keyId !== "string" || !HEX_KEY_ID_PATTERN.test(sig.keyId)) {
+    return failedEnvelopeVerification("signature.keyId must be an 8..64 character lowercase hex prefix");
+  }
+
+  let payloadBytes: Buffer;
+  let rawPub32: Buffer;
+  let sigBytes: Buffer;
+  try {
+    payloadBytes = decodeBase64UrlStrict(envelope.payloadB64, "payloadB64");
+    rawPub32 = decodeBase64UrlStrict(sig.publicKeyB64, "signature.publicKeyB64");
+    sigBytes = decodeBase64UrlStrict(sig.signatureB64, "signature.signatureB64");
+  } catch (err) {
+    return failedEnvelopeVerification(err instanceof Error ? err.message : String(err));
+  }
+
+  if (payloadBytes.length > MAX_HANDOFF_QR_DECOMPRESSED_BYTES) {
+    return failedEnvelopeVerification(
+      `decoded payloadB64 (${payloadBytes.length} bytes) exceeds ${MAX_HANDOFF_QR_DECOMPRESSED_BYTES} byte limit`,
+    );
+  }
+  if (rawPub32.length !== 32) {
+    return failedEnvelopeVerification(`Ed25519 public key must be 32 bytes (got ${rawPub32.length})`);
+  }
+  if (sigBytes.length !== 64) {
+    return failedEnvelopeVerification(`Ed25519 signature must be 64 bytes (got ${sigBytes.length})`);
+  }
+
+  // Constant-time payload SHA-256 verification
+  const computedPayloadSha256 = sha256HexLower(payloadBytes);
+  if (!constantTimeHexEqual(computedPayloadSha256, envelope.payloadSha256)) {
+    return failedEnvelopeVerification("payloadSha256 does not match SHA-256 of decoded payloadB64");
+  }
+
+  // Optional pinned site public key verification
+  if (expectedPublicKeyB64 !== undefined && expectedPublicKeyB64 !== null && expectedPublicKeyB64.trim().length > 0) {
+    let expectedRaw32: Buffer;
+    try {
+      expectedRaw32 = decodeBase64UrlStrict(expectedPublicKeyB64.trim(), "expectedPublicKeyB64");
+    } catch (err) {
+      return failedEnvelopeVerification(err instanceof Error ? err.message : String(err));
+    }
+    if (expectedRaw32.length !== 32 || !timingSafeEqual(rawPub32, expectedRaw32)) {
+      return failedEnvelopeVerification("envelope publicKeyB64 does not match expected pinned site public key");
+    }
+  }
+
+  // Reconstruct 44-byte X.509 SPKI DER and verify fingerprint & keyId prefix
+  const spkiDer = buildEd25519SpkiDer(rawPub32);
+  const computedFingerprint = sha256HexLower(spkiDer);
+  if (!constantTimeHexEqual(computedFingerprint, sig.keyFingerprintSha256)) {
+    return failedEnvelopeVerification("44-byte X.509 SPKI DER SHA-256 does not match signature.keyFingerprintSha256");
+  }
+  if (!computedFingerprint.startsWith(sig.keyId)) {
+    return failedEnvelopeVerification(
+      `signature.keyId (${sig.keyId}) is not a prefix of SPKI SHA-256 fingerprint (${computedFingerprint})`,
+    );
+  }
+
+  // Node native Ed25519 signature verification
+  try {
+    const spkiKeyObj = createPublicKey({key: spkiDer, format: "der", type: "spki"});
+    const verified = cryptoVerify(null, payloadBytes, spkiKeyObj, sigBytes);
+    if (!verified) {
+      return failedEnvelopeVerification("Ed25519 signature verification failed");
+    }
+  } catch (err) {
+    return failedEnvelopeVerification(`Ed25519 verification error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Decode signed payload UTF-8 JSON and validate inner schema/version
+  let parsedPayload: unknown;
+  try {
+    const payloadText = STRICT_UTF8_DECODER.decode(payloadBytes);
+    parsedPayload = JSON.parse(payloadText);
+  } catch (err) {
+    return failedEnvelopeVerification(
+      `signed payloadB64 is not valid UTF-8 JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!isRecord(parsedPayload)) {
+    return failedEnvelopeVerification("signed payload must be a JSON object");
+  }
+  if (parsedPayload.schema !== MAINTENANCE_HANDOFF_SCHEMA || parsedPayload.version !== MAINTENANCE_HANDOFF_VERSION) {
+    return failedEnvelopeVerification(
+      `inner payload schema/version mismatch: got ${String(parsedPayload.schema)} v${String(parsedPayload.version)}`,
+    );
+  }
+  if (!isNonEmptyString(parsedPayload.handoffId)) {
+    return failedEnvelopeVerification("signed payload missing non-empty handoffId");
+  }
+  if (!Array.isArray(parsedPayload.issues)) {
+    return failedEnvelopeVerification("signed payload missing issues[] array");
+  }
+
+  // If a human-readable `payload` mirror is attached (JSON/REST responses), ensure exact parity
+  if (envelope.payload !== undefined && envelope.payload !== null) {
+    if (!jsonValuesEqual(parsedPayload, envelope.payload)) {
+      return failedEnvelopeVerification("embedded payload mirror does not match signed payloadB64");
+    }
+  }
+
+  return {
+    valid: true,
+    keyId: sig.keyId,
+    keyFingerprintSha256: computedFingerprint,
+    publicKeyB64: sig.publicKeyB64 as string,
+    payloadSha256: computedPayloadSha256,
+    payload: parsedPayload,
+  };
+}
+
+export interface DecodedHandoffQrResult {
+  prefix: typeof MAINTENANCE_HANDOFF_QR_PREFIX;
+  msgId: string;
+  frameCount: number;
+  compressedBytes: number;
+  decompressedBytes: number;
+  envelope: Record<string, unknown>;
+}
+
+export interface DecodedServiceReceiptQrResult {
+  prefix: typeof SERVICE_RECEIPT_QR_PREFIX;
+  msgId: string;
+  frameCount: number;
+  compressedBytes: number;
+  decompressedBytes: number;
+  receipt: Record<string, unknown>;
+}
+
+function splitQrFramesPreservingBase45Spaces(framesOrTransport: readonly string[] | string): string[] {
+  if (Array.isArray(framesOrTransport)) {
+    return framesOrTransport.map((line, idx) => {
+      if (typeof line !== "string") {
+        throw new TypeError(`QR frame at index ${idx} must be a string`);
+      }
+      return line.replace(/^[\r\n]+|[\r\n]+$/g, "");
+    }).filter((line) => line.length > 0);
+  }
+  if (typeof framesOrTransport === "string") {
+    return framesOrTransport
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0);
+  }
+  throw new TypeError("QR input must be a string or an array of frame strings");
+}
+
+function encodeFramedQrJson(
+  prefix: typeof MAINTENANCE_HANDOFF_QR_PREFIX | typeof SERVICE_RECEIPT_QR_PREFIX,
+  document: Record<string, unknown>,
+  options?: {maxChunkChars?: number},
+): string[] {
+  if (!isRecord(document)) {
+    throw new TypeError("QR document must be a plain JSON object");
+  }
+  const maxChunkChars = options?.maxChunkChars ?? MAX_HANDOFF_QR_CHUNK_CHARS;
+  if (!Number.isInteger(maxChunkChars) || maxChunkChars < 1 || maxChunkChars > MAX_HANDOFF_QR_CHUNK_CHARS) {
+    throw new Error(`maxChunkChars must be an integer between 1 and ${MAX_HANDOFF_QR_CHUNK_CHARS}`);
+  }
+  const utf8Bytes = Buffer.from(JSON.stringify(document), "utf8");
+  if (utf8Bytes.length > MAX_HANDOFF_QR_DECOMPRESSED_BYTES) {
+    throw new Error(`QR payload (${utf8Bytes.length} bytes) exceeds ${MAX_HANDOFF_QR_DECOMPRESSED_BYTES} byte limit`);
+  }
+  const compressed = deflateSync(utf8Bytes, {level: zlibConstants.Z_BEST_COMPRESSION});
+  if (compressed.length > MAX_HANDOFF_QR_COMPRESSED_BYTES) {
+    throw new Error(
+      `Compressed QR payload (${compressed.length} bytes) exceeds ${MAX_HANDOFF_QR_COMPRESSED_BYTES} byte limit`,
+    );
+  }
+  const msgId = sha256HexLower(compressed).slice(0, 8).toUpperCase();
+  const base45 = base45Encode(compressed);
+  const total = Math.max(1, Math.ceil(base45.length / maxChunkChars));
+  if (total > MAX_HANDOFF_QR_FRAMES) {
+    throw new Error(`QR payload requires ${total} frames, exceeding maximum of ${MAX_HANDOFF_QR_FRAMES}`);
+  }
+  const frames: string[] = [];
+  for (let i = 0; i < total; i++) {
+    const chunk = base45.slice(i * maxChunkChars, (i + 1) * maxChunkChars);
+    frames.push(`${prefix}${i + 1}/${total}/${msgId}:${chunk}`);
+  }
+  return frames;
+}
+
+function decodeFramedQrJson<P extends typeof MAINTENANCE_HANDOFF_QR_PREFIX | typeof SERVICE_RECEIPT_QR_PREFIX>(
+  expectedPrefix: P,
+  framesOrTransport: readonly string[] | string,
+): {
+  prefix: P;
+  msgId: string;
+  frameCount: number;
+  compressedBytes: number;
+  decompressedBytes: number;
+  json: Record<string, unknown>;
+} {
+  const frames = splitQrFramesPreservingBase45Spaces(framesOrTransport);
+  if (frames.length === 0) {
+    throw new Error("At least one QR frame is required");
+  }
+  if (frames.length > MAX_HANDOFF_QR_FRAMES * 4) {
+    throw new Error(`Too many QR frames supplied (${frames.length})`);
+  }
+
+  let expectedTotal: number | null = null;
+  let expectedMsgId: string | null = null;
+  const partChunks = new Map<number, string>();
+
+  for (let i = 0; i < frames.length; i++) {
+    let cleaned = frames[i]!;
+    // Strip leading whitespace strictly before the expected prefix without touching Base45 trailing spaces.
+    const leadingMatch = /^\s+/.exec(cleaned);
+    if (leadingMatch && cleaned.startsWith(expectedPrefix, leadingMatch[0].length)) {
+      cleaned = cleaned.slice(leadingMatch[0].length);
+    }
+    if (cleaned.includes("\r") || cleaned.includes("\n")) {
+      throw new Error(`QR frame at index ${i} contains embedded line breaks`);
+    }
+    if (!cleaned.startsWith(expectedPrefix)) {
+      throw new Error(`QR frame at index ${i} does not start with expected prefix "${expectedPrefix}"`);
+    }
+    const headerStart = expectedPrefix.length;
+    const colonIdx = cleaned.indexOf(":", headerStart);
+    if (colonIdx <= headerStart) {
+      throw new Error(`Malformed QR frame header at index ${i}`);
+    }
+    const header = cleaned.slice(headerStart, colonIdx);
+    const chunk = cleaned.slice(colonIdx + 1);
+    if (chunk.length < 1 || chunk.length > MAX_HANDOFF_QR_CHUNK_CHARS) {
+      throw new Error(
+        `QR frame chunk length (${chunk.length}) outside valid range 1..${MAX_HANDOFF_QR_CHUNK_CHARS}`,
+      );
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const code = chunk.charCodeAt(j);
+      if (code >= 128 || (BASE45_DECODE_TABLE[code] ?? -1) < 0) {
+        throw new Error(`QR frame at index ${i} contains non-Base45 character at chunk offset ${j}`);
+      }
+    }
+
+    const segments = header.split("/");
+    if (segments.length !== 3) {
+      throw new Error(`Malformed QR frame header "${header}"`);
+    }
+    const [partRaw, totalRaw, msgId] = segments as [string, string, string];
+    if (!POSITIVE_INT_STR_PATTERN.test(partRaw) || !POSITIVE_INT_STR_PATTERN.test(totalRaw)) {
+      throw new Error(`Invalid QR frame numbering in header "${header}"`);
+    }
+    const part = Number.parseInt(partRaw, 10);
+    const total = Number.parseInt(totalRaw, 10);
+    if (!Number.isInteger(total) || total < 1 || total > MAX_HANDOFF_QR_FRAMES) {
+      throw new Error(`QR frame total ${total} outside allowed range 1..${MAX_HANDOFF_QR_FRAMES}`);
+    }
+    if (!Number.isInteger(part) || part < 1 || part > total) {
+      throw new Error(`QR frame part ${part} outside valid range 1..${total}`);
+    }
+    if (!QR_MSG_ID_PATTERN.test(msgId)) {
+      throw new Error(`Invalid QR MSG_ID "${msgId}" (expected 8 uppercase hex chars)`);
+    }
+
+    if (expectedTotal === null) {
+      expectedTotal = total;
+      expectedMsgId = msgId;
+    } else {
+      if (expectedTotal !== total) {
+        throw new Error(`Mismatched QR frame TOTAL: expected ${expectedTotal}, got ${total}`);
+      }
+      if (expectedMsgId !== msgId) {
+        throw new Error(`Mismatched QR frame MSG_ID: expected ${expectedMsgId}, got ${msgId}`);
+      }
+    }
+
+    const existing = partChunks.get(part);
+    if (existing !== undefined) {
+      if (existing !== chunk) {
+        throw new Error(`Conflicting duplicate QR frame payload for part ${part}/${total}`);
+      }
+    } else {
+      partChunks.set(part, chunk);
+    }
+  }
+
+  if (expectedTotal === null || expectedMsgId === null) {
+    throw new Error("No valid QR frames found");
+  }
+  if (partChunks.size !== expectedTotal) {
+    const missing: number[] = [];
+    for (let p = 1; p <= expectedTotal; p++) {
+      if (!partChunks.has(p)) missing.push(p);
+    }
+    throw new Error(
+      `Incomplete QR sequence (${partChunks.size}/${expectedTotal}); missing parts: ${missing.join(", ")}`,
+    );
+  }
+
+  let combinedBase45 = "";
+  for (let p = 1; p <= expectedTotal; p++) {
+    combinedBase45 += partChunks.get(p)!;
+  }
+
+  const compressed = base45Decode(combinedBase45, MAX_HANDOFF_QR_COMPRESSED_BYTES);
+  if (compressed.length === 0) {
+    throw new Error("Compressed QR payload is empty");
+  }
+  const computedMsgId = sha256HexLower(compressed).slice(0, 8).toUpperCase();
+  if (!constantTimeHexEqual(computedMsgId, expectedMsgId)) {
+    throw new Error(`QR MSG_ID checksum mismatch: expected ${expectedMsgId}, computed ${computedMsgId}`);
+  }
+
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(compressed, {maxOutputLength: MAX_HANDOFF_QR_DECOMPRESSED_BYTES});
+  } catch (err) {
+    const code = (err as {code?: string} | null)?.code;
+    if (code === "ERR_BUFFER_TOO_LARGE" || err instanceof RangeError) {
+      throw new Error(`Decompressed QR payload exceeds ${MAX_HANDOFF_QR_DECOMPRESSED_BYTES} byte zip-bomb limit`);
+    }
+    throw new Error(`Failed to zlib-decompress QR payload: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const text = STRICT_UTF8_DECODER.decode(inflated);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Decompressed QR payload is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Decompressed QR payload must be a JSON object");
+  }
+
+  return {
+    prefix: expectedPrefix,
+    msgId: expectedMsgId,
+    frameCount: expectedTotal,
+    compressedBytes: compressed.length,
+    decompressedBytes: inflated.length,
+    json: parsed,
+  };
+}
+
+/**
+ * Reassemble, Base45-decode, verify SHA-256 MSG_ID, and zlib-decompress
+ * `OSCAR-MH:1:<PART>/<TOTAL>/<MSG_ID>:<CHUNK>` Maintenance Handoff QR frames.
+ */
+export function decodeHandoffQrFrames(frames: readonly string[] | string): DecodedHandoffQrResult {
+  const decoded = decodeFramedQrJson(MAINTENANCE_HANDOFF_QR_PREFIX, frames);
+  return {
+    prefix: decoded.prefix,
+    msgId: decoded.msgId,
+    frameCount: decoded.frameCount,
+    compressedBytes: decoded.compressedBytes,
+    decompressedBytes: decoded.decompressedBytes,
+    envelope: decoded.json,
+  };
+}
+
+/** Encode a Maintenance Handoff wire envelope into `OSCAR-MH:1:` Base45+zlib QR frames. */
+export function encodeHandoffQrFrames(
+  envelope: Record<string, unknown>,
+  options?: {maxChunkChars?: number},
+): string[] {
+  return encodeFramedQrJson(MAINTENANCE_HANDOFF_QR_PREFIX, envelope, options);
+}
+
+/** Encode an `org.oscar.service-receipt` v1 object into `OSCAR-SR:1:` Base45+zlib QR frames. */
+export function encodeServiceReceiptQrFrames(
+  receipt: Record<string, unknown>,
+  options?: {maxChunkChars?: number},
+): string[] {
+  return encodeFramedQrJson(SERVICE_RECEIPT_QR_PREFIX, receipt, options);
+}
+
+/** Reassemble, Base45-decode, verify SHA-256 MSG_ID, and zlib-decompress `OSCAR-SR:1:` Service Receipt QR frames. */
+export function decodeServiceReceiptQrFrames(frames: readonly string[] | string): DecodedServiceReceiptQrResult {
+  const decoded = decodeFramedQrJson(SERVICE_RECEIPT_QR_PREFIX, frames);
+  return {
+    prefix: decoded.prefix,
+    msgId: decoded.msgId,
+    frameCount: decoded.frameCount,
+    compressedBytes: decoded.compressedBytes,
+    decompressedBytes: decoded.decompressedBytes,
+    receipt: decoded.json,
+  };
+}
+
+export interface ServiceReceiptEntryPayload {
+  indicatorId?: string | null;
+  targetUid?: string | null;
+  targetLabel?: string | null;
+  dtcCode?: string | null;
+  externalTicketId?: string | null;
+  serviceCategory: "HARDWARE_REPLACE" | "CALIBRATION" | "CLEANING_ALIGNMENT" | "NETWORK_FIX" | "FIRMWARE_UPDATE" | "OTHER";
+  workPerformed: string;
+  partsReplaced: string[];
+  resolutionAction:
+    | "RESOLVE"
+    | "DEFER_FOR_MAINTENANCE"
+    | "SNOOZE_24H"
+    | "SNOOZE_7D"
+    | "SNOOZE_30D"
+    | "DISMISS_AT_BASELINE"
+    | "ANNOTATION_ONLY";
+  serviceTimestamp?: string | null;
+}
+
+export interface ServiceReceiptPayload extends Record<string, unknown> {
+  schema: typeof SERVICE_RECEIPT_SCHEMA;
+  version: typeof MAINTENANCE_HANDOFF_VERSION;
+  receiptId: string;
+  sourceSystem: string;
+  handoffId: string | null;
+  completedAt: string;
+  technician: string;
+  entries: ServiceReceiptEntryPayload[];
+}
+
+/**
+ * Build a 100% non-destructive `ANNOTATION_ONLY` canary `org.oscar.service-receipt` v1 payload
+ * using a unique `receiptId` so active lane indicators are never disturbed during E2E checks.
+ */
+export function buildNonDestructiveCanaryServiceReceipt(options: {
+  receiptId: string;
+  handoffId?: string | null;
+  targetUid: string;
+  targetLabel: string;
+  serviceTimestamp?: string;
+}): ServiceReceiptPayload {
+  const ts = options.serviceTimestamp ?? new Date().toISOString();
+  const shortTag = options.receiptId.replace(/[^A-Za-z0-9_-]/g, "").slice(-12) || "canary";
+  return {
+    schema: SERVICE_RECEIPT_SCHEMA,
+    version: MAINTENANCE_HANDOFF_VERSION,
+    receiptId: options.receiptId,
+    sourceSystem: "NMT-REGRESSION",
+    handoffId: options.handoffId ?? null,
+    completedAt: ts,
+    technician: "Regression-Verifier",
+    entries: [
+      {
+        targetUid: options.targetUid,
+        targetLabel: options.targetLabel,
+        externalTicketId: `WO-REG-${shortTag}`,
+        serviceCategory: "OTHER",
+        workPerformed: `[REGRESSION-HANDOFF-CANARY ${options.receiptId}] Non-destructive closed-loop receipt round-trip check`,
+        partsReplaced: [],
+        resolutionAction: "ANNOTATION_ONLY",
+        serviceTimestamp: ts,
+      },
+    ],
+  };
+}
+
+export interface TextHttpObservation {
+  status: number;
+  noStore: boolean;
+  text: string;
+  contentType?: string;
+}
+
+export interface MaintenanceHandoffUiObservation {
+  openBtnVisible: boolean;
+  dialogVisible: boolean;
+  signedChipVisible?: boolean;
+  qrImageVisible?: boolean;
+  dialogClosed: boolean;
+  newPageErrors?: number;
+}
+
+export interface MaintenanceHandoffRoundTripObservation {
+  publicKeyJson: JsonHttpObservation;
+  publicKeyPem: TextHttpObservation;
+  jsonPackage: JsonHttpObservation;
+  csvPackage: TextHttpObservation;
+  qrPackage: JsonHttpObservation;
+  unauthPostImportReceiptStatus: number;
+  unauthGetPublicKeyStatus?: number;
+  unauthGetPackageStatus?: number;
+  viewerChecksExecuted: boolean;
+  viewerPostImportReceiptStatus?: number;
+  receiptId: string;
+  dryRunImport: JsonHttpObservation;
+  realImport: JsonHttpObservation;
+  replayImport: JsonHttpObservation;
+  ui: MaintenanceHandoffUiObservation;
+}
+
+export interface MaintenanceHandoffRoundTripAssessment {
+  passed: boolean;
+  publicKeyOk: boolean;
+  packagesOk: boolean;
+  qrParityOk: boolean;
+  rbacOk: boolean;
+  dryRunOk: boolean;
+  realImportOk: boolean;
+  replayOk: boolean;
+  uiOk: boolean;
+  keyId: string | null;
+  qrFrameCount: number;
+  createdAnnotationId: string | null;
+  summary: string;
+  failures: string[];
+}
+
+/**
+ * Evaluate the complete v4.1.1 NMT Maintenance Handoff & Closed-Loop Service Receipt E2E round-trip:
+ * - Ed25519 public-key JSON & PEM consistency
+ * - Signed JSON, CSV, and multi-frame QR handoff packages + Ed25519 verification + QR decode parity
+ * - RBAC enforcement (`401` unauthenticated, `403` viewer on `POST /handoff/import-receipt`)
+ * - `dryRun: true` preview (`WILL_ANNOTATE_ONLY` or `WILL_APPLY` with zero mutation)
+ * - Non-destructive real import (`ANNOTATION_ONLY` with `indicatorsUpdated === 0`)
+ * - Idempotent replay (`alreadyImported: true`, `appliedEntries: 0`)
+ * - Viewer `/health?tab=issues` `open-maintenance-handoff-btn` -> `maintenance-handoff-dialog` visibility & clean close
+ */
+export function assessMaintenanceHandoffRoundTrip(
+  obs: MaintenanceHandoffRoundTripObservation,
+): MaintenanceHandoffRoundTripAssessment {
+  const failures: string[] = [];
+
+  // 1. Public Key JSON + PEM
+  const pubKeyStartErrs = failures.length;
+  let pinnedPublicKeyB64: string | null = null;
+  let pinnedFingerprint: string | null = null;
+  let keyId: string | null = null;
+
+  if (obs.publicKeyJson.status !== 200) {
+    failures.push(`public-key JSON status=${obs.publicKeyJson.status}`);
+  }
+  if (!obs.publicKeyJson.noStore) {
+    failures.push("public-key JSON missing Cache-Control: no-store");
+  }
+  if (isRecord(obs.publicKeyJson.body)) {
+    const pkBody = obs.publicKeyJson.body;
+    if (pkBody.algorithm !== "Ed25519") {
+      failures.push(`public-key JSON algorithm=${String(pkBody.algorithm)} (expected Ed25519)`);
+    }
+    const rawKeyB64 = typeof pkBody.publicKeyB64 === "string" ? pkBody.publicKeyB64.trim() : "";
+    const fp = typeof pkBody.keyFingerprintSha256 === "string" ? pkBody.keyFingerprintSha256.trim() : "";
+    const kid = typeof pkBody.keyId === "string" ? pkBody.keyId.trim() : "";
+    const pemInJson = typeof pkBody.publicKeyPem === "string" ? pkBody.publicKeyPem : "";
+
+    if (!rawKeyB64) {
+      failures.push("public-key JSON missing publicKeyB64");
+    } else {
+      try {
+        const computedFp = computeEd25519SpkiFingerprintSha256(rawKeyB64);
+        pinnedPublicKeyB64 = rawKeyB64;
+        pinnedFingerprint = computedFp;
+        if (!HEX64_LOWER_PATTERN.test(fp) || !constantTimeHexEqual(computedFp, fp)) {
+          failures.push("public-key JSON keyFingerprintSha256 does not match SPKI DER SHA-256");
+        }
+        if (!HEX_KEY_ID_PATTERN.test(kid) || !computedFp.startsWith(kid)) {
+          failures.push(`public-key JSON keyId (${kid}) does not match fingerprint prefix`);
+        } else {
+          keyId = kid;
+        }
+      } catch (err) {
+        failures.push(`public-key JSON invalid publicKeyB64: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    if (!pemInJson) {
+      failures.push("public-key JSON missing publicKeyPem");
+    } else if (pinnedPublicKeyB64) {
+      try {
+        const rawFromJsonPem = extractRawEd25519PublicKeyFromPem(pemInJson);
+        if (rawFromJsonPem !== pinnedPublicKeyB64) {
+          failures.push("public-key JSON publicKeyPem does not match publicKeyB64");
+        }
+      } catch (err) {
+        failures.push(`public-key JSON invalid publicKeyPem: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } else {
+    failures.push("public-key JSON body is not an object");
+  }
+
+  if (obs.publicKeyPem.status !== 200) {
+    failures.push(`public-key PEM status=${obs.publicKeyPem.status}`);
+  }
+  if (!obs.publicKeyPem.noStore) {
+    failures.push("public-key PEM missing Cache-Control: no-store");
+  }
+  try {
+    const rawFromEndpointPem = extractRawEd25519PublicKeyFromPem(obs.publicKeyPem.text);
+    if (pinnedPublicKeyB64 && rawFromEndpointPem !== pinnedPublicKeyB64) {
+      failures.push("public-key PEM endpoint key does not match public-key JSON publicKeyB64");
+    }
+  } catch (err) {
+    failures.push(`public-key PEM endpoint invalid: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const publicKeyOk = failures.length === pubKeyStartErrs;
+
+  // 2. Signed JSON / CSV / QR Handoff Packages + Ed25519 signature verification
+  const packagesStartErrs = failures.length;
+
+  if (obs.jsonPackage.status !== 200) {
+    failures.push(`handoff JSON package status=${obs.jsonPackage.status}`);
+  }
+  if (!obs.jsonPackage.noStore) {
+    failures.push("handoff JSON package missing Cache-Control: no-store");
+  }
+  const jsonVerify = verifyHandoffEnvelopeEd25519(obs.jsonPackage.body, pinnedPublicKeyB64);
+  if (!jsonVerify.valid) {
+    failures.push(`handoff JSON Ed25519 verification failed: ${jsonVerify.reason ?? "unknown"}`);
+  } else if (pinnedFingerprint && jsonVerify.keyFingerprintSha256 !== pinnedFingerprint) {
+    failures.push("handoff JSON signing key fingerprint does not match site public key");
+  }
+
+  if (obs.csvPackage.status !== 200) {
+    failures.push(`handoff CSV package status=${obs.csvPackage.status}`);
+  }
+  if (!obs.csvPackage.noStore) {
+    failures.push("handoff CSV package missing Cache-Control: no-store");
+  }
+  const firstCsvLine = obs.csvPackage.text.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
+  if (firstCsvLine.trim() !== MAINTENANCE_HANDOFF_CSV_HEADER) {
+    failures.push(`handoff CSV header mismatch: got "${firstCsvLine.slice(0, 80)}"`);
+  }
+
+  if (obs.qrPackage.status !== 200) {
+    failures.push(`handoff QR package status=${obs.qrPackage.status}`);
+  }
+  if (!obs.qrPackage.noStore) {
+    failures.push("handoff QR package missing Cache-Control: no-store");
+  }
+  const qrVerify = verifyHandoffEnvelopeEd25519(obs.qrPackage.body, pinnedPublicKeyB64);
+  if (!qrVerify.valid) {
+    failures.push(`handoff QR REST envelope Ed25519 verification failed: ${qrVerify.reason ?? "unknown"}`);
+  }
+  const packagesOk = failures.length === packagesStartErrs;
+
+  // 3. QR Frame Decode + Parity Check
+  const qrParityStartErrs = failures.length;
+  let qrFrameCount = 0;
+  const qrBody = isRecord(obs.qrPackage.body) ? obs.qrPackage.body : null;
+  const rawQrFrames = qrBody && Array.isArray(qrBody.qrFrames) ? qrBody.qrFrames : null;
+  if (!rawQrFrames || rawQrFrames.length === 0 || !rawQrFrames.every((f): f is string => typeof f === "string")) {
+    failures.push("handoff QR package missing non-empty qrFrames[] string array");
+  } else {
+    qrFrameCount = rawQrFrames.length;
+    const qrMeta = qrBody && isRecord(qrBody.qrMeta) ? qrBody.qrMeta : null;
+    if (qrMeta && typeof qrMeta.frameCount === "number" && qrMeta.frameCount !== qrFrameCount) {
+      failures.push(`handoff qrMeta.frameCount (${qrMeta.frameCount}) !== qrFrames.length (${qrFrameCount})`);
+    }
+    try {
+      const decodedQr = decodeHandoffQrFrames(rawQrFrames);
+      if (decodedQr.frameCount !== qrFrameCount) {
+        failures.push(`decoded QR frameCount (${decodedQr.frameCount}) !== qrFrames.length (${qrFrameCount})`);
+      }
+      if (qrMeta && typeof qrMeta.msgId === "string" && decodedQr.msgId !== qrMeta.msgId) {
+        failures.push(`decoded QR msgId (${decodedQr.msgId}) !== qrMeta.msgId (${qrMeta.msgId})`);
+      }
+      const decodedVerify = verifyHandoffEnvelopeEd25519(decodedQr.envelope, pinnedPublicKeyB64);
+      if (!decodedVerify.valid) {
+        failures.push(`decoded QR wire envelope Ed25519 verification failed: ${decodedVerify.reason ?? "unknown"}`);
+      } else if (qrVerify.valid && qrBody) {
+        if (decodedQr.envelope.payloadB64 !== qrBody.payloadB64) {
+          failures.push("QR decode parity mismatch: decoded payloadB64 differs from REST envelope");
+        }
+        if (decodedVerify.payloadSha256 !== qrVerify.payloadSha256) {
+          failures.push("QR decode parity mismatch: decoded payloadSha256 differs from REST envelope");
+        }
+        const restSig = isRecord(qrBody.signature) ? qrBody.signature : null;
+        const wireSig = isRecord(decodedQr.envelope.signature) ? decodedQr.envelope.signature : null;
+        if (!restSig || !wireSig || wireSig.signatureB64 !== restSig.signatureB64) {
+          failures.push("QR decode parity mismatch: decoded signatureB64 differs from REST envelope");
+        }
+        if (decodedVerify.payload?.handoffId !== qrVerify.payload?.handoffId) {
+          failures.push("QR decode parity mismatch: decoded handoffId differs from REST envelope");
+        }
+      }
+    } catch (err) {
+      failures.push(`handoff QR decode failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const qrParityOk = failures.length === qrParityStartErrs;
+
+  // 4. RBAC (401 unauthenticated, 403 viewer on POST /handoff/import-receipt)
+  const rbacStartErrs = failures.length;
+  if (!isAuthRejectedStatus(obs.unauthPostImportReceiptStatus)) {
+    failures.push(`unauth POST /handoff/import-receipt status=${obs.unauthPostImportReceiptStatus} (expected 401/403/302)`);
+  }
+  if (obs.unauthGetPublicKeyStatus !== undefined && !isAuthRejectedStatus(obs.unauthGetPublicKeyStatus)) {
+    failures.push(`unauth GET /handoff/public-key status=${obs.unauthGetPublicKeyStatus} (expected 401/403/302)`);
+  }
+  if (obs.unauthGetPackageStatus !== undefined && !isAuthRejectedStatus(obs.unauthGetPackageStatus)) {
+    failures.push(`unauth GET /handoff/package status=${obs.unauthGetPackageStatus} (expected 401/403/302)`);
+  }
+  if (obs.viewerChecksExecuted && obs.viewerPostImportReceiptStatus !== 403) {
+    failures.push(
+      `viewer POST /handoff/import-receipt status=${String(obs.viewerPostImportReceiptStatus)} (expected 403)`,
+    );
+  }
+  const rbacOk = failures.length === rbacStartErrs;
+
+  // 5. dryRun: true preview (WILL_ANNOTATE_ONLY or WILL_APPLY with zero mutation)
+  const dryRunStartErrs = failures.length;
+  if (obs.dryRunImport.status !== 200) {
+    failures.push(`dryRun POST /handoff/import-receipt status=${obs.dryRunImport.status}`);
+  }
+  if (!obs.dryRunImport.noStore) {
+    failures.push("dryRun POST /handoff/import-receipt missing Cache-Control: no-store");
+  }
+  if (isRecord(obs.dryRunImport.body)) {
+    const dr = obs.dryRunImport.body;
+    if (dr.schema !== SERVICE_RECEIPT_SCHEMA || dr.version !== MAINTENANCE_HANDOFF_VERSION) {
+      failures.push(`dryRun schema/version invalid: ${String(dr.schema)} v${String(dr.version)}`);
+    }
+    if (dr.receiptId !== obs.receiptId) {
+      failures.push(`dryRun receiptId=${String(dr.receiptId)} (expected ${obs.receiptId})`);
+    }
+    if (dr.dryRun !== true) {
+      failures.push(`dryRun.dryRun=${String(dr.dryRun)} (expected true)`);
+    }
+    if (dr.alreadyImported !== false) {
+      failures.push(`dryRun.alreadyImported=${String(dr.alreadyImported)} (expected false)`);
+    }
+    if (dr.appliedEntries !== 0 || dr.annotationsCreated !== 0 || dr.indicatorsUpdated !== 0) {
+      failures.push(
+        `dryRun reported non-zero mutations: applied=${String(dr.appliedEntries)} ann=${String(dr.annotationsCreated)} ind=${String(dr.indicatorsUpdated)}`,
+      );
+    }
+    if (dr.unmatchedEntries !== 0) {
+      failures.push(`dryRun.unmatchedEntries=${String(dr.unmatchedEntries)} (expected 0)`);
+    }
+    if (!Array.isArray(dr.results) || dr.results.length === 0) {
+      failures.push("dryRun.results must be a non-empty array");
+    } else {
+      for (let i = 0; i < dr.results.length; i++) {
+        const entry = dr.results[i];
+        if (!isRecord(entry)) {
+          failures.push(`dryRun.results[${i}] must be an object`);
+          continue;
+        }
+        if (entry.status !== "WILL_ANNOTATE_ONLY" && entry.status !== "WILL_APPLY") {
+          failures.push(`dryRun.results[${i}].status=${String(entry.status)} (expected WILL_ANNOTATE_ONLY or WILL_APPLY)`);
+        }
+        if (entry.annotationId !== null && entry.annotationId !== undefined) {
+          failures.push(`dryRun.results[${i}].annotationId must be null (got ${String(entry.annotationId)})`);
+        }
+      }
+    }
+  } else {
+    failures.push("dryRun response body is not an object");
+  }
+  const dryRunOk = failures.length === dryRunStartErrs;
+
+  // 6. Non-destructive real import (ANNOTATION_ONLY canary -> indicatorsUpdated === 0)
+  const realImportStartErrs = failures.length;
+  let createdAnnotationId: string | null = null;
+  if (obs.realImport.status !== 200) {
+    failures.push(`real POST /handoff/import-receipt status=${obs.realImport.status}`);
+  }
+  if (!obs.realImport.noStore) {
+    failures.push("real POST /handoff/import-receipt missing Cache-Control: no-store");
+  }
+  if (isRecord(obs.realImport.body)) {
+    const ri = obs.realImport.body;
+    if (ri.schema !== SERVICE_RECEIPT_SCHEMA || ri.version !== MAINTENANCE_HANDOFF_VERSION) {
+      failures.push(`realImport schema/version invalid: ${String(ri.schema)} v${String(ri.version)}`);
+    }
+    if (ri.receiptId !== obs.receiptId) {
+      failures.push(`realImport receiptId=${String(ri.receiptId)} (expected ${obs.receiptId})`);
+    }
+    if (ri.dryRun !== false) {
+      failures.push(`realImport.dryRun=${String(ri.dryRun)} (expected false)`);
+    }
+    if (ri.alreadyImported !== false) {
+      failures.push(`realImport.alreadyImported=${String(ri.alreadyImported)} (expected false)`);
+    }
+    if (!isNonNegativeInteger(ri.appliedEntries) || ri.appliedEntries < 1) {
+      failures.push(`realImport.appliedEntries=${String(ri.appliedEntries)} (expected >= 1)`);
+    }
+    if (!isNonNegativeInteger(ri.annotationsCreated) || ri.annotationsCreated < 1) {
+      failures.push(`realImport.annotationsCreated=${String(ri.annotationsCreated)} (expected >= 1)`);
+    }
+    if (ri.indicatorsUpdated !== 0) {
+      failures.push(`realImport.indicatorsUpdated=${String(ri.indicatorsUpdated)} (expected 0 for ANNOTATION_ONLY canary)`);
+    }
+    if (ri.unmatchedEntries !== 0) {
+      failures.push(`realImport.unmatchedEntries=${String(ri.unmatchedEntries)} (expected 0)`);
+    }
+    if (!Array.isArray(ri.results) || ri.results.length === 0) {
+      failures.push("realImport.results must be a non-empty array");
+    } else {
+      const first = ri.results[0];
+      if (!isRecord(first)) {
+        failures.push("realImport.results[0] must be an object");
+      } else {
+        if (first.status !== "ANNOTATED_ONLY") {
+          failures.push(`realImport.results[0].status=${String(first.status)} (expected ANNOTATED_ONLY)`);
+        }
+        if (first.resolutionAction !== "ANNOTATION_ONLY") {
+          failures.push(`realImport.results[0].resolutionAction=${String(first.resolutionAction)} (expected ANNOTATION_ONLY)`);
+        }
+        if (isNonEmptyString(first.annotationId)) {
+          createdAnnotationId = first.annotationId.trim();
+        } else {
+          failures.push("realImport.results[0].annotationId missing");
+        }
+      }
+    }
+  } else {
+    failures.push("realImport response body is not an object");
+  }
+  const realImportOk = failures.length === realImportStartErrs;
+
+  // 7. Idempotent replay (alreadyImported: true, appliedEntries: 0, zero duplicate mutations)
+  const replayStartErrs = failures.length;
+  if (obs.replayImport.status !== 200) {
+    failures.push(`replay POST /handoff/import-receipt status=${obs.replayImport.status}`);
+  }
+  if (!obs.replayImport.noStore) {
+    failures.push("replay POST /handoff/import-receipt missing Cache-Control: no-store");
+  }
+  if (isRecord(obs.replayImport.body)) {
+    const rp = obs.replayImport.body;
+    if (rp.schema !== SERVICE_RECEIPT_SCHEMA || rp.version !== MAINTENANCE_HANDOFF_VERSION) {
+      failures.push(`replay schema/version invalid: ${String(rp.schema)} v${String(rp.version)}`);
+    }
+    if (rp.receiptId !== obs.receiptId) {
+      failures.push(`replay receiptId=${String(rp.receiptId)} (expected ${obs.receiptId})`);
+    }
+    if (rp.alreadyImported !== true) {
+      failures.push(`replay.alreadyImported=${String(rp.alreadyImported)} (expected true)`);
+    }
+    if (rp.appliedEntries !== 0) {
+      failures.push(`replay.appliedEntries=${String(rp.appliedEntries)} (expected 0)`);
+    }
+    if (rp.annotationsCreated !== 0 || rp.indicatorsUpdated !== 0) {
+      failures.push(
+        `replay mutated state: annotationsCreated=${String(rp.annotationsCreated)} indicatorsUpdated=${String(rp.indicatorsUpdated)}`,
+      );
+    }
+    if (isRecord(rp.originalImport) && rp.originalImport.receiptId !== obs.receiptId) {
+      failures.push(`replay.originalImport.receiptId=${String(rp.originalImport.receiptId)} (expected ${obs.receiptId})`);
+    }
+  } else {
+    failures.push("replay response body is not an object");
+  }
+  const replayOk = failures.length === replayStartErrs;
+
+  // 8. UI open-maintenance-handoff-btn -> maintenance-handoff-dialog visibility & clean close
+  const uiStartErrs = failures.length;
+  if (!obs.ui.openBtnVisible) {
+    failures.push("UI open-maintenance-handoff-btn not visible on /health?tab=issues");
+  }
+  if (!obs.ui.dialogVisible) {
+    failures.push("UI maintenance-handoff-dialog did not open");
+  }
+  if (obs.ui.signedChipVisible === false) {
+    failures.push("UI handoff-signed-chip not visible inside maintenance-handoff-dialog");
+  }
+  if (obs.ui.qrImageVisible === false) {
+    failures.push("UI handoff-qr-image not visible inside maintenance-handoff-dialog");
+  }
+  if (!obs.ui.dialogClosed) {
+    failures.push("UI maintenance-handoff-dialog did not close cleanly");
+  }
+  if (obs.ui.newPageErrors !== undefined && obs.ui.newPageErrors !== 0) {
+    failures.push(`UI raised ${obs.ui.newPageErrors} page error(s) while opening maintenance-handoff-dialog`);
+  }
+  const uiOk = failures.length === uiStartErrs;
+
+  const summary = [
+    `pubKey=${publicKeyOk}(keyId=${keyId ?? "missing"})`,
+    `packages=${packagesOk}`,
+    `qrParity=${qrParityOk}(frames=${qrFrameCount})`,
+    `rbac=${rbacOk}(unauth=${obs.unauthPostImportReceiptStatus},viewer=${obs.viewerChecksExecuted ? String(obs.viewerPostImportReceiptStatus ?? "missing") : "skipped"})`,
+    `dryRun=${dryRunOk}`,
+    `realImport=${realImportOk}(receiptId=${obs.receiptId})`,
+    `replay=${replayOk}`,
+    `ui=${uiOk}(btn=${obs.ui.openBtnVisible},dialog=${obs.ui.dialogVisible},closed=${obs.ui.dialogClosed})`,
+  ].join("; ");
+
+  return {
+    passed: failures.length === 0,
+    publicKeyOk,
+    packagesOk,
+    qrParityOk,
+    rbacOk,
+    dryRunOk,
+    realImportOk,
+    replayOk,
+    uiOk,
+    keyId,
+    qrFrameCount,
+    createdAnnotationId,
+    summary,
+    failures,
   };
 }
