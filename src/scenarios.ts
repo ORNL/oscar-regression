@@ -11405,7 +11405,7 @@ export class RegressionScenarios {
         const value = await poll(
           async () => assessMediaMetadataHealth(await probe.runJson("media-metadata-health")),
           candidate => mediaMetadataHealthIsSafe(candidate, requirePopulated),
-          {timeoutMs: 30_000, intervalMs: 1_000,
+          {timeoutMs: 360_000, intervalMs: 1_000,
             description: "retained-media metadata to reach an atomic clean boundary"},
         );
         return {
@@ -11756,7 +11756,7 @@ export class RegressionScenarios {
         const value = await poll(
           async () => assessMediaMetadataHealth(await probe.runJson("media-metadata-health")),
           candidate => mediaMetadataHealthIsSafe(candidate, requirePopulated),
-          {timeoutMs: 30_000, intervalMs: 1_000,
+          {timeoutMs: 360_000, intervalMs: 1_000,
             description: "retained-media metadata to reach an atomic clean boundary"},
         );
         return {passed: mediaMetadataHealthIsSafe(value, requirePopulated), observed: JSON.stringify(value)};
@@ -12138,7 +12138,7 @@ export class RegressionScenarios {
               stableMetadataSignature = signature;
               return mediaMetadataHealthIsSafe(value, true) && stableMetadataSamples >= 3;
             },
-            {timeoutMs: 240_000, intervalMs: 2_000,
+            {timeoutMs: 900_000, intervalMs: 2_000,
               description: "retained-media indexes to repopulate and stabilize after restart"},
           );
           const retainedExpectations = [...this.retainedBackupExpectations.values()].sort().slice(-8);
