@@ -48,6 +48,9 @@ export const VALID_BACKFILL_STATES = [
 export type BackfillState = (typeof VALID_BACKFILL_STATES)[number];
 export type BackfillControlAction = "start" | "pause" | "resume" | "rebuild";
 
+export const HEALTH_PAGE_TABS = ["live", "issues", "fleet", "infrastructure"] as const;
+export type HealthPageTab = (typeof HEALTH_PAGE_TABS)[number];
+
 export interface BackfillStatus {
   state: BackfillState;
   enabled: boolean;
@@ -68,6 +71,8 @@ export interface BackfillStatus {
 
 export const DIAGNOSTICS_ENDPOINTS = {
   subsystems: "/sensorhub/oscar/diagnostics/subsystems",
+  acknowledgeIndicator: (indicatorId: string): string =>
+    `/sensorhub/oscar/diagnostics/subsystems/${encodeURIComponent(indicatorId)}/acknowledge`,
   nationalSummary: "/sensorhub/oscar/diagnostics/national-summary",
   advisors: "/sensorhub/oscar/diagnostics/advisors",
   rules: "/sensorhub/oscar/diagnostics/rules",
@@ -336,6 +341,9 @@ export function validateSubsystemsPayload(
     if (!isNonNegativeNumber(strip[field])) {
       return {valid: false, reason: `exceptionStrip.${field} must be a non-negative number`};
     }
+  }
+  if (strip.deferredMaintenanceCount !== undefined && !isNonNegativeNumber(strip.deferredMaintenanceCount)) {
+    return {valid: false, reason: "exceptionStrip.deferredMaintenanceCount must be a non-negative number"};
   }
   if (!Array.isArray(strip.affectedSummary)) {
     return {valid: false, reason: "exceptionStrip.affectedSummary must be an array"};
@@ -966,4 +974,269 @@ export function assessSubsystemDiagnosticsRbac(
       : "operator=skipped",
   ].join("; ");
   return {passed, summary};
+}
+
+/**
+ * Verify a Dashboard CollapsedLaneExceptionStrip link targets `/health?tab=issues`
+ * (allowing Next.js trailingSlash `/health/?tab=issues` and optional `?view=...`).
+ */
+export function isHealthIssuesDeepLink(
+  href: string | null | undefined,
+  expectedViewKey?: string | null,
+): boolean {
+  if (!isNonEmptyString(href)) return false;
+  const trimmed = href.trim();
+  if (!trimmed.startsWith("/")) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "https://portal.example.test");
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== "https://portal.example.test") return false;
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+  if (normalizedPath !== "/health") return false;
+  if (parsed.searchParams.get("tab") !== "issues") return false;
+  if (expectedViewKey && expectedViewKey.trim().length > 0) {
+    return parsed.searchParams.get("view") === expectedViewKey.trim();
+  }
+  return true;
+}
+
+export interface DiagnosticIndicatorSummary {
+  indicatorId: string;
+  dtcCode: string;
+  severity: string;
+  state: string;
+  resolvedAt: string | null;
+}
+
+export interface ExceptionStripCounts {
+  activeMaintenanceCount: number;
+  deferredMaintenanceCount: number | null;
+  criticalMaintenanceCount: number | null;
+  advisoryCount: number | null;
+}
+
+export interface JsonHttpObservation {
+  status: number;
+  noStore: boolean;
+  body: unknown;
+}
+
+export interface IndicatorLifecycleObservation {
+  original: DiagnosticIndicatorSummary;
+  beforeStrip: ExceptionStripCounts;
+  deferPost: JsonHttpObservation;
+  afterDeferDefault: JsonHttpObservation;
+  resolvePost: JsonHttpObservation;
+  afterResolveDefault: JsonHttpObservation;
+  afterResolveIncluded: JsonHttpObservation;
+  reopenPost: JsonHttpObservation | null;
+  afterReopenDefault: JsonHttpObservation | null;
+}
+
+export interface IndicatorLifecycleAssessment {
+  passed: boolean;
+  deferOk: boolean;
+  resolveOk: boolean;
+  reopenOk: boolean;
+  summary: string;
+  failures: string[];
+}
+
+function parseIndicatorSummary(candidate: unknown): DiagnosticIndicatorSummary | null {
+  if (!isRecord(candidate)) return null;
+  if (!isNonEmptyString(candidate.indicatorId)) return null;
+  if (!isNonEmptyString(candidate.state)) return null;
+  const severity = isNonEmptyString(candidate.severity) ? candidate.severity.trim().toUpperCase() : "UNKNOWN";
+  const dtcCode = isNonEmptyString(candidate.dtcCode) ? candidate.dtcCode.trim() : "";
+  const resolvedAt = typeof candidate.resolvedAt === "string" ? candidate.resolvedAt : null;
+  return {
+    indicatorId: candidate.indicatorId.trim(),
+    dtcCode,
+    severity,
+    state: candidate.state.trim().toUpperCase(),
+    resolvedAt,
+  };
+}
+
+/** Extract exceptionStrip maintenance/deferred counts from GET /subsystems. */
+export function extractExceptionStripCounts(payload: unknown): ExceptionStripCounts | null {
+  if (!isRecord(payload) || !isRecord(payload.exceptionStrip)) return null;
+  const strip = payload.exceptionStrip;
+  if (!isNonNegativeNumber(strip.activeMaintenanceCount)) return null;
+  return {
+    activeMaintenanceCount: strip.activeMaintenanceCount,
+    deferredMaintenanceCount: isNonNegativeNumber(strip.deferredMaintenanceCount)
+      ? strip.deferredMaintenanceCount
+      : null,
+    criticalMaintenanceCount: isNonNegativeNumber(strip.criticalMaintenanceCount)
+      ? strip.criticalMaintenanceCount
+      : null,
+    advisoryCount: isNonNegativeNumber(strip.advisoryCount)
+      ? strip.advisoryCount
+      : null,
+  };
+}
+
+/** Locate an indicator by indicatorId in a GET /subsystems response payload. */
+export function findIndicatorById(payload: unknown, indicatorId: string): DiagnosticIndicatorSummary | null {
+  if (!isRecord(payload) || !Array.isArray(payload.indicators)) return null;
+  const needle = indicatorId.trim();
+  for (const item of payload.indicators) {
+    const parsed = parseIndicatorSummary(item);
+    if (parsed && parsed.indicatorId === needle) return parsed;
+  }
+  return null;
+}
+
+/** Extract the updated indicator from a POST /subsystems/{id}/acknowledge response. */
+export function extractAcknowledgedIndicator(payload: unknown): DiagnosticIndicatorSummary | null {
+  if (!isRecord(payload)) return null;
+  const candidate = isRecord(payload.indicator) ? payload.indicator : payload;
+  return parseIndicatorSummary(candidate);
+}
+
+/**
+ * Pick an ACTIVE indicator from GET /subsystems for the non-destructive
+ * DEFER_FOR_MAINTENANCE -> RESOLVE -> REOPEN lifecycle check. Prefers CRITICAL
+ * or MAINTENANCE indicators so exceptionStrip.activeMaintenanceCount decrement
+ * is verified when present. Returns null on a spotless nominal site.
+ */
+export function pickActiveIndicatorForLifecycleTest(
+  payload: unknown,
+): {indicator: DiagnosticIndicatorSummary; exceptionStrip: ExceptionStripCounts} | null {
+  if (!isRecord(payload) || !Array.isArray(payload.indicators)) return null;
+  const exceptionStrip = extractExceptionStripCounts(payload);
+  if (!exceptionStrip) return null;
+  const activeIndicators: DiagnosticIndicatorSummary[] = [];
+  for (const item of payload.indicators) {
+    const parsed = parseIndicatorSummary(item);
+    if (parsed && parsed.state === "ACTIVE") {
+      activeIndicators.push(parsed);
+    }
+  }
+  if (activeIndicators.length === 0) return null;
+  const preferred = activeIndicators.find(
+    (ind) => ind.severity === "CRITICAL" || ind.severity === "MAINTENANCE",
+  );
+  return {
+    indicator: preferred ?? activeIndicators[0]!,
+    exceptionStrip,
+  };
+}
+
+/**
+ * Assess the complete DEFER_FOR_MAINTENANCE -> RESOLVE -> REOPEN lifecycle
+ * transitions and exceptionStrip counts for an ACTIVE diagnostic indicator.
+ */
+export function assessIndicatorLifecycleTransitions(
+  obs: IndicatorLifecycleObservation,
+): IndicatorLifecycleAssessment {
+  const failures: string[] = [];
+  const id = obs.original.indicatorId;
+  const wasMaintenanceOrCritical =
+    obs.original.severity === "CRITICAL" || obs.original.severity === "MAINTENANCE";
+
+  // 1. DEFER_FOR_MAINTENANCE
+  const deferRespInd = extractAcknowledgedIndicator(obs.deferPost.body);
+  const afterDeferInd = findIndicatorById(obs.afterDeferDefault.body, id);
+  const afterDeferStrip = extractExceptionStripCounts(obs.afterDeferDefault.body);
+
+  if (obs.deferPost.status !== 200) failures.push(`defer POST status=${obs.deferPost.status}`);
+  if (!obs.deferPost.noStore) failures.push("defer POST missing Cache-Control: no-store");
+  if (deferRespInd?.state !== "DEFERRED_MAINTENANCE") {
+    failures.push(`defer response state=${deferRespInd?.state ?? "missing"}`);
+  }
+  if (obs.afterDeferDefault.status !== 200) {
+    failures.push(`afterDefer GET status=${obs.afterDeferDefault.status}`);
+  }
+  if (afterDeferInd?.state !== "DEFERRED_MAINTENANCE") {
+    failures.push(`afterDefer default GET state=${afterDeferInd?.state ?? "hidden"}`);
+  }
+  if (afterDeferStrip === null || afterDeferStrip.deferredMaintenanceCount === null || afterDeferStrip.deferredMaintenanceCount < 1) {
+    failures.push(`afterDefer deferredMaintenanceCount=${String(afterDeferStrip?.deferredMaintenanceCount ?? "missing")}`);
+  }
+  if (wasMaintenanceOrCritical) {
+    const expectedActive = Math.max(0, obs.beforeStrip.activeMaintenanceCount - 1);
+    if (afterDeferStrip === null || afterDeferStrip.activeMaintenanceCount !== expectedActive) {
+      failures.push(
+        `afterDefer activeMaintenanceCount=${String(afterDeferStrip?.activeMaintenanceCount ?? "missing")} (expected ${expectedActive})`,
+      );
+    }
+  }
+  const deferOk = failures.length === 0;
+
+  // 2. RESOLVE
+  const resolveStartErrors = failures.length;
+  const resolveRespInd = extractAcknowledgedIndicator(obs.resolvePost.body);
+  const afterResolveDefaultInd = findIndicatorById(obs.afterResolveDefault.body, id);
+  const afterResolveIncludedInd = findIndicatorById(obs.afterResolveIncluded.body, id);
+
+  if (obs.resolvePost.status !== 200) failures.push(`resolve POST status=${obs.resolvePost.status}`);
+  if (!obs.resolvePost.noStore) failures.push("resolve POST missing Cache-Control: no-store");
+  if (resolveRespInd?.state !== "RESOLVED") {
+    failures.push(`resolve response state=${resolveRespInd?.state ?? "missing"}`);
+  }
+  if (!isIsoTimestamp(resolveRespInd?.resolvedAt)) {
+    failures.push(`resolve response resolvedAt=${String(resolveRespInd?.resolvedAt ?? null)}`);
+  }
+  if (obs.afterResolveDefault.status !== 200) {
+    failures.push(`afterResolve default GET status=${obs.afterResolveDefault.status}`);
+  }
+  if (afterResolveDefaultInd !== null) {
+    failures.push(`afterResolve default GET still exposed indicator (state=${afterResolveDefaultInd.state})`);
+  }
+  if (obs.afterResolveIncluded.status !== 200) {
+    failures.push(`afterResolve includeDismissed GET status=${obs.afterResolveIncluded.status}`);
+  }
+  if (afterResolveIncludedInd?.state !== "RESOLVED") {
+    failures.push(`afterResolve includeDismissed state=${afterResolveIncludedInd?.state ?? "missing"}`);
+  }
+  if (!isIsoTimestamp(afterResolveIncludedInd?.resolvedAt)) {
+    failures.push(`afterResolve includeDismissed resolvedAt=${String(afterResolveIncludedInd?.resolvedAt ?? null)}`);
+  }
+  const resolveOk = failures.length === resolveStartErrors;
+
+  // 3. REOPEN (restore)
+  const reopenStartErrors = failures.length;
+  const reopenRespInd = obs.reopenPost ? extractAcknowledgedIndicator(obs.reopenPost.body) : null;
+  const afterReopenInd = obs.afterReopenDefault ? findIndicatorById(obs.afterReopenDefault.body, id) : null;
+
+  if (!obs.reopenPost || obs.reopenPost.status !== 200) {
+    failures.push(`reopen POST status=${String(obs.reopenPost?.status ?? "failed")}`);
+  }
+  if (obs.reopenPost && !obs.reopenPost.noStore) {
+    failures.push("reopen POST missing Cache-Control: no-store");
+  }
+  if (reopenRespInd?.state !== "ACTIVE") {
+    failures.push(`reopen response state=${reopenRespInd?.state ?? "missing"}`);
+  }
+  if ((reopenRespInd?.resolvedAt ?? null) !== null) {
+    failures.push(`reopen response resolvedAt=${String(reopenRespInd?.resolvedAt)} (expected null)`);
+  }
+  if (!obs.afterReopenDefault || obs.afterReopenDefault.status !== 200) {
+    failures.push(`afterReopen GET status=${String(obs.afterReopenDefault?.status ?? "failed")}`);
+  }
+  if (afterReopenInd?.state !== "ACTIVE") {
+    failures.push(`afterReopen default GET state=${afterReopenInd?.state ?? "missing"}`);
+  }
+  const reopenOk = failures.length === reopenStartErrors;
+
+  const summary = [
+    `indicator=${id}(${obs.original.dtcCode || "dtc"},${obs.original.severity})`,
+    `defer=${deferOk}(state=${afterDeferInd?.state ?? "hidden"},activeMaint=${obs.beforeStrip.activeMaintenanceCount}->${String(afterDeferStrip?.activeMaintenanceCount ?? "?")},deferred=${String(obs.beforeStrip.deferredMaintenanceCount ?? "null")}->${String(afterDeferStrip?.deferredMaintenanceCount ?? "?")})`,
+    `resolve=${resolveOk}(state=${resolveRespInd?.state ?? "?"},resolvedAt=${resolveRespInd?.resolvedAt ? "set" : "null"},defaultHidden=${afterResolveDefaultInd === null},includedState=${afterResolveIncludedInd?.state ?? "missing"})`,
+    `reopen=${reopenOk}(state=${afterReopenInd?.state ?? "missing"})`,
+  ].join("; ");
+
+  return {
+    passed: failures.length === 0,
+    deferOk,
+    resolveOk,
+    reopenOk,
+    summary,
+    failures,
+  };
 }

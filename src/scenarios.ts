@@ -94,6 +94,7 @@ import {navigateWithBoundedRetry} from "./navigation.js";
 import {RunReporter} from "./reporter.js";
 import {StorageProbeClient} from "./storage-probe.js";
 import {
+  assessIndicatorLifecycleTransitions,
   assessSubsystemDiagnosticsRbac,
   assessZeroInteractiveDuckDbOpens,
   buildAdversarialPrivacyAnnotation,
@@ -102,6 +103,8 @@ import {
   extractBackfillStatus,
   extractDuckDbOpenCounter,
   hasNoStoreCacheControl,
+  isHealthIssuesDeepLink,
+  pickActiveIndicatorForLifecycleTest,
   pickSafeBackfillControlSequence,
   validateAdvisorsPayload,
   validateAssessmentRulesPayload,
@@ -111,7 +114,9 @@ import {
   validateLaneTrendsPayload,
   validateNationalSummaryPayload,
   validateSubsystemsPayload,
+  type HealthPageTab,
   type InteractiveUiRequestRecord,
+  type JsonHttpObservation,
 } from "./subsystem-diagnostics.js";
 import {
   archiveScratchRestartIsSafe,
@@ -3242,13 +3247,29 @@ export class RegressionScenarios {
         const unauthRejected = unauth.status === 401 || unauth.status === 403 || unauth.status === 302;
         const check = validateUpsStatusPayload(payload);
         const hasNoStore = cacheControl.includes("no-store");
+        // On OSCAR v4.1.0+ 4-tab /health layout, UpsStatusPanel renders inside Tab 4 (?tab=infrastructure)
+        const infraTab = page.getByTestId("health-tab-infrastructure");
+        const infraTabVisible = await infraTab.isVisible().catch(() => false);
+        if (infraTabVisible) {
+          await infraTab.click();
+          await page.waitForURL(
+            (url) => normalizePathname(url.pathname) === "/health" && url.searchParams.get("tab") === "infrastructure",
+            {timeout: 5_000},
+          ).catch(() => undefined);
+          if (check.configured) {
+            await page.locator('[data-testid="ups-status-panel"]')
+              .waitFor({state: "visible", timeout: 5_000})
+              .catch(() => undefined);
+          }
+        }
         const panelCount = await page.locator('[data-testid="ups-status-panel"]').count();
         const uiVisibilityMatches = check.configured ? panelCount >= 0 : panelCount === 0;
         const passed = status === 200 && hasNoStore && unauthRejected && check.valid && uiVisibilityMatches;
         return {
           passed,
           observed: `status=${status}; cacheControl=${cacheControl || "missing"}; unauth=${unauth.status}; ` +
-            `configured=${check.configured}; upsStatus=${check.status}; valid=${check.valid}${check.reason ? ` (${check.reason})` : ""}; panelCount=${panelCount}`,
+            `configured=${check.configured}; upsStatus=${check.status}; valid=${check.valid}${check.reason ? ` (${check.reason})` : ""}; ` +
+            `infraTab=${infraTabVisible}; panelCount=${panelCount}`,
           evidence: passed ? "" : await this.screenshotOnFailure(page, "ups-status-check-failed"),
         };
       });
@@ -4248,7 +4269,7 @@ export class RegressionScenarios {
       });
 
       // 4. Fresh-storage Dashboard `/` collapsed-by-default exception strip + 1-click expand/restore
-      //    AND capture network/DuckDB metrics across `/` and `/health` loads
+      //    + deep-link to `/health?tab=issues` AND capture network/DuckDB metrics across `/` and all 4 `/health` tabs
       const observedInteractiveRequests: InteractiveUiRequestRecord[] = [];
       const duckDbCounterBefore = await probeDuckDbCounter();
       const beforeUiLoadIso = new Date().toISOString();
@@ -4256,9 +4277,9 @@ export class RegressionScenarios {
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "viewer",
-        action: "verify Dashboard collapsed-by-default Lane Status exception strip and 1-click expand/restore",
+        action: "verify Dashboard collapsed-by-default Lane Status exception strip, alarm title, 1-click expand/restore, and /health?tab=issues deep-link",
         target: "/",
-        expected: "with fresh browser storage, collapsed-lane-exception-strip renders by default so Active Alarm Table is above the fold, collapsed-lane-expand-btn reveals Lane Status cards, and collapsing restores cleanly",
+        expected: "with fresh browser storage, collapsed-lane-exception-strip renders by default so Active Alarm Table (dashboard-alarm-table-title) is above the fold, collapsed-lane-expand-btn reveals Lane Status cards, collapsing restores cleanly, and exception strip links to /health?tab=issues",
       }, async () => {
         return this.browser.withAuthenticatedUserContext(
           this.config.oscarUsername,
@@ -4274,6 +4295,7 @@ export class RegressionScenarios {
               const strip = freshPage.getByTestId("collapsed-lane-exception-strip");
               const expandBtn = freshPage.getByTestId("collapsed-lane-expand-btn");
               const eventWidget = freshPage.getByTestId("dashboard-widget-eventTable");
+              const alarmTableTitle = freshPage.getByTestId("dashboard-alarm-table-title");
               const cards = freshPage.locator('[data-testid^="lane-health-card-"]');
 
               const stripVisibleByDefault = await strip.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
@@ -4281,6 +4303,9 @@ export class RegressionScenarios {
                 .catch(() => false);
               const cardsCollapsedInitially = (await cards.count()) === 0;
               await eventWidget.waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+              const alarmTableTitleVisible = await alarmTableTitle.waitFor({state: "visible", timeout: 10_000})
+                .then(() => true)
+                .catch(() => false);
               const eventBox = await eventWidget.boundingBox().catch(() => null);
               const viewportHeight = freshPage.viewportSize()?.height ?? 1000;
               const alarmTableAboveFold = Boolean(eventBox && eventBox.y < viewportHeight);
@@ -4307,17 +4332,107 @@ export class RegressionScenarios {
                 {timeoutMs: 10_000, intervalMs: 150, description: "collapsed-lane-exception-strip to restore"},
               ).catch(() => false);
 
+              // Verify exception strip deep-link to `/health?tab=issues` (either direct strip link or popover link)
+              let deepLinkOk = true;
+              let deepLinkDetail = "skipped(not-collapsed)";
+              if (restoredCollapsed) {
+                const issuePillIds = [
+                  "exception-pill-maintenance",
+                  "exception-pill-cameras",
+                  "exception-pill-rpms",
+                  "exception-pill-tampers",
+                ] as const;
+                await poll(
+                  async () => {
+                    if (await strip.getByTestId("exception-pill-nominal").isVisible().catch(() => false)) {
+                      return true;
+                    }
+                    for (const pillId of issuePillIds) {
+                      if (await strip.getByTestId(pillId).isVisible().catch(() => false)) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  },
+                  Boolean,
+                  {timeoutMs: 8_000, intervalMs: 150, description: "collapsed-lane-exception-strip summary pills to hydrate"},
+                ).catch(() => false);
+
+                const directHealthLink = strip.locator('a[href*="/health"]').first();
+                const hasDirectLink = (await directHealthLink.count()) > 0 &&
+                  (await directHealthLink.isVisible().catch(() => false));
+                const directHref = hasDirectLink ? await directHealthLink.getAttribute("href").catch(() => null) : null;
+                const directHrefOk = !hasDirectLink || isHealthIssuesDeepLink(directHref);
+
+                let visibleIssuePill: Locator | null = null;
+                for (const pillId of issuePillIds) {
+                  const candidate = strip.getByTestId(pillId);
+                  if (await candidate.isVisible().catch(() => false)) {
+                    visibleIssuePill = candidate;
+                    break;
+                  }
+                }
+
+                let popoverHref: string | null = null;
+                let popoverHrefOk = true;
+                let linkToClick: Locator | null = hasDirectLink ? directHealthLink : null;
+
+                if (visibleIssuePill) {
+                  await visibleIssuePill.click();
+                  const popoverLink = freshPage.getByTestId("exception-popover-health-link");
+                  const popoverLinkVisible = await popoverLink.waitFor({state: "visible", timeout: 5_000})
+                    .then(() => true)
+                    .catch(() => false);
+                  popoverHref = popoverLinkVisible
+                    ? await popoverLink.getAttribute("href").catch(() => null)
+                    : null;
+                  popoverHrefOk = popoverLinkVisible && isHealthIssuesDeepLink(popoverHref);
+                  if (popoverLinkVisible) {
+                    linkToClick = popoverLink;
+                  }
+                }
+
+                if (linkToClick && directHrefOk && popoverHrefOk) {
+                  await linkToClick.click();
+                  const navigatedToIssues = await freshPage.waitForURL(
+                    (url) => normalizePathname(url.pathname) === "/health" && url.searchParams.get("tab") === "issues",
+                    {timeout: this.config.uiTimeoutMs},
+                  ).then(() => true, () => false);
+                  const issuesTab = freshPage.getByTestId("health-tab-issues");
+                  const issuesTabVisible = navigatedToIssues && await issuesTab.waitFor({
+                    state: "visible",
+                    timeout: this.config.uiTimeoutMs,
+                  }).then(() => true, () => false);
+                  const issuesTabSelected = issuesTabVisible && await poll(
+                    () => issuesTab.getAttribute("aria-selected", {timeout: 1_000}).catch(() => null),
+                    (val) => val === "true",
+                    {timeoutMs: 10_000, intervalMs: 150, description: "health-tab-issues selected via Dashboard deep-link"},
+                  ).then(() => true, () => false);
+                  deepLinkOk = navigatedToIssues && issuesTabSelected;
+                  deepLinkDetail = `href=${popoverHref ?? directHref ?? "none"},nav=${navigatedToIssues},tabSelected=${issuesTabSelected}`;
+                } else if (!hasDirectLink && !visibleIssuePill) {
+                  deepLinkOk = true;
+                  deepLinkDetail = "nominal-no-issues";
+                } else {
+                  deepLinkOk = false;
+                  deepLinkDetail = `invalid(directHref=${directHref ?? "none"},popoverHref=${popoverHref ?? "none"})`;
+                }
+              }
+
               const passed = stripVisibleByDefault &&
                 cardsCollapsedInitially &&
+                alarmTableTitleVisible &&
                 alarmTableAboveFold &&
                 expandedCardsCount > 0 &&
-                restoredCollapsed;
+                restoredCollapsed &&
+                deepLinkOk;
               const evidence = passed ? "" : await this.screenshotOnFailure(freshPage, "subsystem-diagnostics-dashboard-strip");
               return {
                 passed,
                 observed: `stripDefault=${stripVisibleByDefault}; collapsedInitially=${cardsCollapsedInitially}; ` +
+                  `alarmTableTitle=${alarmTableTitleVisible}; ` +
                   `alarmTableAboveFold=${alarmTableAboveFold}(y=${eventBox ? Math.round(eventBox.y) : "none"}); ` +
-                  `expandedCards=${expandedCardsCount}; restoredCollapsed=${restoredCollapsed}`,
+                  `expandedCards=${expandedCardsCount}; restoredCollapsed=${restoredCollapsed}; deepLink=${deepLinkDetail}`,
                 evidence,
               };
             } finally {
@@ -4329,72 +4444,80 @@ export class RegressionScenarios {
         );
       });
 
-      // 5. `/health` Diagnostics Console, Domain Tabs, Fleet Matrix & Admin Fleet Export Preview Dialog
+      // 5. `/health` 4-Tab Progressive-Disclosure Console (?tab=live|issues|fleet|infrastructure),
+      //    Diagnostics Console, Fleet Health Matrix, Assessment Rules, Backfill UI, & Export Preview Dialog
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "viewer",
-        action: "render /health diagnostics console, domain tabs, fleet health matrix, and FleetReliabilityExportDialog preview",
-        target: "/health",
-        expected: "diagnostics-console, diagnostics-domain-tabs, fleet-health-matrix, and admin FleetReliabilityExportDialog preview render cleanly without JS errors",
+        action: "verify /health 4-tab progressive-disclosure console (live, issues, fleet, infrastructure), FleetReliabilityExportDialog, rules panel, and backfill UI",
+        target: "/health?tab=live|issues|fleet|infrastructure",
+        expected: "Tab 1 (live) renders posture strip + lane table above the fold by default; Tab 2 (issues) renders diagnostics-console, domain tabs, and clean FleetReliabilityExportDialog; Tab 3 (fleet) renders fleet-health-matrix; Tab 4 (infrastructure) renders diagnostics-rules-panel and expected backfill UI; all 4 tabs sync ?tab= URL with 0 JS errors",
       }, async () => {
         const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
         const recordRequest = (req: Request) => {
           observedInteractiveRequests.push({method: req.method(), url: req.url()});
         };
+        const isTabSelected = async (testId: string): Promise<boolean> => {
+          const tab = page.getByTestId(testId);
+          const visible = await tab.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          if (!visible) return false;
+          return poll(
+            () => tab.getAttribute("aria-selected").catch(() => null),
+            (val) => val === "true",
+            {timeoutMs: 5_000, intervalMs: 100, description: `${testId} aria-selected=true`},
+          ).then(() => true, () => false);
+        };
+        const waitForTabParam = async (expectedTab: HealthPageTab): Promise<boolean> =>
+          page.waitForURL(
+            (url) => normalizePathname(url.pathname) === "/health" && url.searchParams.get("tab") === expectedTab,
+            {timeout: 10_000},
+          ).then(() => true, () => false);
+
         page.on("request", recordRequest);
         try {
+          // Tab 1 (default): Live Lanes (`?tab=live`)
           await this.goto(page, "/health");
+          const postureStripVisible = await page.getByTestId("health-posture-strip")
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          const pageTabsVisible = await page.getByTestId("health-page-tabs")
+            .waitFor({state: "visible", timeout: 10_000})
+            .then(() => true)
+            .catch(() => false);
+          const liveTabSelected = await isTabSelected("health-tab-live");
+          const liveLaneRows = page.locator('tbody tr[data-testid^="health-lane-"]');
+          const liveLanesVisible = await liveLaneRows.first()
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          const liveLaneCount = liveLanesVisible ? await liveLaneRows.count() : 0;
+          const filterAllVisible = await page.getByTestId("health-filter-all")
+            .waitFor({state: "visible", timeout: 10_000})
+            .then(() => true)
+            .catch(() => false);
+
+          // Tab 2: Diagnostics & Issues (`?tab=issues`)
+          const issuesTab = page.getByTestId("health-tab-issues");
+          let issuesUrlSynced = false;
+          let issuesTabSelected = false;
+          if (await issuesTab.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false)) {
+            await issuesTab.click();
+            issuesUrlSynced = await waitForTabParam("issues");
+            issuesTabSelected = await isTabSelected("health-tab-issues");
+          }
           const consoleEl = page.getByTestId("diagnostics-console");
           const domainTabs = page.getByTestId("diagnostics-domain-tabs");
-          const matrix = page.getByTestId("fleet-health-matrix");
           const openExportBtn = page.getByTestId("diagnostics-open-fleet-export-btn");
 
           const consoleVisible = await consoleEl.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
             .then(() => true)
             .catch(() => false);
-          const tabsVisible = await domainTabs.waitFor({state: "visible", timeout: 10_000})
+          const domainTabsVisible = await domainTabs.waitFor({state: "visible", timeout: 10_000})
             .then(() => true)
             .catch(() => false);
-          const matrixVisible = await matrix.waitFor({state: "visible", timeout: 10_000})
-            .then(() => true)
-            .catch(() => false);
-
-          // Verify historical backfill progress banner or quiet completion footer when active/completed
-          const liveSubsRes = await page.context().request.get(
-            this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems),
-            {headers: {Accept: "application/json"}},
-          ).catch(() => null);
-          let liveBackfill = extractBackfillStatus(probeJson);
-          if (liveSubsRes) {
-            try {
-              if (liveSubsRes.ok()) {
-                const body: unknown = await liveSubsRes.json().catch(() => null);
-                liveBackfill = extractBackfillStatus(body) ?? liveBackfill;
-              }
-            } finally {
-              await liveSubsRes.dispose();
-            }
-          }
-          const expectedBackfillTestId = expectedBackfillUiTestId(liveBackfill);
-          let backfillUiOk = true;
-          let backfillUiDetail = `state=${liveBackfill?.state ?? "none"}(expected=none)`;
-          if (expectedBackfillTestId) {
-            const bannerVisible = await page.getByTestId("subsystem-health-backfill-banner")
-              .waitFor({state: "visible", timeout: 8_000})
-              .then(() => true)
-              .catch(() => false);
-            const completeVisible = await page.getByTestId("subsystem-health-backfill-complete")
-              .waitFor({state: "visible", timeout: bannerVisible ? 500 : 8_000})
-              .then(() => true)
-              .catch(() => false);
-            if (expectedBackfillTestId === "subsystem-health-backfill-banner") {
-              // Accept immediate transition from RUNNING -> COMPLETED during render without flaking
-              backfillUiOk = bannerVisible || completeVisible;
-            } else {
-              backfillUiOk = completeVisible;
-            }
-            backfillUiDetail = `state=${liveBackfill?.state ?? "unknown"}(expected=${expectedBackfillTestId},banner=${bannerVisible},complete=${completeVisible})`;
-          }
 
           let exportDialogVisible = false;
           let checklistVisible = false;
@@ -4430,17 +4553,111 @@ export class RegressionScenarios {
             }
           }
 
+          // Tab 3: Fleet Health Matrix (`?tab=fleet`)
+          const fleetTab = page.getByTestId("health-tab-fleet");
+          let fleetUrlSynced = false;
+          let fleetTabSelected = false;
+          if (await fleetTab.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false)) {
+            await fleetTab.click();
+            fleetUrlSynced = await waitForTabParam("fleet");
+            fleetTabSelected = await isTabSelected("health-tab-fleet");
+          }
+          const matrixVisible = await page.getByTestId("fleet-health-matrix")
+            .waitFor({state: "visible", timeout: Math.max(10_000, this.config.uiTimeoutMs)})
+            .then(() => true)
+            .catch(() => false);
+
+          // Tab 4: Infrastructure, Assessment Rules & Backfill UI (`?tab=infrastructure`)
+          const infraTab = page.getByTestId("health-tab-infrastructure");
+          let infraUrlSynced = false;
+          let infraTabSelected = false;
+          if (await infraTab.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false)) {
+            await infraTab.click();
+            infraUrlSynced = await waitForTabParam("infrastructure");
+            infraTabSelected = await isTabSelected("health-tab-infrastructure");
+          }
+          const rulesPanelVisible = await page.getByTestId("diagnostics-rules-panel")
+            .waitFor({state: "visible", timeout: Math.max(10_000, this.config.uiTimeoutMs)})
+            .then(() => true)
+            .catch(() => false);
+
+          // Verify historical backfill progress banner (above tabs when RUNNING/PAUSED/FAILED)
+          // or quiet completion footer (in Tab 4 when COMPLETED)
+          const liveSubsRes = await page.context().request.get(
+            this.viewerUrl(DIAGNOSTICS_ENDPOINTS.subsystems),
+            {headers: {Accept: "application/json"}},
+          ).catch(() => null);
+          let liveBackfill = extractBackfillStatus(probeJson);
+          if (liveSubsRes) {
+            try {
+              if (liveSubsRes.ok()) {
+                const body: unknown = await liveSubsRes.json().catch(() => null);
+                liveBackfill = extractBackfillStatus(body) ?? liveBackfill;
+              }
+            } finally {
+              await liveSubsRes.dispose();
+            }
+          }
+          const expectedBackfillTestId = expectedBackfillUiTestId(liveBackfill);
+          let backfillUiOk = true;
+          let backfillUiDetail = `state=${liveBackfill?.state ?? "none"}(expected=none)`;
+          if (expectedBackfillTestId === "subsystem-health-backfill-banner") {
+            const bannerVisible = await page.getByTestId("subsystem-health-backfill-banner")
+              .waitFor({state: "visible", timeout: 8_000})
+              .then(() => true)
+              .catch(() => false);
+            const completeVisible = bannerVisible
+              ? false
+              : await page.getByTestId("subsystem-health-backfill-complete")
+                .waitFor({state: "visible", timeout: 8_000})
+                .then(() => true)
+                .catch(() => false);
+            // Accept immediate transition from RUNNING -> COMPLETED during render without flaking
+            backfillUiOk = bannerVisible || completeVisible;
+            backfillUiDetail = `state=${liveBackfill?.state ?? "unknown"}(expected=${expectedBackfillTestId},banner=${bannerVisible},complete=${completeVisible})`;
+          } else if (expectedBackfillTestId === "subsystem-health-backfill-complete") {
+            const completeVisible = await page.getByTestId("subsystem-health-backfill-complete")
+              .waitFor({state: "visible", timeout: 8_000})
+              .then(() => true)
+              .catch(() => false);
+            backfillUiOk = completeVisible;
+            backfillUiDetail = `state=${liveBackfill?.state ?? "unknown"}(expected=${expectedBackfillTestId},complete=${completeVisible})`;
+          }
+
           const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
           const zeroPageErrors = afterPageErrors === beforePageErrors;
-          const passed = consoleVisible && tabsVisible && matrixVisible && backfillUiOk &&
-            exportDialogVisible && checklistVisible && previewJsonVisible && previewJsonClean && zeroPageErrors;
+          const passed = postureStripVisible &&
+            pageTabsVisible &&
+            liveTabSelected &&
+            liveLanesVisible &&
+            liveLaneCount > 0 &&
+            filterAllVisible &&
+            issuesUrlSynced &&
+            issuesTabSelected &&
+            consoleVisible &&
+            domainTabsVisible &&
+            exportDialogVisible &&
+            checklistVisible &&
+            previewJsonVisible &&
+            previewJsonClean &&
+            fleetUrlSynced &&
+            fleetTabSelected &&
+            matrixVisible &&
+            infraUrlSynced &&
+            infraTabSelected &&
+            rulesPanelVisible &&
+            backfillUiOk &&
+            zeroPageErrors;
           const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-health-console");
           return {
             passed,
-            observed: `console=${consoleVisible}; tabs=${tabsVisible}; matrix=${matrixVisible}; ` +
-              `backfillUi=${backfillUiDetail}; ` +
-              `exportDialog=${exportDialogVisible}; checklist=${checklistVisible}; previewJson=${previewJsonVisible}; ` +
-              `previewClean=${previewJsonClean}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+            observed: `postureStrip=${postureStripVisible}; pageTabs=${pageTabsVisible}; ` +
+              `live(selected=${liveTabSelected},lanes=${liveLaneCount},filterAll=${filterAllVisible}); ` +
+              `issues(url=${issuesUrlSynced},selected=${issuesTabSelected},console=${consoleVisible},domainTabs=${domainTabsVisible},` +
+              `exportDialog=${exportDialogVisible},checklist=${checklistVisible},previewJson=${previewJsonVisible},previewClean=${previewJsonClean}); ` +
+              `fleet(url=${fleetUrlSynced},selected=${fleetTabSelected},matrix=${matrixVisible}); ` +
+              `infra(url=${infraUrlSynced},selected=${infraTabSelected},rules=${rulesPanelVisible},backfillUi=${backfillUiDetail}); ` +
+              `newPageErrors=${afterPageErrors - beforePageErrors}`,
             evidence,
           };
         } finally {
@@ -4448,13 +4665,13 @@ export class RegressionScenarios {
         }
       });
 
-      // 6. Zero interactive DuckDB opens across `/` and `/health` loads
+      // 6. Zero interactive DuckDB opens across `/` and all 4 `/health` tabs
       await this.check({
         scenario: "subsystem-diagnostics",
         category: "performance",
-        action: "verify 0 interactive DuckDB session opens during / and /health loads",
-        target: "/ and /health",
-        expected: "loading Dashboard and Status of Health opens 0 interactive DuckDB sessions",
+        action: "verify 0 interactive DuckDB session opens during / and all 4 /health tab loads",
+        target: "/ and /health?tab=live|issues|fleet|infrastructure",
+        expected: "loading Dashboard and all 4 Status of Health tabs opens 0 interactive DuckDB sessions",
       }, async () => {
         const duckDbCounterAfter = await probeDuckDbCounter();
         const backendLogs = await readBackendLogsSince(beforeUiLoadIso);
@@ -4506,6 +4723,99 @@ export class RegressionScenarios {
           passed,
           observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; newPageErrors=${afterPageErrors - beforePageErrors}`,
           evidence,
+        };
+      });
+
+      // 8. Non-destructive DEFER_FOR_MAINTENANCE -> RESOLVE -> REOPEN indicator lifecycle
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify non-destructive DEFER_FOR_MAINTENANCE, RESOLVE (post-resolvedAt cutoff), and REOPEN indicator lifecycle",
+        target: "/sensorhub/oscar/diagnostics/subsystems/{indicatorId}/acknowledge",
+        expected: "DEFER_FOR_MAINTENANCE keeps indicator visible on default GET /subsystems as DEFERRED_MAINTENANCE with updated exceptionStrip counts; RESOLVE sets resolvedAt and hides on default GET while visible on includeDismissed=true; REOPEN restores cleanly to ACTIVE (or passes cleanly with 0 active indicators on nominal site)",
+      }, async () => {
+        const fetchSubsystems = async (includeDismissed: boolean): Promise<JsonHttpObservation> => {
+          const path = includeDismissed
+            ? `${DIAGNOSTICS_ENDPOINTS.subsystems}?includeDismissed=true`
+            : DIAGNOSTICS_ENDPOINTS.subsystems;
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const baseline = await fetchSubsystems(false);
+        if (baseline.status !== 200) {
+          return {
+            passed: false,
+            observed: `baseline GET /subsystems returned HTTP ${baseline.status}`,
+          };
+        }
+        const picked = pickActiveIndicatorForLifecycleTest(baseline.body);
+        if (!picked) {
+          return {
+            passed: true,
+            observed: "0 active indicators on nominal site; defer/resolve/reopen lifecycle check passed cleanly",
+          };
+        }
+
+        const {indicator: original, exceptionStrip: beforeStrip} = picked;
+        const ackEndpoint = DIAGNOSTICS_ENDPOINTS.acknowledgeIndicator(original.indicatorId);
+        const postAcknowledge = async (
+          action: "DEFER_FOR_MAINTENANCE" | "RESOLVE" | "REOPEN",
+          note: string,
+        ): Promise<JsonHttpObservation> => {
+          const res = await page.context().request.post(this.viewerUrl(ackEndpoint), {
+            headers: csrfHeaders,
+            data: {action, note},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        let deferPost: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let afterDeferDefault: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let resolvePost: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let afterResolveDefault: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let afterResolveIncluded: JsonHttpObservation = {status: 0, noStore: false, body: null};
+        let reopenPost: JsonHttpObservation | null = null;
+        let afterReopenDefault: JsonHttpObservation | null = null;
+
+        try {
+          deferPost = await postAcknowledge("DEFER_FOR_MAINTENANCE", "regression defer check");
+          afterDeferDefault = await fetchSubsystems(false);
+
+          resolvePost = await postAcknowledge("RESOLVE", "regression resolve check");
+          afterResolveDefault = await fetchSubsystems(false);
+          afterResolveIncluded = await fetchSubsystems(true);
+        } finally {
+          reopenPost = await postAcknowledge("REOPEN", "regression restore").catch(() => null);
+          afterReopenDefault = await fetchSubsystems(false).catch(() => null);
+        }
+
+        const assessment = assessIndicatorLifecycleTransitions({
+          original,
+          beforeStrip,
+          deferPost,
+          afterDeferDefault,
+          resolvePost,
+          afterResolveDefault,
+          afterResolveIncluded,
+          reopenPost,
+          afterReopenDefault,
+        });
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
         };
       });
     } finally {
