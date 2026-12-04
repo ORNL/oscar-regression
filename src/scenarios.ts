@@ -5939,7 +5939,7 @@ export class RegressionScenarios {
           await this.goto(page, `/health${search}`);
           await page.getByText("This operational-view URL is invalid. No lanes have been loaded.", {exact: true})
             .waitFor({timeout: this.config.uiTimeoutMs});
-          const rows = await page.locator('[data-testid^="health-lane-"]').count();
+          const rows = await page.locator('tbody tr[data-testid^="health-lane-"]').count();
           return {passed: rows === 0, observed: `invalid-view warning visible; health rows=${rows}`};
         });
       }
@@ -6017,7 +6017,7 @@ export class RegressionScenarios {
             .waitFor({timeout: this.config.uiTimeoutMs});
           await scopedViewIndicatorLocator(page, key).waitFor({timeout: this.config.uiTimeoutMs});
 
-          const rows = page.locator('[data-testid^="health-lane-"]');
+          const rows = page.locator('tbody tr[data-testid^="health-lane-"]');
           const readLaneNames = async () => (await rows.evaluateAll((elements) => elements
             .map((element) => element.getAttribute("data-testid")?.replace(/^health-lane-/, "") ?? "")
             .filter(Boolean))).sort();
@@ -11924,10 +11924,11 @@ export class RegressionScenarios {
       if (!archived.generationId) {
         throw new Error("Whole-child retirement produced no queryable archive generation");
       }
-      this.reporter.storageMetric(storageMetricFromProbe(
+      const afterWholeChildRetirement = storageMetricFromProbe(
         "storage-lifecycle-after-whole-child-retirement",
         await probe.runJson("snapshot"),
-      ));
+      );
+      this.reporter.storageMetric(afterWholeChildRetirement);
       const exportDisruptionPhase = "storage-lifecycle-export-disruption";
       await this.metrics.sample();
       this.reporter.expectRemoteMetricDisruptionPhase(exportDisruptionPhase);
@@ -12112,20 +12113,27 @@ export class RegressionScenarios {
           let stableMetadataSignature = "";
           let stableMetadataSamples = 0;
           let previousManifestFiles = -1;
+          let previousJpegFiles = -1;
           const mediaBeforeBackup = await poll(
             async () => assessMediaMetadataHealth(
               await probe.runJson("media-metadata-health"),
             ),
             (value) => {
               // Stabilize processed/deletion index buckets across 3 clean samples while allowing
-              // live non-reserved lanes to monotonically append complete 5-JPEG manifest sets.
+              // live non-reserved lanes to monotonically append new complete manifest sets on top
+              // of historical or secondary-pruned 1-frame primary manifests (frame-3.jpg).
               const signature = [value.processedIndexFiles, value.deletionIndexFiles].join(":");
-              const manifestsMonotonic = previousManifestFiles < 0 ||
-                value.retainedManifestFiles >= previousManifestFiles;
-              const fiveFrameParity = value.retainedJpegFiles === value.retainedManifestFiles * 5;
+              const manifestsDelta = previousManifestFiles < 0
+                ? 0 : value.retainedManifestFiles - previousManifestFiles;
+              const jpegsDelta = previousJpegFiles < 0
+                ? 0 : value.retainedJpegFiles - previousJpegFiles;
+              const manifestsMonotonic = manifestsDelta >= 0;
+              const jpegsConsistent = value.retainedJpegFiles >= value.retainedManifestFiles &&
+                jpegsDelta >= manifestsDelta;
               previousManifestFiles = value.retainedManifestFiles;
+              previousJpegFiles = value.retainedJpegFiles;
               stableMetadataSamples = signature === stableMetadataSignature &&
-                  manifestsMonotonic && fiveFrameParity
+                  manifestsMonotonic && jpegsConsistent
                 ? stableMetadataSamples + 1 : 1;
               stableMetadataSignature = signature;
               return mediaMetadataHealthIsSafe(value, true) && stableMetadataSamples >= 3;
@@ -12202,23 +12210,39 @@ export class RegressionScenarios {
         target: "PostgreSQL observation lifecycle",
         expected: "whole-child raw retirement adds no observation-row DELETE calls and uses at most 512 MiB of PostgreSQL temporary data",
       }, async () => {
-        const delta = (field: keyof typeof lifecycleBefore): number | null => {
-          const before = lifecycleBefore[field];
-          const after = lifecycleAfter[field];
+        const deltaBetween = (
+          start: typeof lifecycleBefore,
+          end: typeof lifecycleBefore,
+          field: keyof typeof lifecycleBefore,
+        ): number | null => {
+          const before = start[field];
+          const after = end[field];
           return typeof before === "number" && typeof after === "number" ? after - before : null;
         };
-        const tempBytes = delta("tempBytes");
-        const rawTempBlocks = delta("statementTempBlocksWritten");
+        // Measure temp spill specifically across whole-child raw retirement (before ->
+        // afterWholeChildRetirement) so post-retirement full-catalog backup verification queries
+        // over 10-year (175k+ generation) archives are not conflated with retirement work.
+        const tempBytes = deltaBetween(lifecycleBefore, afterWholeChildRetirement, "tempBytes");
+        const rawTempBlocks = deltaBetween(
+          lifecycleBefore, afterWholeChildRetirement, "statementTempBlocksWritten",
+        );
         // pg_stat_statements evicts least-frequently-used entries under pg_stat_statements.max
         // during full multi-scenario runs while pg_stat_database.temp_bytes remains strictly monotonic.
         const tempBlocks = rawTempBlocks !== null && tempBytes !== null && tempBytes >= 0
           ? Math.max(0, rawTempBlocks)
           : rawTempBlocks;
-        const deleteCalls = delta("observationDeleteCalls");
-        const deleteRows = delta("observationDeleteRows");
-        const singletonDeletes = delta("legacySingletonObservationDeleteCalls");
-        const batchedDeleteCalls = delta("batchedObservationDeleteCalls");
-        const batchedDeleteRows = delta("batchedObservationDeleteRows");
+        const totalLifecycleTempBytes = deltaBetween(lifecycleBefore, lifecycleAfter, "tempBytes");
+        const deleteCalls = deltaBetween(lifecycleBefore, lifecycleAfter, "observationDeleteCalls");
+        const deleteRows = deltaBetween(lifecycleBefore, lifecycleAfter, "observationDeleteRows");
+        const singletonDeletes = deltaBetween(
+          lifecycleBefore, lifecycleAfter, "legacySingletonObservationDeleteCalls",
+        );
+        const batchedDeleteCalls = deltaBetween(
+          lifecycleBefore, lifecycleAfter, "batchedObservationDeleteCalls",
+        );
+        const batchedDeleteRows = deltaBetween(
+          lifecycleBefore, lifecycleAfter, "batchedObservationDeleteRows",
+        );
         const unaccountedSingletonDeletes = singletonDeletes === null
           ? null
           : singletonDeletes;
@@ -12234,6 +12258,7 @@ export class RegressionScenarios {
           unaccountedSingletonDeletes === 0;
         return {passed, observed: JSON.stringify({
           tempBytes, statementTempBlocksWritten: tempBlocks,
+          totalLifecycleTempBytes,
           observationDeleteCalls: deleteCalls,
           observationDeleteRows: deleteRows,
           legacySingletonObservationDeleteCalls: singletonDeletes,

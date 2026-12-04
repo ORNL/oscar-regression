@@ -614,6 +614,14 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
     state: "ACTIVE",
   };
   const maintInd = validSubsystemsFixture().indicators[0]!;
+  const otherMaintInd = {
+    ...maintInd,
+    indicatorId: "00000000-0000-4100-8000-000000000003",
+    dtcCode: "DIAG-GAMMA-HV-SHORT",
+    targetUid: "urn:osh:system:lane:lane-50",
+    targetLabel: "Lane50",
+    state: "ACTIVE",
+  };
   const multiActive = {
     ...validSubsystemsFixture(),
     exceptionStrip: {
@@ -622,7 +630,7 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
       advisoryCount: 1,
       deferredMaintenanceCount: 0,
     },
-    indicators: [advisoryInd, maintInd],
+    indicators: [advisoryInd, maintInd, otherMaintInd],
   };
   const picked = pickActiveIndicatorForLifecycleTest(multiActive);
   assert.ok(picked);
@@ -650,7 +658,7 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
           activeMaintenanceCount: 1,
           deferredMaintenanceCount: 1,
         },
-        indicators: [advisoryInd, deferredInd],
+        indicators: [advisoryInd, deferredInd, otherMaintInd],
       },
     },
     resolvePost: {status: 200, noStore: true, body: {indicator: resolvedInd}},
@@ -664,7 +672,7 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
           activeMaintenanceCount: 1,
           deferredMaintenanceCount: 0,
         },
-        indicators: [advisoryInd],
+        indicators: [advisoryInd, otherMaintInd],
       },
     },
     afterResolveIncluded: {
@@ -672,7 +680,7 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
       noStore: true,
       body: {
         ...multiActive,
-        indicators: [advisoryInd, resolvedInd],
+        indicators: [advisoryInd, resolvedInd, otherMaintInd],
       },
     },
     reopenPost: {status: 200, noStore: true, body: {indicator: reopenedInd}},
@@ -689,6 +697,34 @@ test("pickActiveIndicatorForLifecycleTest and assessIndicatorLifecycleTransition
   assert.equal(happyResult.resolveOk, true);
   assert.equal(happyResult.reopenOk, true);
   assert.deepEqual(happyResult.failures, []);
+
+  // Concurrent unrelated MAINTENANCE indicator arriving during evaluateNow() does not flake defer check
+  const concurrentHostInd = {
+    ...maintInd,
+    indicatorId: "ind-host-001",
+    dtcCode: "DIAG-HOST-STORAGE-THERMAL",
+    targetUid: "oscar-host",
+    targetLabel: "OSCAR Host Server",
+    state: "ACTIVE",
+  };
+  const concurrentDefer = assessIndicatorLifecycleTransitions({
+    ...happyObs,
+    afterDeferDefault: {
+      status: 200,
+      noStore: true,
+      body: {
+        ...multiActive,
+        exceptionStrip: {
+          ...multiActive.exceptionStrip,
+          activeMaintenanceCount: 2,
+          deferredMaintenanceCount: 1,
+        },
+        indicators: [advisoryInd, deferredInd, {...maintInd, indicatorId: "ind-other-maint", state: "ACTIVE"}, concurrentHostInd],
+      },
+    },
+  });
+  assert.equal(concurrentDefer.passed, true);
+  assert.equal(concurrentDefer.deferOk, true);
 
   // ADVISORY indicator does not require activeMaintenanceCount decrement
   const advisoryOnly = {
