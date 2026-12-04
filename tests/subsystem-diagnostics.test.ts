@@ -1631,8 +1631,11 @@ test("Base45, zlib, OSCAR-MH:1: handoff QR decoding, and OSCAR-SR:1: service rec
   assert.throws(() => decodeHandoffQrFrames(receiptFrames), /expected prefix/);
   assert.throws(() => decodeServiceReceiptQrFrames(handoffFrames), /expected prefix/);
   assert.throws(() => decodeHandoffQrFrames(handoffFrames.slice(0, -1)), /Incomplete QR sequence/);
+  const conflictingFirst = `${handoffFrames[0]!.slice(0, -1)}${
+    handoffFrames[0]!.endsWith("0") ? "1" : "0"
+  }`;
   assert.throws(
-    () => decodeHandoffQrFrames([handoffFrames[0]!, `${handoffFrames[0]!.slice(0, -1)}0`]),
+    () => decodeHandoffQrFrames([handoffFrames[0]!, conflictingFirst]),
     /Conflicting duplicate/,
   );
 
