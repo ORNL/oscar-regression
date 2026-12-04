@@ -73,6 +73,7 @@ export const DIAGNOSTICS_ENDPOINTS = {
   subsystems: "/sensorhub/oscar/diagnostics/subsystems",
   acknowledgeIndicator: (indicatorId: string): string =>
     `/sensorhub/oscar/diagnostics/subsystems/${encodeURIComponent(indicatorId)}/acknowledge`,
+  acknowledgeBatch: "/sensorhub/oscar/diagnostics/subsystems/acknowledge-batch",
   nationalSummary: "/sensorhub/oscar/diagnostics/national-summary",
   advisors: "/sensorhub/oscar/diagnostics/advisors",
   rules: "/sensorhub/oscar/diagnostics/rules",
@@ -138,18 +139,22 @@ export interface SubsystemDiagnosticsRbacObservation {
   unauthPostAnnotationStatus: number;
   unauthPostFleetExportStatus: number;
   unauthPostBackfillStatus?: number;
+  unauthPostAcknowledgeBatchStatus?: number;
   adminPostAnnotationStatus: number;
   adminPostFleetExportStatus: number;
   adminPostBackfillStatus?: number;
+  adminPostAcknowledgeBatchStatus?: number;
   viewerChecksExecuted: boolean;
   viewerGetSubsystemsStatus?: number;
   viewerPostAnnotationStatus?: number;
   viewerPostFleetExportStatus?: number;
   viewerPostBackfillStatus?: number;
+  viewerPostAcknowledgeBatchStatus?: number;
   operatorChecksExecuted: boolean;
   operatorPostAnnotationStatus?: number;
   operatorPostFleetExportStatus?: number;
   operatorPostBackfillStatus?: number;
+  operatorPostAcknowledgeBatchStatus?: number;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -930,47 +935,63 @@ export function assessSubsystemDiagnosticsRbac(
 ): {passed: boolean; summary: string} {
   const unauthBackfillOk = obs.unauthPostBackfillStatus === undefined ||
     isAuthRejectedStatus(obs.unauthPostBackfillStatus);
+  const unauthBatchOk = obs.unauthPostAcknowledgeBatchStatus === undefined ||
+    isAuthRejectedStatus(obs.unauthPostAcknowledgeBatchStatus);
   const unauthOk = isAuthRejectedStatus(obs.unauthGetSubsystemsStatus) &&
     isAuthRejectedStatus(obs.unauthPostAnnotationStatus) &&
     isAuthRejectedStatus(obs.unauthPostFleetExportStatus) &&
-    unauthBackfillOk;
+    unauthBackfillOk &&
+    unauthBatchOk;
 
   const adminBackfillOk = obs.adminPostBackfillStatus === undefined ||
     obs.adminPostBackfillStatus === 200;
+  const adminBatchOk = obs.adminPostAcknowledgeBatchStatus === undefined ||
+    obs.adminPostAcknowledgeBatchStatus === 200;
   const adminOk = (obs.adminPostAnnotationStatus === 200 || obs.adminPostAnnotationStatus === 201) &&
     obs.adminPostFleetExportStatus === 200 &&
-    adminBackfillOk;
+    adminBackfillOk &&
+    adminBatchOk;
 
   const viewerBackfillOk = obs.viewerPostBackfillStatus === undefined ||
     isStrictAuthDeniedStatus(obs.viewerPostBackfillStatus);
+  const viewerBatchOk = obs.viewerPostAcknowledgeBatchStatus === undefined ||
+    isStrictAuthDeniedStatus(obs.viewerPostAcknowledgeBatchStatus);
   const viewerOk = !obs.viewerChecksExecuted || (
     obs.viewerGetSubsystemsStatus === 200 &&
     isStrictAuthDeniedStatus(obs.viewerPostAnnotationStatus ?? 0) &&
     isStrictAuthDeniedStatus(obs.viewerPostFleetExportStatus ?? 0) &&
-    viewerBackfillOk
+    viewerBackfillOk &&
+    viewerBatchOk
   );
 
   const operatorBackfillOk = obs.operatorPostBackfillStatus === undefined ||
     isStrictAuthDeniedStatus(obs.operatorPostBackfillStatus);
+  const operatorBatchOk = obs.operatorPostAcknowledgeBatchStatus === undefined ||
+    obs.operatorPostAcknowledgeBatchStatus === 200;
   const operatorOk = !obs.operatorChecksExecuted || (
     (obs.operatorPostAnnotationStatus === 200 || obs.operatorPostAnnotationStatus === 201) &&
     isStrictAuthDeniedStatus(obs.operatorPostFleetExportStatus ?? 0) &&
-    operatorBackfillOk
+    operatorBackfillOk &&
+    operatorBatchOk
   );
 
   const passed = unauthOk && adminOk && viewerOk && operatorOk;
   const summary = [
     `unauth(get=${obs.unauthGetSubsystemsStatus},ann=${obs.unauthPostAnnotationStatus},export=${obs.unauthPostFleetExportStatus}` +
-      `${obs.unauthPostBackfillStatus !== undefined ? `,backfill=${obs.unauthPostBackfillStatus}` : ""})`,
+      `${obs.unauthPostBackfillStatus !== undefined ? `,backfill=${obs.unauthPostBackfillStatus}` : ""}` +
+      `${obs.unauthPostAcknowledgeBatchStatus !== undefined ? `,batch=${obs.unauthPostAcknowledgeBatchStatus}` : ""})`,
     `admin(ann=${obs.adminPostAnnotationStatus},export=${obs.adminPostFleetExportStatus}` +
-      `${obs.adminPostBackfillStatus !== undefined ? `,backfill=${obs.adminPostBackfillStatus}` : ""})`,
+      `${obs.adminPostBackfillStatus !== undefined ? `,backfill=${obs.adminPostBackfillStatus}` : ""}` +
+      `${obs.adminPostAcknowledgeBatchStatus !== undefined ? `,batch=${obs.adminPostAcknowledgeBatchStatus}` : ""})`,
     obs.viewerChecksExecuted
       ? `viewer(get=${obs.viewerGetSubsystemsStatus},ann=${obs.viewerPostAnnotationStatus},export=${obs.viewerPostFleetExportStatus}` +
-        `${obs.viewerPostBackfillStatus !== undefined ? `,backfill=${obs.viewerPostBackfillStatus}` : ""})`
+        `${obs.viewerPostBackfillStatus !== undefined ? `,backfill=${obs.viewerPostBackfillStatus}` : ""}` +
+        `${obs.viewerPostAcknowledgeBatchStatus !== undefined ? `,batch=${obs.viewerPostAcknowledgeBatchStatus}` : ""})`
       : "viewer=skipped(local-user-api-unavailable)",
     obs.operatorChecksExecuted
       ? `operator(ann=${obs.operatorPostAnnotationStatus},export=${obs.operatorPostFleetExportStatus}` +
-        `${obs.operatorPostBackfillStatus !== undefined ? `,backfill=${obs.operatorPostBackfillStatus}` : ""})`
+        `${obs.operatorPostBackfillStatus !== undefined ? `,backfill=${obs.operatorPostBackfillStatus}` : ""}` +
+        `${obs.operatorPostAcknowledgeBatchStatus !== undefined ? `,batch=${obs.operatorPostAcknowledgeBatchStatus}` : ""})`
       : "operator=skipped",
   ].join("; ");
   return {passed, summary};
@@ -1252,5 +1273,820 @@ export function assessIndicatorLifecycleTransitions(
     reopenOk,
     summary,
     failures,
+  };
+}
+
+// ============================================================================
+// 1. Bulk Multi-Select Maintenance Issue Triage (#97/#84)
+// ============================================================================
+
+export interface BatchAcknowledgeExpectation {
+  requestedCount: number;
+  expectedUpdatedIds: readonly string[];
+  expectedNotFoundIds: readonly string[];
+  expectedState?: string;
+}
+
+export interface BulkAcknowledgeRoundTripObservation {
+  pickedIds: readonly string[];
+  syntheticNotFoundId: string;
+  deferPost: JsonHttpObservation;
+  afterDeferDefault: JsonHttpObservation | null;
+  reopenPost: JsonHttpObservation | null;
+  afterReopenDefault: JsonHttpObservation | null;
+}
+
+export interface BulkAcknowledgeRoundTripAssessment {
+  passed: boolean;
+  deferOk: boolean;
+  reopenOk: boolean;
+  nominalMode: boolean;
+  summary: string;
+  failures: string[];
+}
+
+/**
+ * Pick up to `maxCount` (default 2) distinct ACTIVE indicators from GET /subsystems
+ * for the non-destructive bulk DEFER_FOR_MAINTENANCE -> REOPEN check. Prefers
+ * CRITICAL/MAINTENANCE indicators first, returning [] on a nominal site.
+ */
+export function pickActiveIndicatorsForBulkTest(
+  payload: unknown,
+  maxCount = 2,
+): DiagnosticIndicatorSummary[] {
+  if (!isRecord(payload) || !Array.isArray(payload.indicators) || maxCount <= 0) return [];
+  const prioritized: DiagnosticIndicatorSummary[] = [];
+  const advisory: DiagnosticIndicatorSummary[] = [];
+  const seen = new Set<string>();
+  for (const item of payload.indicators) {
+    const parsed = parseIndicatorSummary(item);
+    if (!parsed || parsed.state !== "ACTIVE" || seen.has(parsed.indicatorId)) continue;
+    seen.add(parsed.indicatorId);
+    if (parsed.severity === "CRITICAL" || parsed.severity === "MAINTENANCE") {
+      prioritized.push(parsed);
+    } else {
+      advisory.push(parsed);
+    }
+  }
+  return [...prioritized, ...advisory].slice(0, maxCount);
+}
+
+/** Validate POST /sensorhub/oscar/diagnostics/subsystems/acknowledge-batch JSON response. */
+export function validateAcknowledgeBatchPayload(
+  payload: unknown,
+  expected: BatchAcknowledgeExpectation,
+): ContractValidationResult {
+  if (!isRecord(payload)) return {valid: false, reason: "acknowledge-batch payload must be an object"};
+  if (payload.requestedCount !== expected.requestedCount) {
+    return {
+      valid: false,
+      reason: `requestedCount=${String(payload.requestedCount)} (expected ${expected.requestedCount})`,
+    };
+  }
+  if (payload.updatedCount !== expected.expectedUpdatedIds.length) {
+    return {
+      valid: false,
+      reason: `updatedCount=${String(payload.updatedCount)} (expected ${expected.expectedUpdatedIds.length})`,
+    };
+  }
+  if (payload.notFoundCount !== expected.expectedNotFoundIds.length) {
+    return {
+      valid: false,
+      reason: `notFoundCount=${String(payload.notFoundCount)} (expected ${expected.expectedNotFoundIds.length})`,
+    };
+  }
+  if (!Array.isArray(payload.indicators)) {
+    return {valid: false, reason: "indicators must be an array"};
+  }
+  if (payload.indicators.length !== expected.expectedUpdatedIds.length) {
+    return {
+      valid: false,
+      reason: `indicators.length=${payload.indicators.length} (expected ${expected.expectedUpdatedIds.length})`,
+    };
+  }
+  const returnedById = new Map<string, DiagnosticIndicatorSummary>();
+  for (const item of payload.indicators) {
+    const parsed = parseIndicatorSummary(item);
+    if (!parsed) return {valid: false, reason: "acknowledge-batch returned malformed indicator entry"};
+    returnedById.set(parsed.indicatorId, parsed);
+  }
+  for (const id of expected.expectedUpdatedIds) {
+    const ind = returnedById.get(id);
+    if (!ind) return {valid: false, reason: `updated indicator ${id} missing from batch response`};
+    if (expected.expectedState && ind.state !== expected.expectedState) {
+      return {
+        valid: false,
+        reason: `indicator ${id} state=${ind.state} (expected ${expected.expectedState})`,
+      };
+    }
+  }
+  if (!Array.isArray(payload.notFoundIds)) {
+    return {valid: false, reason: "notFoundIds must be an array"};
+  }
+  const notFoundSet = new Set(payload.notFoundIds.filter((v): v is string => typeof v === "string"));
+  for (const missingId of expected.expectedNotFoundIds) {
+    if (!notFoundSet.has(missingId)) {
+      return {valid: false, reason: `notFoundIds missing expected synthetic ID ${missingId}`};
+    }
+  }
+  if (payload.notFoundIds.length !== expected.expectedNotFoundIds.length) {
+    return {
+      valid: false,
+      reason: `notFoundIds.length=${payload.notFoundIds.length} (expected ${expected.expectedNotFoundIds.length})`,
+    };
+  }
+  if (!Array.isArray(payload.serviceAnnotations)) {
+    return {valid: false, reason: "serviceAnnotations must be an array"};
+  }
+  return {valid: true};
+}
+
+/**
+ * Assess the complete non-destructive bulk POST /subsystems/acknowledge-batch
+ * DEFER_FOR_MAINTENANCE -> REOPEN round-trip (or nominal 0-indicator contract check).
+ */
+export function assessBulkAcknowledgeRoundTrip(
+  obs: BulkAcknowledgeRoundTripObservation,
+): BulkAcknowledgeRoundTripAssessment {
+  const failures: string[] = [];
+  const nominalMode = obs.pickedIds.length === 0;
+
+  if (obs.deferPost.status !== 200) {
+    failures.push(`bulk defer POST status=${obs.deferPost.status}`);
+  }
+  if (!obs.deferPost.noStore) {
+    failures.push("bulk defer POST missing Cache-Control: no-store");
+  }
+  const deferContract = validateAcknowledgeBatchPayload(obs.deferPost.body, {
+    requestedCount: obs.pickedIds.length + 1,
+    expectedUpdatedIds: obs.pickedIds,
+    expectedNotFoundIds: [obs.syntheticNotFoundId],
+    expectedState: "DEFERRED_MAINTENANCE",
+  });
+  if (!deferContract.valid) {
+    failures.push(`bulk defer payload invalid: ${deferContract.reason ?? "unknown"}`);
+  }
+
+  if (!nominalMode) {
+    if (!obs.afterDeferDefault || obs.afterDeferDefault.status !== 200) {
+      failures.push(`afterBulkDefer GET status=${String(obs.afterDeferDefault?.status ?? "missing")}`);
+    } else {
+      for (const id of obs.pickedIds) {
+        const ind = findIndicatorById(obs.afterDeferDefault.body, id);
+        if (ind?.state !== "DEFERRED_MAINTENANCE") {
+          failures.push(`afterBulkDefer indicator ${id} state=${ind?.state ?? "missing"}`);
+        }
+      }
+    }
+  }
+  const deferOk = failures.length === 0;
+
+  const reopenStartErrors = failures.length;
+  if (!nominalMode) {
+    if (!obs.reopenPost || obs.reopenPost.status !== 200) {
+      failures.push(`bulk reopen POST status=${String(obs.reopenPost?.status ?? "failed")}`);
+    }
+    if (obs.reopenPost && !obs.reopenPost.noStore) {
+      failures.push("bulk reopen POST missing Cache-Control: no-store");
+    }
+    const reopenContract = obs.reopenPost
+      ? validateAcknowledgeBatchPayload(obs.reopenPost.body, {
+          requestedCount: obs.pickedIds.length,
+          expectedUpdatedIds: obs.pickedIds,
+          expectedNotFoundIds: [],
+          expectedState: "ACTIVE",
+        })
+      : {valid: false, reason: "reopen response missing"};
+    if (!reopenContract.valid) {
+      failures.push(`bulk reopen payload invalid: ${reopenContract.reason ?? "unknown"}`);
+    }
+    if (!obs.afterReopenDefault || obs.afterReopenDefault.status !== 200) {
+      failures.push(`afterBulkReopen GET status=${String(obs.afterReopenDefault?.status ?? "failed")}`);
+    } else {
+      for (const id of obs.pickedIds) {
+        const ind = findIndicatorById(obs.afterReopenDefault.body, id);
+        if (ind?.state !== "ACTIVE") {
+          failures.push(`afterBulkReopen indicator ${id} state=${ind?.state ?? "missing"}`);
+        }
+      }
+    }
+  }
+  const reopenOk = failures.length === reopenStartErrors;
+
+  const summary = nominalMode
+    ? `nominal(0 active); notFound=${obs.syntheticNotFoundId}; defer=${deferOk}(status=${obs.deferPost.status},noStore=${obs.deferPost.noStore})`
+    : `picked=${obs.pickedIds.length}; notFound=${obs.syntheticNotFoundId}; defer=${deferOk}(status=${obs.deferPost.status},noStore=${obs.deferPost.noStore}); reopen=${reopenOk}(status=${String(obs.reopenPost?.status ?? "failed")},noStore=${String(obs.reopenPost?.noStore ?? false)})`;
+
+  return {
+    passed: failures.length === 0,
+    deferOk,
+    reopenOk,
+    nominalMode,
+    summary,
+    failures,
+  };
+}
+
+// ============================================================================
+// 2. Universal 4-Language Diagnostics Localization & Structured `metrics` (#98/#85)
+// ============================================================================
+
+export const UNTRANSLATED_ACK_ENUM_LITERALS = [
+  "DEFER_FOR_MAINTENANCE",
+  "DISMISS_AT_BASELINE",
+  "SNOOZE_24H",
+  "SNOOZE_7D",
+  "SNOOZE_30D",
+  "REOPEN",
+] as const;
+
+export const GREEK_LETTER_PATTERN = /[\u0370-\u03FF]/;
+
+export interface IndicatorMetricsValidationResult extends ContractValidationResult {
+  checkedCount: number;
+  violations: string[];
+}
+
+/**
+ * Validate that every built-in indicator (`dtcCode.startsWith("DIAG-")`) in a
+ * GET /subsystems payload carries a structured `metrics` plain object.
+ */
+export function validateIndicatorMetricsContract(payload: unknown): IndicatorMetricsValidationResult {
+  if (!isRecord(payload) || !Array.isArray(payload.indicators)) {
+    return {
+      valid: false,
+      checkedCount: 0,
+      violations: ["subsystems payload missing indicators array"],
+      reason: "subsystems payload missing indicators array",
+    };
+  }
+  let checkedCount = 0;
+  const violations: string[] = [];
+  for (let i = 0; i < payload.indicators.length; i++) {
+    const item = payload.indicators[i];
+    if (!isRecord(item)) continue;
+    const dtcCode = typeof item.dtcCode === "string" ? item.dtcCode.trim() : "";
+    if (!dtcCode.startsWith("DIAG-")) continue;
+    checkedCount++;
+    if (!isRecord(item.metrics)) {
+      violations.push(`indicators[${i}] (${dtcCode}) missing plain-object metrics (got ${item.metrics === null ? "null" : Array.isArray(item.metrics) ? "array" : typeof item.metrics})`);
+    }
+  }
+  return {
+    valid: violations.length === 0,
+    checkedCount,
+    violations,
+    ...(violations.length > 0 ? {reason: violations[0]} : {}),
+  };
+}
+
+/** Return true if a rendered card headline/title is just a bare untranslated DIAG-* code. */
+export function isBareDtcCodeText(text: string): boolean {
+  const cleaned = text.trim().replace(/^[·•\-–—:\s]+/, "").trim();
+  return /^DIAG-[A-Z0-9-]+$/i.test(cleaned);
+}
+
+/** Find any leaked untranslated diagnostics acknowledgement enum literals in visible UI text. */
+export function findUntranslatedAckEnumLiterals(text: string): string[] {
+  const found: string[] = [];
+  for (const literal of UNTRANSLATED_ACK_ENUM_LITERALS) {
+    if (new RegExp(`\\b${literal}\\b`).test(text)) {
+      found.push(literal);
+    }
+  }
+  return found;
+}
+
+export interface DiagnosticsCardUiSample {
+  testId: string;
+  headlineText: string;
+  visibleText: string;
+}
+
+export interface DiagnosticsGreekLocalizationObservation {
+  tabHeaderText: string;
+  consoleText: string;
+  cards: readonly DiagnosticsCardUiSample[];
+  restoredEnglishOk?: boolean;
+}
+
+export interface DiagnosticsGreekLocalizationAssessment {
+  passed: boolean;
+  hasGreekText: boolean;
+  cardsChecked: number;
+  violations: string[];
+  summary: string;
+}
+
+/** Assess rendered Greek (el) UI localization on `/health?tab=issues`. */
+export function assessDiagnosticsGreekLocalizationUi(
+  obs: DiagnosticsGreekLocalizationObservation,
+): DiagnosticsGreekLocalizationAssessment {
+  const violations: string[] = [];
+  const hasGreekText = GREEK_LETTER_PATTERN.test(obs.tabHeaderText) ||
+    GREEK_LETTER_PATTERN.test(obs.consoleText);
+  if (!hasGreekText) {
+    violations.push("Greek characters ([\\u0370-\\u03FF]) absent from /health?tab=issues tabs and diagnostics console");
+  }
+
+  for (const card of obs.cards) {
+    const trimmedHeadline = card.headlineText.trim();
+    if (!trimmedHeadline) {
+      violations.push(`${card.testId}: empty primary headline`);
+    } else if (isBareDtcCodeText(trimmedHeadline)) {
+      violations.push(`${card.testId}: primary headline leaked bare DTC code (${trimmedHeadline})`);
+    }
+    const leakedEnums = findUntranslatedAckEnumLiterals(card.visibleText);
+    if (leakedEnums.length > 0) {
+      violations.push(`${card.testId}: leaked untranslated enum literal(s): ${leakedEnums.join(",")}`);
+    }
+  }
+
+  if (obs.restoredEnglishOk === false) {
+    violations.push("failed to restore Viewer language to English (en)");
+  }
+
+  const passed = violations.length === 0;
+  const summary = [
+    `greekText=${hasGreekText}`,
+    `cardsChecked=${obs.cards.length}`,
+    ...(obs.restoredEnglishOk !== undefined ? [`restoredEnglish=${obs.restoredEnglishOk}`] : []),
+    ...(violations.length > 0 ? [`violations=${violations.join(" | ")}`] : []),
+  ].join("; ");
+
+  return {
+    passed,
+    hasGreekText,
+    cardsChecked: obs.cards.length,
+    violations,
+    summary,
+  };
+}
+
+// ============================================================================
+// 3. Non-Lane Dashboard Maintenance Popover Routing & Formatted Timestamps (#98/#85)
+// ============================================================================
+
+export const RAW_NANOSECOND_ISO_TIMESTAMP_PATTERN =
+  /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6,}Z/;
+
+const NON_LANE_SUBSYSTEM_TYPES = new Set([
+  "HOST",
+  "NETWORK",
+  "UPS",
+  "STORAGE",
+  "MOBILE",
+]);
+
+export interface DiagnosticTargetRef {
+  domain?: unknown;
+  subsystemType?: unknown;
+  targetUid?: unknown;
+  targetLabel?: unknown;
+  label?: unknown;
+}
+
+/**
+ * Return true if a diagnostic indicator or exceptionStrip affectedSummary item
+ * represents a non-lane target (host, site/network, UPS, storage, or mobile)
+ * that must NEVER link to `/lane-view`.
+ */
+export function isNonLaneDiagnosticTarget(target: DiagnosticTargetRef): boolean {
+  const domain = typeof target.domain === "string" ? target.domain.trim().toUpperCase() : "";
+  if (domain === "HOST" || domain === "NETWORK") return true;
+
+  const subsystemType = typeof target.subsystemType === "string"
+    ? target.subsystemType.trim().toUpperCase()
+    : "";
+  if (NON_LANE_SUBSYSTEM_TYPES.has(subsystemType)) return true;
+
+  const uid = typeof target.targetUid === "string" ? target.targetUid.trim().toLowerCase() : "";
+  if (
+    uid === "urn:osh:system:host" ||
+    uid === "urn:osh:system:site" ||
+    uid.startsWith("urn:osh:system:host:") ||
+    uid.startsWith("urn:osh:system:site:") ||
+    uid.startsWith("urn:osh:system:mobile:") ||
+    uid.startsWith("host:") ||
+    uid.startsWith("site:") ||
+    uid.startsWith("mobile:")
+  ) {
+    return true;
+  }
+
+  const labelRaw = typeof target.targetLabel === "string"
+    ? target.targetLabel
+    : typeof target.label === "string"
+      ? target.label
+      : "";
+  const label = labelRaw.trim();
+  if (/^oscar host server$/i.test(label) || /^site\s/i.test(label)) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface NonLaneDrilldownValidationResult extends ContractValidationResult {
+  checkedIndicators: number;
+  checkedSummaryItems: number;
+  nonLaneLabels: string[];
+  violations: string[];
+}
+
+/**
+ * Validate that every non-lane indicator and matching non-lane entry in
+ * `exceptionStrip.affectedSummary[]` sets `laneView` to null/omitted (never `/lane-view`).
+ */
+export function validateNonLaneDrilldownContract(payload: unknown): NonLaneDrilldownValidationResult {
+  if (!isRecord(payload)) {
+    return {
+      valid: false,
+      checkedIndicators: 0,
+      checkedSummaryItems: 0,
+      nonLaneLabels: [],
+      violations: ["subsystems payload must be an object"],
+      reason: "subsystems payload must be an object",
+    };
+  }
+  const violations: string[] = [];
+  const nonLaneUids = new Set<string>();
+  const nonLaneLabelSet = new Set<string>();
+  let checkedIndicators = 0;
+  let checkedSummaryItems = 0;
+
+  if (Array.isArray(payload.indicators)) {
+    for (let i = 0; i < payload.indicators.length; i++) {
+      const ind = payload.indicators[i];
+      if (!isRecord(ind) || !isNonLaneDiagnosticTarget(ind)) continue;
+      checkedIndicators++;
+      if (isNonEmptyString(ind.targetUid)) nonLaneUids.add(ind.targetUid.trim().toLowerCase());
+      if (isNonEmptyString(ind.targetLabel)) nonLaneLabelSet.add(ind.targetLabel.trim());
+      const links = isRecord(ind.drilldownLinks) ? ind.drilldownLinks : null;
+      if (links && links.laneView !== null && links.laneView !== undefined) {
+        violations.push(
+          `indicators[${i}] (${String(ind.dtcCode ?? "unknown")}/${String(ind.targetUid ?? "unknown")}) exposed non-null drilldownLinks.laneView=${String(links.laneView)}`,
+        );
+      }
+    }
+  }
+
+  const affectedSummary = isRecord(payload.exceptionStrip) && Array.isArray(payload.exceptionStrip.affectedSummary)
+    ? payload.exceptionStrip.affectedSummary
+    : [];
+  for (let i = 0; i < affectedSummary.length; i++) {
+    const item = affectedSummary[i];
+    if (!isRecord(item)) continue;
+    const itemUid = isNonEmptyString(item.targetUid) ? item.targetUid.trim().toLowerCase() : "";
+    if (!isNonLaneDiagnosticTarget(item) && !nonLaneUids.has(itemUid)) continue;
+    checkedSummaryItems++;
+    if (isNonEmptyString(item.label)) nonLaneLabelSet.add(item.label.trim());
+    if (item.laneView !== null && item.laneView !== undefined) {
+      violations.push(
+        `exceptionStrip.affectedSummary[${i}] (${String(item.targetUid ?? item.label ?? "unknown")}) exposed non-null laneView=${String(item.laneView)}`,
+      );
+    }
+    const nestedLinks = isRecord(item.drilldownLinks) ? item.drilldownLinks : null;
+    if (nestedLinks && nestedLinks.laneView !== null && nestedLinks.laneView !== undefined) {
+      violations.push(
+        `exceptionStrip.affectedSummary[${i}] (${String(item.targetUid ?? item.label ?? "unknown")}) exposed non-null drilldownLinks.laneView=${String(nestedLinks.laneView)}`,
+      );
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    checkedIndicators,
+    checkedSummaryItems,
+    nonLaneLabels: [...nonLaneLabelSet],
+    violations,
+    ...(violations.length > 0 ? {reason: violations[0]} : {}),
+  };
+}
+
+/** Return true if a relative href routes to `/lane-view`. */
+export function isLaneViewHref(href: string | null | undefined): boolean {
+  if (!isNonEmptyString(href)) return false;
+  try {
+    const parsed = new URL(href.trim(), "https://portal.example.test");
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    return normalizedPath === "/lane-view";
+  } catch {
+    return false;
+  }
+}
+
+const ALLOWED_NON_LANE_HEALTH_TABS = new Set(["infrastructure", "fleet", "issues"]);
+
+/**
+ * Return true if a relative href routes to `/health?tab=infrastructure`,
+ * `/health?tab=fleet`, or `/health?tab=issues` (allowing optional trailing slash
+ * and `?view=...`).
+ */
+export function isAllowedNonLaneHealthHref(href: string | null | undefined): boolean {
+  if (!isNonEmptyString(href)) return false;
+  const trimmed = href.trim();
+  if (!trimmed.startsWith("/")) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "https://portal.example.test");
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== "https://portal.example.test") return false;
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "") || "/";
+  if (normalizedPath !== "/health") return false;
+  const tab = parsed.searchParams.get("tab") ?? "";
+  return ALLOWED_NON_LANE_HEALTH_TABS.has(tab);
+}
+
+export interface MaintenancePopoverItem {
+  labelText: string;
+  href: string | null;
+  testId: string | null;
+}
+
+export interface MaintenancePopoverAssessment {
+  passed: boolean;
+  checkedNonLaneLinks: number;
+  rawNanosecondTimestampFound: boolean;
+  violations: string[];
+  summary: string;
+}
+
+/**
+ * Verify that Dashboard maintenance exception popover never routes non-lane
+ * items to `/lane-view` and never renders raw nanosecond ISO timestamps.
+ */
+export function assessMaintenancePopoverRouting(obs: {
+  popoverText: string;
+  items: readonly MaintenancePopoverItem[];
+  nonLaneLabels?: readonly string[];
+}): MaintenancePopoverAssessment {
+  const violations: string[] = [];
+  const rawNanosecondTimestampFound = RAW_NANOSECOND_ISO_TIMESTAMP_PATTERN.test(obs.popoverText);
+  if (rawNanosecondTimestampFound) {
+    const match = obs.popoverText.match(RAW_NANOSECOND_ISO_TIMESTAMP_PATTERN)?.[0] ?? "raw-iso";
+    violations.push(`raw nanosecond ISO timestamp leaked in popover: ${match}`);
+  }
+
+  const knownNonLaneLower = new Set<string>(["oscar host server"]);
+  for (const label of obs.nonLaneLabels ?? []) {
+    const trimmed = label.trim().toLowerCase();
+    if (trimmed) knownNonLaneLower.add(trimmed);
+  }
+
+  let checkedNonLaneLinks = 0;
+  for (const item of obs.items) {
+    const labelClean = item.labelText.trim();
+    const labelLower = labelClean.toLowerCase();
+    const testId = (item.testId ?? "").trim();
+
+    const matchedByTestId =
+      testId.startsWith("exception-popover-infra-link-") ||
+      testId.startsWith("exception-popover-fleet-link-") ||
+      testId.startsWith("exception-popover-issues-link-");
+    const matchedByLabel =
+      /^oscar host server\b/i.test(labelClean) ||
+      /^site\s/i.test(labelClean) ||
+      [...knownNonLaneLower].some((needle) => labelLower === needle || labelLower.startsWith(`${needle}\n`) || labelLower.startsWith(`${needle} `));
+
+    if (!matchedByTestId && !matchedByLabel) continue;
+    checkedNonLaneLinks++;
+    if (isLaneViewHref(item.href)) {
+      violations.push(`non-lane popover item "${labelClean}" routed to /lane-view (href=${String(item.href)})`);
+    } else if (!isAllowedNonLaneHealthHref(item.href)) {
+      violations.push(
+        `non-lane popover item "${labelClean}" expected /health?tab=infrastructure|fleet|issues, got href=${String(item.href)}`,
+      );
+    }
+  }
+
+  const passed = violations.length === 0;
+  const summary = [
+    `nonLaneLinks=${checkedNonLaneLinks}`,
+    `rawNanoIso=${rawNanosecondTimestampFound}`,
+    ...(violations.length > 0 ? [`violations=${violations.join(" | ")}`] : []),
+  ].join("; ");
+
+  return {
+    passed,
+    checkedNonLaneLinks,
+    rawNanosecondTimestampFound,
+    violations,
+    summary,
+  };
+}
+
+// ============================================================================
+// 4. Disk Capacity Forecast 3-Day Minimum History Guard (#98)
+// ============================================================================
+
+export const MIN_DISK_FORECAST_HISTORY_HOURS = 72;
+export const DISK_FORECAST_IMMEDIATE_THRESHOLD_PCT = 85;
+const DISK_FORECAST_WINDOW_MS = 30 * 86_400_000;
+
+export interface DiskCapacityForecastGuardAssessment {
+  passed: boolean;
+  guardEnforced: boolean;
+  observedSpanHours: number;
+  diskUsedPct: number | null;
+  projectedDaysTo85PctDisk: number | null;
+  violations: string[];
+  summary: string;
+}
+
+function toFiniteNumberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Compute observed host telemetry history span (in hours) within the 30-day
+ * rolling disk-forecast window from GET /sensorhub/oscar/diagnostics/host/trends.
+ */
+export function computeHostTelemetrySpanHours(hostTrendsPayload: unknown): number {
+  if (!isRecord(hostTrendsPayload)) return 0;
+
+  const collectWindowSpanHours = (timestampsMs: number[]): number => {
+    if (timestampsMs.length < 2) return 0;
+    let maxMs = -Infinity;
+    for (const ts of timestampsMs) {
+      if (ts > maxMs) maxMs = ts;
+    }
+    const windowStart = maxMs - DISK_FORECAST_WINDOW_MS;
+    let minInWindow = Infinity;
+    let countInWindow = 0;
+    for (const ts of timestampsMs) {
+      if (ts >= windowStart) {
+        countInWindow++;
+        if (ts < minInWindow) minInWindow = ts;
+      }
+    }
+    if (countInWindow < 2 || !Number.isFinite(minInWindow)) return 0;
+    return Math.max(0, (maxMs - minInWindow) / 3_600_000);
+  };
+
+  const smartSeries = Array.isArray(hostTrendsPayload.smartWearSeries)
+    ? hostTrendsPayload.smartWearSeries
+    : [];
+  const diskSampleTimestamps: number[] = [];
+  let sawExplicitDiskKey = false;
+  const rawSmartTimestamps: number[] = [];
+
+  for (const entry of smartSeries) {
+    if (!isRecord(entry)) continue;
+    const rawTs = typeof entry.bucketHourUtc === "string"
+      ? entry.bucketHourUtc
+      : typeof entry.timestamp === "string"
+        ? entry.timestamp
+        : "";
+    const parsedMs = rawTs ? Date.parse(rawTs) : NaN;
+    if (!Number.isFinite(parsedMs)) continue;
+    rawSmartTimestamps.push(parsedMs);
+    if ("diskUsedPct" in entry) {
+      sawExplicitDiskKey = true;
+      if (toFiniteNumberOrNull(entry.diskUsedPct) !== null) {
+        diskSampleTimestamps.push(parsedMs);
+      }
+    }
+  }
+
+  if (diskSampleTimestamps.length > 0) {
+    return collectWindowSpanHours(diskSampleTimestamps);
+  }
+  if (sawExplicitDiskKey) {
+    // smartWearSeries explicitly carried diskUsedPct: null on all rows -> 0h of disk history
+    return 0;
+  }
+  if (rawSmartTimestamps.length > 0) {
+    return collectWindowSpanHours(rawSmartTimestamps);
+  }
+
+  // Fallback to other host series if smartWearSeries is absent/empty
+  for (const seriesKey of ["engineVitalSeries", "cpuThermalSeries", "upsPowerQualitySeries"] as const) {
+    const arr = Array.isArray(hostTrendsPayload[seriesKey]) ? hostTrendsPayload[seriesKey] : [];
+    const tsList: number[] = [];
+    for (const entry of arr) {
+      if (!isRecord(entry)) continue;
+      const rawTs = typeof entry.bucketHourUtc === "string" ? entry.bucketHourUtc : "";
+      const parsedMs = rawTs ? Date.parse(rawTs) : NaN;
+      if (Number.isFinite(parsedMs)) tsList.push(parsedMs);
+    }
+    if (tsList.length > 0) return collectWindowSpanHours(tsList);
+  }
+  return 0;
+}
+
+/**
+ * Enforce the 3-day (72-hour) minimum history guard for disk capacity forecasting:
+ * when observed host telemetry span < 72h and diskUsedPct < 85%, projectedDaysTo85PctDisk
+ * must be null and no active disk-capacity forecast indicator may fire.
+ */
+export function assessDiskCapacityForecastGuard(input: {
+  subsystemsPayload: unknown;
+  hostTrendsPayload: unknown;
+}): DiskCapacityForecastGuardAssessment {
+  const observedSpanHours = Math.round(computeHostTelemetrySpanHours(input.hostTrendsPayload) * 10) / 10;
+
+  const subsSnap = isRecord(input.subsystemsPayload) && isRecord(input.subsystemsPayload.hostSnapshot)
+    ? input.subsystemsPayload.hostSnapshot
+    : null;
+  const trendsSnap = isRecord(input.hostTrendsPayload) && isRecord(input.hostTrendsPayload.hostSnapshot)
+    ? input.hostTrendsPayload.hostSnapshot
+    : null;
+  const diskForecast = isRecord(input.hostTrendsPayload) && isRecord(input.hostTrendsPayload.diskForecast)
+    ? input.hostTrendsPayload.diskForecast
+    : null;
+
+  const diskPctCandidates = [
+    toFiniteNumberOrNull(subsSnap?.diskUsedPct),
+    toFiniteNumberOrNull(diskForecast?.diskUsedPct),
+    toFiniteNumberOrNull(trendsSnap?.diskUsedPct),
+  ].filter((v): v is number => v !== null);
+
+  // Also include latest rollup diskUsedPct (matching backend computeProjectedDaysTo85PctDisk)
+  if (isRecord(input.hostTrendsPayload) && Array.isArray(input.hostTrendsPayload.smartWearSeries)) {
+    let latestMs = -Infinity;
+    let latestPct: number | null = null;
+    for (const entry of input.hostTrendsPayload.smartWearSeries) {
+      if (!isRecord(entry)) continue;
+      const pct = toFiniteNumberOrNull(entry.diskUsedPct);
+      const ts = typeof entry.bucketHourUtc === "string" ? Date.parse(entry.bucketHourUtc) : NaN;
+      if (pct !== null && Number.isFinite(ts) && ts >= latestMs) {
+        latestMs = ts;
+        latestPct = pct;
+      }
+    }
+    if (latestPct !== null) diskPctCandidates.push(latestPct);
+  }
+
+  const diskUsedPct = diskPctCandidates.length > 0 ? Math.max(...diskPctCandidates) : null;
+
+  const subsProjected = toFiniteNumberOrNull(subsSnap?.projectedDaysTo85PctDisk);
+  const trendsProjected = toFiniteNumberOrNull(trendsSnap?.projectedDaysTo85PctDisk);
+  const forecastProjected = toFiniteNumberOrNull(diskForecast?.projectedDaysTo85PctDisk);
+  const projectedDaysTo85PctDisk = subsProjected ?? forecastProjected ?? trendsProjected;
+
+  const guardEnforced = observedSpanHours < MIN_DISK_FORECAST_HISTORY_HOURS &&
+    (diskUsedPct === null || diskUsedPct < DISK_FORECAST_IMMEDIATE_THRESHOLD_PCT);
+
+  const violations: string[] = [];
+  if (guardEnforced) {
+    if (subsProjected !== null) {
+      violations.push(
+        `subsystems.hostSnapshot.projectedDaysTo85PctDisk=${subsProjected} with only ${observedSpanHours}h (< 72h) history`,
+      );
+    }
+    if (forecastProjected !== null) {
+      violations.push(
+        `hostTrends.diskForecast.projectedDaysTo85PctDisk=${forecastProjected} with only ${observedSpanHours}h (< 72h) history`,
+      );
+    }
+    if (trendsProjected !== null) {
+      violations.push(
+        `hostTrends.hostSnapshot.projectedDaysTo85PctDisk=${trendsProjected} with only ${observedSpanHours}h (< 72h) history`,
+      );
+    }
+
+    const inspectIndicators = (sourceLabel: string, container: unknown): void => {
+      if (!isRecord(container) || !Array.isArray(container.indicators)) return;
+      for (const item of container.indicators) {
+        if (!isRecord(item)) continue;
+        const state = typeof item.state === "string" ? item.state.trim().toUpperCase() : "ACTIVE";
+        if (state !== "ACTIVE") continue;
+        const dtc = typeof item.dtcCode === "string" ? item.dtcCode.trim() : "";
+        if (dtc === "DIAG-DISK-CAPACITY-FORECAST") {
+          violations.push(`${sourceLabel}: active DIAG-DISK-CAPACITY-FORECAST with only ${observedSpanHours}h (< 72h) history`);
+        } else if (dtc === "DIAG-HOST-STORAGE-THERMAL" && isRecord(item.metrics)) {
+          const diskDays = toFiniteNumberOrNull(item.metrics.diskDaysTo85);
+          if (diskDays !== null) {
+            violations.push(
+              `${sourceLabel}: active DIAG-HOST-STORAGE-THERMAL carries metrics.diskDaysTo85=${diskDays} with only ${observedSpanHours}h (< 72h) history`,
+            );
+          }
+        }
+      }
+    };
+    inspectIndicators("subsystems", input.subsystemsPayload);
+    inspectIndicators("hostTrends", input.hostTrendsPayload);
+  }
+
+  const passed = violations.length === 0;
+  const summary = [
+    `spanHours=${observedSpanHours}h`,
+    `diskUsedPct=${diskUsedPct === null ? "null" : `${diskUsedPct}%`}`,
+    `projectedDaysTo85=${projectedDaysTo85PctDisk === null ? "null" : String(projectedDaysTo85PctDisk)}`,
+    `guardEnforced=${guardEnforced}`,
+    ...(violations.length > 0 ? [`violations=${violations.join(" | ")}`] : []),
+  ].join("; ");
+
+  return {
+    passed,
+    guardEnforced,
+    observedSpanHours,
+    diskUsedPct,
+    projectedDaysTo85PctDisk,
+    violations,
+    summary,
   };
 }
