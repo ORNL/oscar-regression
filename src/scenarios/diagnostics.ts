@@ -141,6 +141,12 @@ import {
   type TextHttpObservation,
 } from "../subsystem-diagnostics.js";
 import {
+  assessOperatorAssessmentContract,
+  OPERATOR_ASSESSMENT_CSRF_HEADER,
+  OPERATOR_ASSESSMENT_ENDPOINTS,
+  OPERATOR_ASSESSMENT_UI_TESTIDS,
+} from "../operator-assessment.js";
+import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
   assessArchiveHealth,
@@ -420,6 +426,18 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
     let adminPreviewNoStore = false;
     let viewerHandoffRbacExecuted = false;
     let viewerPostHandoffImportStatus: number | undefined;
+    const requireOperatorAssessment = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 2, 0);
+    const operatorAssessmentCsrfHeaders = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Requested-With": OPERATOR_ASSESSMENT_CSRF_HEADER,
+    };
+    let viewerOperatorAssessmentRbacExecuted = false;
+    let viewerGetOperatorAssessmentStatus: number | undefined;
+    let viewerPostOperatorAssessmentBackfillStatus: number | undefined;
+    let operatorOperatorAssessmentRbacExecuted = false;
+    let operatorGetOperatorAssessmentStatus: number | undefined;
+    let operatorPostOperatorAssessmentBackfillStatus: number | undefined;
 
     await this.check({
       scenario: "subsystem-diagnostics",
@@ -553,6 +571,23 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
             viewerPostHandoffImportStatus = handoffImportRes.status();
             viewerHandoffRbacExecuted = true;
             await handoffImportRes.dispose();
+
+            if (requireOperatorAssessment) {
+              const oaGetRes = await ctx.request.get(
+                this.viewerUrl(OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment),
+                {headers: {Accept: "application/json"}},
+              );
+              viewerGetOperatorAssessmentStatus = oaGetRes.status();
+              await oaGetRes.dispose();
+
+              const oaBackfillRes = await ctx.request.post(
+                this.viewerUrl(OPERATOR_ASSESSMENT_ENDPOINTS.backfill),
+                {headers: operatorAssessmentCsrfHeaders, data: {}},
+              );
+              viewerPostOperatorAssessmentBackfillStatus = oaBackfillRes.status();
+              await oaBackfillRes.dispose();
+              viewerOperatorAssessmentRbacExecuted = true;
+            }
           });
         }
 
@@ -599,6 +634,23 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
             operatorPostAcknowledgeBatchStatus = batchRes.status();
             operatorBatchNoStore = hasNoStoreCacheControl(batchRes.headers());
             await batchRes.dispose();
+
+            if (requireOperatorAssessment) {
+              const oaGetRes = await ctx.request.get(
+                this.viewerUrl(OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment),
+                {headers: {Accept: "application/json"}},
+              );
+              operatorGetOperatorAssessmentStatus = oaGetRes.status();
+              await oaGetRes.dispose();
+
+              const oaBackfillRes = await ctx.request.post(
+                this.viewerUrl(OPERATOR_ASSESSMENT_ENDPOINTS.backfill),
+                {headers: operatorAssessmentCsrfHeaders, data: {}},
+              );
+              operatorPostOperatorAssessmentBackfillStatus = oaBackfillRes.status();
+              await oaBackfillRes.dispose();
+              operatorOperatorAssessmentRbacExecuted = true;
+            }
           });
         }
       } finally {
@@ -2023,6 +2075,141 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         evidence,
       };
     });
+
+    // 13. Operator Assessment & Bulk Provenance API, RBAC, Backfill & UI (v4.2.0+, ORNL/oscar#178)
+    if (requireOperatorAssessment) {
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify OSCAR v4.2.0+ Operator Assessment REST contract, invariants, strict RBAC, backfill trigger, and /national-view + /users Operator Oversight tabs",
+        target: `${OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment}, ${OPERATOR_ASSESSMENT_ENDPOINTS.backfill}, /national-view, and /users`,
+        expected: "Admin GET /operator-assessment returns HTTP 200 with valid schemaVersion=1 & arithmetic invariants; includeBatches=false returns empty recentBulkBatches; Admin POST /backfill with X-Requested-With: OSCAR-Viewer returns HTTP 200; unauth, viewer, and operator requests are rejected; /national-view national-tab-operator-oversight and /users users-tab-operator-oversight render cleanly with 0 new page errors",
+      }, async () => {
+        const fetchOaJson = async (path: string) => {
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const postOaBackfill = async () => {
+          const res = await page.context().request.post(
+            this.viewerUrl(OPERATOR_ASSESSMENT_ENDPOINTS.backfill),
+            {headers: operatorAssessmentCsrfHeaders, data: {}},
+          );
+          const status = res.status();
+          const noStore = hasNoStoreCacheControl(res.headers());
+          const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+          await res.dispose();
+          return {status, noStore, body};
+        };
+
+        const [adminGet, adminGetWithoutBatches, adminPostBackfill, unauthGet, unauthBackfill] = await Promise.all([
+          fetchOaJson(OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment),
+          fetchOaJson(`${OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment}?includeBatches=false`),
+          postOaBackfill(),
+          this.browser.unauthenticatedOscarGet(OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment),
+          this.browser.unauthenticatedOscarPost(OPERATOR_ASSESSMENT_ENDPOINTS.backfill, {}),
+        ]);
+
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+
+        const verifyOversightTab = async (route: string, tabTestId: string): Promise<{
+          visible: boolean;
+          clicked: boolean;
+          rendered: boolean;
+        }> => {
+          await this.goto(page, route);
+          const tab = page.getByTestId(tabTestId);
+          const visible = await tab
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+          if (!visible) return {visible: false, clicked: false, rendered: false};
+
+          const oaResponsePromise = page
+            .waitForResponse(
+              (res) => res.url().includes(OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment),
+              {timeout: 15_000},
+            )
+            .catch(() => null);
+          await tab.click();
+          const clicked = await poll(
+            async () => {
+              const selected = await tab.getAttribute("aria-selected").catch(() => null);
+              if (selected === "true") return true;
+              const pressed = await tab.getAttribute("aria-pressed").catch(() => null);
+              return pressed === "true";
+            },
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 100, description: `${tabTestId} active`},
+          ).then(() => true, () => false);
+          const oaRes = await oaResponsePromise;
+          await page.evaluate(
+            () => new Promise<void>((resolve) => {
+              requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 150)));
+            }),
+          ).catch(() => undefined);
+          const bodyText = (await page.locator("body").innerText().catch(() => "")).trim();
+          const responseOk = oaRes === null || oaRes.ok();
+          const rendered = clicked && responseOk && bodyText.length > 0;
+          return {visible, clicked, rendered};
+        };
+
+        const nationalTab = await verifyOversightTab("/national-view", OPERATOR_ASSESSMENT_UI_TESTIDS.nationalTab);
+        const usersTab = await verifyOversightTab("/users", OPERATOR_ASSESSMENT_UI_TESTIDS.usersTab);
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+
+        const assessment = assessOperatorAssessmentContract({
+          adminGet,
+          adminGetWithoutBatches,
+          adminPostBackfill,
+          unauthGetStatus: unauthGet.status,
+          unauthPostBackfillStatus: unauthBackfill.status,
+          viewerChecksExecuted: viewerOperatorAssessmentRbacExecuted,
+          ...(viewerGetOperatorAssessmentStatus !== undefined
+            ? {viewerGetStatus: viewerGetOperatorAssessmentStatus}
+            : {}),
+          ...(viewerPostOperatorAssessmentBackfillStatus !== undefined
+            ? {viewerPostBackfillStatus: viewerPostOperatorAssessmentBackfillStatus}
+            : {}),
+          operatorChecksExecuted: operatorOperatorAssessmentRbacExecuted,
+          ...(operatorGetOperatorAssessmentStatus !== undefined
+            ? {operatorGetStatus: operatorGetOperatorAssessmentStatus}
+            : {}),
+          ...(operatorPostOperatorAssessmentBackfillStatus !== undefined
+            ? {operatorPostBackfillStatus: operatorPostOperatorAssessmentBackfillStatus}
+            : {}),
+          ui: {
+            nationalViewChecked: true,
+            nationalTabVisible: nationalTab.visible,
+            nationalTabClicked: nationalTab.clicked,
+            nationalPanelRendered: nationalTab.rendered,
+            usersViewChecked: true,
+            usersTabVisible: usersTab.visible,
+            usersTabClicked: usersTab.clicked,
+            usersPanelRendered: usersTab.rendered,
+            newPageErrors: afterPageErrors - beforePageErrors,
+          },
+        });
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-operator-assessment");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+    }
   } finally {
     for (const annotationId of createdAnnotationIds) {
       await page.context().request.delete(

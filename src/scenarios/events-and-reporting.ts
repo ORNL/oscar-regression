@@ -139,6 +139,13 @@ import {
   type TextHttpObservation,
 } from "../subsystem-diagnostics.js";
 import {
+  assessOperatorAssessmentReports,
+  OPERATOR_ASSESSMENT_REPORT_FORMATS,
+  OPERATOR_ASSESSMENT_REPORT_TYPE,
+  validateOperatorAssessmentReportArtifact,
+  type OperatorAssessmentReportFormatObservation,
+} from "../operator-assessment.js";
+import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
   assessArchiveHealth,
@@ -1429,7 +1436,8 @@ export async function generateReport(this: ScenarioRunnerHost, page: Page, repor
     : reportType === "LANE" ? "Lane Report"
       : reportType === "ADJUDICATION" ? "Adjudication Report"
         : reportType === "VEHICLE_INCIDENT" ? "Vehicle Incident Report"
-          : "Event Report";
+          : reportType === "OPERATOR_ASSESSMENT" ? "Operator Assessment"
+            : "Event Report";
   const laneNumber = this.config.testLaneLabel.match(/\d+/)?.[0] ?? "";
   const expectedLane = ["LANE", "ADJUDICATION"].includes(reportType) && laneNumber
     ? new RegExp(`lane-\\s*0*${Number(laneNumber)}\\b`, "i").test(text)
@@ -1568,6 +1576,139 @@ export async function reporting(this: ScenarioRunnerHost, cases: ReportCase[]): 
         });
       }
     } finally { await page.close(); }
+  }
+
+  const isReportingScenario = cases.some((c) => c.reportType !== "ADJUDICATION");
+  if (isReportingScenario && isReleaseAtLeast(this.config.storageExpectedRelease, 4, 2, 0)) {
+    const page = await this.browser.oscarPage();
+    try {
+      await this.check({
+        scenario: "reporting",
+        category: "reports",
+        action: "verify OPERATOR_ASSESSMENT multi-format reports (PDF, CSV, JSON, XLSX)",
+        target: "/report (OPERATOR_ASSESSMENT)",
+        expected: "Admin generates valid downloadable PDF, CSV, JSON, and XLSX OPERATOR_ASSESSMENT reports with 0 new page errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const formatObservations: OperatorAssessmentReportFormatObservation[] = [];
+
+        for (const format of OPERATOR_ASSESSMENT_REPORT_FORMATS) {
+          try {
+            await this.goto(page, "/report");
+            await page.getByRole("heading", {name: "Report Generator", exact: true}).waitFor();
+            await this.selectMui(page, "Node Selector");
+            await this.selectMui(page, "Report Type", OPERATOR_ASSESSMENT_REPORT_TYPE);
+            const radioByValue = page.locator(`input[type="radio"][name="reportFormat"][value="${format}"]`).first();
+            if (await radioByValue.isVisible().catch(() => false)) {
+              await radioByValue.check();
+            } else {
+              const fallbackRadio = format === "XLSX"
+                ? page.getByRole("radio", {name: /Excel|XLSX/i}).first()
+                : page.getByRole("radio", {name: format, exact: true}).first();
+              await fallbackRadio.check();
+            }
+            await this.selectMui(page, "Time Range", "last24Hrs");
+            await page.getByRole("button", {name: "Generate Report"}).click();
+
+            const expectedExt = `.${format.toLowerCase()}`;
+            const dlBtn = page.getByTestId("download-generated-report");
+            const outcome = await poll(async () => {
+              if (await dlBtn.isVisible().catch(() => false)) {
+                const href = await dlBtn.getAttribute("href").catch(() => null);
+                const cleanPath = href ? href.split("?")[0]?.split("#")[0]?.toLowerCase() ?? "" : "";
+                if (href && cleanPath.endsWith(expectedExt)) {
+                  return {href, error: ""};
+                }
+              }
+              const bodyText = await page.locator("body").innerText().catch(() => "");
+              const failure = bodyText.match(/report (?:generation|request) failed[^\n]*/i)?.[0] ?? "";
+              return failure ? {href: "", error: failure} : null;
+            }, (value): value is {href: string; error: string} => value !== null, {
+              timeoutMs: this.config.eventTimeoutMs,
+              intervalMs: 1_000,
+              description: `OPERATOR_ASSESSMENT ${format} report completion`,
+            });
+
+            if (!outcome || outcome.error || !outcome.href) {
+              formatObservations.push({
+                format,
+                status: 0,
+                byteLength: 0,
+                formatValid: false,
+                error: outcome?.error || `${format} download button did not appear`,
+              });
+              continue;
+            }
+
+            const res = await page.context().request.get(new URL(outcome.href, this.config.oscarBaseUrl).toString());
+            const status = res.status();
+            const body = status === 200 ? await res.body() : Buffer.alloc(0);
+            await res.dispose();
+
+            const artifactCheck = validateOperatorAssessmentReportArtifact(format, body);
+            let formatValid = artifactCheck.valid;
+            let artifactError = artifactCheck.reason;
+
+            if (formatValid && format === "PDF") {
+              const parser = new PDFParse({data: body});
+              try {
+                const parsed = await parser.getText();
+                const normalized = parsed.text.replaceAll(/\s+/g, " ").trim();
+                if (parsed.total < 1 || normalized.length < 40) {
+                  formatValid = false;
+                  artifactError = `PDF text too short or empty (pages=${parsed.total}, chars=${normalized.length})`;
+                }
+              } finally {
+                await parser.destroy();
+              }
+            }
+
+            if (status === 200 && body.byteLength > 0) {
+              const saved = join(this.reporter.downloadDir, `operator-assessment-report.${format.toLowerCase()}`);
+              writeFileSync(saved, body);
+            }
+
+            formatObservations.push({
+              format,
+              status,
+              byteLength: body.byteLength,
+              formatValid,
+              ...(artifactCheck.parsedJson !== undefined ? {parsedJson: artifactCheck.parsedJson} : {}),
+              ...(artifactError ? {error: artifactError} : {}),
+            });
+          } catch (err) {
+            formatObservations.push({
+              format,
+              status: 0,
+              byteLength: 0,
+              formatValid: false,
+              error: describeError(err),
+            });
+          }
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const newPageErrors = afterPageErrors - beforePageErrors;
+        const reportAssessment = assessOperatorAssessmentReports({
+          executed: true,
+          formats: formatObservations,
+        });
+        const passed = reportAssessment.passed && newPageErrors === 0;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "report-operator-assessment-failed");
+        const formatDetails = formatObservations
+          .map((item) => `${item.format}:${item.status}/${item.byteLength}B/valid=${item.formatValid}${item.error ? `(${item.error})` : ""}`)
+          .join(", ");
+        return {
+          passed,
+          observed: `${reportAssessment.summary}; newPageErrors=${newPageErrors}; details=[${formatDetails}]${
+            reportAssessment.failures.length > 0 ? `; failures=${reportAssessment.failures.join(" | ")}` : ""
+          }`,
+          evidence,
+        };
+      });
+    } finally {
+      await page.close();
+    }
   }
 }
 

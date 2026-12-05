@@ -138,6 +138,7 @@ import {
   type MaintenancePopoverItem,
   type TextHttpObservation,
 } from "../subsystem-diagnostics.js";
+import {prepareBulkAdjudicationDialogForSubmit} from "../operator-assessment.js";
 import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
@@ -2789,7 +2790,12 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
 
       await this.selectMui(dialog, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
       await this.selectMui(dialog, "Secondary Inspection", "REQUESTED");
-      await dialog.getByLabel("Notes").fill(`Bulk regression ${this.reporter.runId.slice(-12)}`);
+      const bulkNotes = `Bulk regression ${this.reporter.runId.slice(-12)} — authorized test neutron alarms`;
+      await dialog.getByLabel("Notes").fill(bulkNotes);
+      const bulkPrep = await prepareBulkAdjudicationDialogForSubmit(dialog, {
+        notes: bulkNotes,
+        submitButton: submitBulkBtn,
+      });
 
       const totalBeforeBulkSubmit = await readTotalRowCount();
       await submitBulkBtn.click();
@@ -2842,8 +2848,10 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
         obs2State.count >= 1 &&
         obs2State.ids.includes("code:9");
 
+      const neutronConfirmOk = !bulkPrep.neutronConfirmationFound || bulkPrep.neutronConfirmationChecked;
       const passed =
         submitDisabledBeforeCode &&
+        neutronConfirmOk &&
         clearSelectionVerified &&
         uiRemovedAndRefilled &&
         consysVerified;
@@ -2855,6 +2863,7 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
         observed:
           `targets=${first.obsId}(#${first.occupancyCount})+${second.obsId}(#${second.occupancyCount}); ` +
           `pagination=${paginationStatus}; disabledBeforeCode=${submitDisabledBeforeCode}; ` +
+          `neutronConfirm=${bulkPrep.neutronConfirmationFound ? `${bulkPrep.neutronConfirmationChecked}(disabledBefore=${String(bulkPrep.submitDisabledBeforeNeutronAck)})` : "n/a"}; ` +
           `clearSelection=${clearSelectionVerified}; uiRemovedAndRefilled=${uiRemovedAndRefilled}; ` +
           `consys=${consysVerified} (${obs1State.ids.join(",")}|${obs2State.ids.join(",")})`,
         evidence,

@@ -19,6 +19,7 @@ import {loadConfig} from "./config.js";
 import {csvCell} from "./csv.js";
 import {sshMuxOptions} from "./ssh-mux.js";
 import {REQUIRED_OPERATIONAL_VIEW_KEYS, type LaneConfigOracle} from "./lane-config.js";
+import {prepareBulkAdjudicationDialogForSubmit} from "./operator-assessment.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -3621,7 +3622,12 @@ class UiEnduranceRunner {
     await this.selectMui(dialog, "Secondary Inspection", plan.secondaryInspection);
     // Leave Bulk Adjudication Vehicle ID empty so two separate occupancies are never stamped
     // with a synthetic shared Vehicle ID and each occupancy preserves its own OCR Vehicle ID.
-    await dialog.getByLabel("Notes").fill(plan.notes);
+    const bulkNotes = plan.notes.trim().length > 0 ? plan.notes : "UI endurance bounded 2-row bulk adjudication";
+    await dialog.getByLabel("Notes").fill(bulkNotes);
+    await prepareBulkAdjudicationDialogForSubmit(dialog, {
+      notes: bulkNotes,
+      submitButton: submitBulkBtn,
+    });
 
     const totalBeforeBulkSubmit = await this.readTotalRowCount(page);
     await submitBulkBtn.click();
