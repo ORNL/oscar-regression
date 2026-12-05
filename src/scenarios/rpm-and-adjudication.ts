@@ -696,7 +696,7 @@ export async function ensureAlarmMediaBaseline(this: ScenarioRunnerHost, scenari
     }
     return;
   }
-  this.alarmMediaProbe ??= new StorageProbeClient(this.config, this.reporter.runId);
+  this.alarmMediaProbe ??= this.createStorageProbe();
   if (!this.cameraRecordingLogStartedAt) {
     const marker = await this.alarmMediaProbe.runJson<{startedAt: string}>(
       "camera-recording-log-start",

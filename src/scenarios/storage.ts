@@ -581,7 +581,7 @@ export async function proveConfiguredRetainedMediaEvent(this: ScenarioRunnerHost
 
 export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
   if (this.storageUnavailable("storage-health")) return;
-  const probe = new StorageProbeClient(this.config, this.reporter.runId);
+  const probe = this.createStorageProbe();
   try {
     const platform = await this.check({
       scenario: "storage-health", category: "storage-platform", action: "verify PostgreSQL and storage controls",
@@ -863,7 +863,7 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
 
 export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> {
   if (this.storageUnavailable("storage-lifecycle")) return;
-  const probe = this.alarmMediaProbe ?? new StorageProbeClient(this.config, this.reporter.runId);
+  const probe = this.alarmMediaProbe ?? this.createStorageProbe();
   let apiPage: Page | undefined;
   let directJournalLaneUid: string | undefined;
   let directJournalAfterAppend: DirectJournalLaneState | undefined;
@@ -1663,7 +1663,7 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
 
 export async function storageRestoreDrill(this: ScenarioRunnerHost): Promise<void> {
   if (this.storageUnavailable("storage-restore-drill")) return;
-  const probe = new StorageProbeClient(this.config, this.reporter.runId);
+  const probe = this.createStorageProbe();
   const fixtureRun = safeName(this.reporter.runId).replaceAll("-", "_").slice(-80);
   try {
     const before = assessStoragePlatform(await probe.runJson("platform"));

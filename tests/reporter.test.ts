@@ -489,3 +489,81 @@ test("remote metrics fail closed for unrelated, missing, stopped, OOM, restarted
   assert.match(functional, /gateway used multiple container IDs/);
   assert.match(functional, /oscar absent in phase-b/);
 });
+
+test("RunReporter streams redacted progress.jsonl and atomic live-status.json during an active run", () => {
+  const root = mkdtempSync(join(tmpdir(), "oscar-reporter-live-"));
+  const reporter = new RunReporter("live-run-1", root, ["super-secret-pass"], {...metadata});
+
+  // Initial running snapshot exists immediately upon construction.
+  const initialLive = JSON.parse(readFileSync(reporter.liveStatusPath, "utf8")) as {
+    state: string;
+    currentScenario: string | null;
+    counts: {total: number; correct: number; incorrect: number; skipped: number};
+  };
+  assert.equal(initialLive.state, "running");
+  assert.equal(initialLive.currentScenario, null);
+  assert.equal(initialLive.counts.total, 0);
+
+  reporter.beginScenario("storage-lifecycle");
+  reporter.setSubstep("storage-lifecycle", "backup-check", "started");
+  let midLive = JSON.parse(readFileSync(reporter.liveStatusPath, "utf8")) as {
+    currentScenario: string | null;
+    currentSubstep: string | null;
+    counts: {total: number; correct: number; incorrect: number; skipped: number; errors: number; warnings: number};
+    failures: Array<{scenario: string; action: string; failureClass: string; observed: string; error: string}>;
+  };
+  assert.equal(midLive.currentScenario, "storage-lifecycle");
+  assert.equal(midLive.currentSubstep, "backup-check");
+
+  reporter.outcome(
+    "storage-lifecycle", "storage", "verify backup", "oscar-backup",
+    "backup succeeds", "verified backup with super-secret-pass", "correct", 1250,
+  );
+  reporter.outcome(
+    "storage-lifecycle", "storage", "verify retention", "oscar-retention",
+    "retention succeeds", "failed Authorization: Bearer tok123456 with super-secret-pass",
+    "incorrect", 420, "evidence/fail.png", "ssh: connect to host refused with oscar_fed_secret999",
+  );
+  reporter.error("storage-lifecycle", "probe", "transient super-secret-pass warning", "", "warning");
+  reporter.setSubstep("storage-lifecycle", "backup-check", "completed", 1670);
+  const scenarioSummary = reporter.endScenario("storage-lifecycle", 1800);
+  assert.equal(scenarioSummary.correct, 1);
+  assert.equal(scenarioSummary.incorrect, 1);
+  assert.equal(scenarioSummary.skipped, 0);
+
+  // Inspect live-status.json and progress.jsonl BEFORE finalize() is called.
+  const rawLive = readFileSync(reporter.liveStatusPath, "utf8");
+  const rawProgress = readFileSync(reporter.progressPath, "utf8");
+  assert.doesNotMatch(rawLive, /super-secret-pass|tok123456|oscar_fed_secret999/);
+  assert.doesNotMatch(rawProgress, /super-secret-pass|tok123456|oscar_fed_secret999/);
+  midLive = JSON.parse(rawLive);
+  assert.equal(midLive.currentScenario, null);
+  assert.equal(midLive.currentSubstep, null);
+  assert.equal(midLive.counts.total, 2);
+  assert.equal(midLive.counts.correct, 1);
+  assert.equal(midLive.counts.incorrect, 1);
+  assert.equal(midLive.counts.warnings, 1);
+  assert.equal(midLive.failures.length, 1);
+  assert.equal(midLive.failures[0]?.failureClass, "INFRA_TRANSPORT");
+
+  const progressEvents = rawProgress.trim().split("\n").map((line) => JSON.parse(line) as {type: string});
+  assert.deepEqual(
+    progressEvents.map((e) => e.type),
+    ["scenario_start", "substep", "check", "check", "error", "substep", "scenario_end"],
+  );
+
+  // Finalize marks terminal state and records live file paths in run.json.
+  const result = reporter.finalize(new Date(Date.now() - 2_000));
+  assert.equal(result.exitCode, 1);
+  const finalLive = JSON.parse(readFileSync(reporter.liveStatusPath, "utf8")) as {
+    state: string;
+    scenariosCompleted: Array<{scenario: string; correct: number; incorrect: number}>;
+  };
+  assert.equal(finalLive.state, "FAIL");
+  assert.equal(finalLive.scenariosCompleted.length, 1);
+  const runJson = JSON.parse(readFileSync(join(result.outputDir, "run.json"), "utf8")) as {
+    files: {progress: string; liveStatus: string};
+  };
+  assert.equal(runJson.files.progress, "progress.jsonl");
+  assert.equal(runJson.files.liveStatus, "live-status.json");
+});

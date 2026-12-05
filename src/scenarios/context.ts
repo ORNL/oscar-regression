@@ -283,6 +283,7 @@ export class RegressionScenariosBase {
     const started = Date.now();
     try {
       const result = await probe();
+      const durationMs = Date.now() - started;
       this.reporter.outcome(
         metadata.scenario,
         metadata.category,
@@ -291,11 +292,21 @@ export class RegressionScenariosBase {
         metadata.expected,
         result.observed,
         result.passed ? "correct" : "incorrect",
-        Date.now() - started,
+        durationMs,
         result.evidence ?? "",
       );
+      if (!result.passed) {
+        const latest = this.reporter.functional.at(-1);
+        const fClass = latest?.failureClass || "PRODUCT_DEFECT";
+        const summary = (latest?.observed || "check failed").slice(0, 240);
+        process.stdout.write(
+          `[check] FAIL [${fClass}] ${metadata.scenario} / ${metadata.action} (${(durationMs / 1_000).toFixed(1)}s): ${summary}\n`,
+        );
+      }
       return result.value;
     } catch (error) {
+      const durationMs = Date.now() - started;
+      const errorText = describeError(error);
       this.reporter.outcome(
         metadata.scenario,
         metadata.category,
@@ -304,9 +315,15 @@ export class RegressionScenariosBase {
         metadata.expected,
         "operation failed",
         "incorrect",
-        Date.now() - started,
+        durationMs,
         "",
-        describeError(error),
+        errorText,
+      );
+      const latest = this.reporter.functional.at(-1);
+      const fClass = latest?.failureClass || "PRODUCT_DEFECT";
+      const summary = (latest?.error || "operation failed").slice(0, 240);
+      process.stdout.write(
+        `[check] FAIL [${fClass}] ${metadata.scenario} / ${metadata.action} (${(durationMs / 1_000).toFixed(1)}s): ${summary}\n`,
       );
       this.reporter.error(metadata.scenario, metadata.action, error);
       return undefined;
@@ -328,13 +345,28 @@ export class RegressionScenariosBase {
   }
 
 
+  createStorageProbe(): StorageProbeClient {
+    return new StorageProbeClient(this.config, this.reporter.runId, (action, state, durationMs) => {
+      this.reporter.setSubstep(this.activeScenario, action, state, durationMs);
+      if (state === "started") {
+        process.stdout.write(`[substep] ${this.activeScenario} / ${action} started\n`);
+      } else {
+        const secs = typeof durationMs === "number" ? ` (${(durationMs / 1_000).toFixed(1)}s)` : "";
+        process.stdout.write(`[substep] ${this.activeScenario} / ${action} ${state}${secs}\n`);
+      }
+    });
+  }
+
+
   async scenario(name: string, operation: () => Promise<void>, force = false): Promise<void> {
     if (!force && !this.selected(name)) return;
     if (this.stopRequested()) return;
+    const started = Date.now();
     process.stdout.write(`[scenario] ${name} started\n`);
     this.activeScenario = name;
     this.browser.setScenario(name);
     this.metrics.setPhase(name);
+    this.reporter.beginScenario(name);
     try {
       await operation();
     } catch (error) {
@@ -352,7 +384,11 @@ export class RegressionScenariosBase {
         describeError(error),
       );
     } finally {
-      process.stdout.write(`[scenario] ${name} completed\n`);
+      const durationMs = Date.now() - started;
+      const summary = this.reporter.endScenario(name, durationMs);
+      process.stdout.write(
+        `[scenario] ${name} completed (${summary.correct} correct, ${summary.incorrect} incorrect, ${summary.skipped} skipped, ${summary.durationSeconds.toFixed(1)}s)\n`,
+      );
     }
   }
 
