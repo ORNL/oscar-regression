@@ -987,6 +987,460 @@ emit_command_diagnostics() {
   printf '%s failed; bounded diagnostics follow:\n' "$label" >&2
   tail -n 200 -- "$log" >&2 || true
 }
+valid_backup_id() { [[ ${1:-} =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$ ]]; }
+valid_oscar_semver() { [[ ${1:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; }
+json_escape_string() {
+  local value=${1:-}
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/ }
+  value=${value//$'\r'/ }
+  value=${value//$'\t'/ }
+  printf '%s' "$value"
+}
+calculate_current_pointer_hmac() {
+  local pointer=$1 key_file=$2 image=$3
+  sudo docker run --rm --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user 0 --entrypoint sh \
+    --volume "$pointer:/current:ro" --volume "$key_file:/backup-key.txt:ro" "$image" -eu -c '
+      key=$(cat /backup-key.txt)
+      head -n 3 /current | openssl dgst -sha256 -hmac "$key" -binary | openssl base64 -A
+    ' | tr -d '\r\n'
+}
+calculate_journal_confirmation_hmac() {
+  local receipt=$1 key_file=$2 image=$3
+  sudo docker run --rm --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user 0 --entrypoint sh \
+    --volume "$receipt:/journal-confirmation:ro" --volume "$key_file:/backup-key.txt:ro" "$image" -eu -c '
+      key=$(cat /backup-key.txt)
+      head -n 4 /journal-confirmation | openssl dgst -sha256 -hmac "$key" -binary | openssl base64 -A
+    ' | tr -d '\r\n'
+}
+storage_script_supports_cross_release_handover() {
+  local script_path=$1
+  [[ -f $script_path && ! -L $script_path ]] || return 1
+  grep -Fq 'accepted_schema_v2_backup_for_cleanup' "$script_path" || return 1
+  grep -Fq 'cleanup_noncurrent_backup_snapshots' "$script_path" || return 1
+  if grep -Eq 'return[[:space:]]+13([^0-9]|$)' "$script_path" &&
+     grep -Eq '(13\)|==[[:space:]]*13([^0-9]|$)|-eq[[:space:]]+13([^0-9]|$))' "$script_path"; then
+    return 0
+  fi
+  if grep -Eiq '(prior[-_]release|cross[-_]release)' "$script_path"; then
+    return 0
+  fi
+  return 1
+}
+audit_single_mode_backup_snapshots() (
+  set -Eeuo pipefail
+  local backup_dir=$1 current_backup_id=$2 expected_release=$3
+  local current_release_schema2_count=0 preserved_prior_release_count=0 current_seen=false
+  local entry name req candidate_version candidate_release candidate_format candidate_backup_id candidate_state
+  [[ -d $backup_dir && ! -L $backup_dir ]] || fail "Backup directory is missing or unsafe: $backup_dir"
+  valid_backup_id "$current_backup_id" || fail "Invalid CURRENT backup ID: $current_backup_id"
+  valid_oscar_semver "$expected_release" || fail "Invalid expected release version: $expected_release"
+
+  while IFS= read -r -d '' entry; do
+    name=${entry##*/}
+    case $name in
+      .oscar-storage-root|CURRENT)
+        [[ -f $entry && ! -L $entry ]] || fail "Backup root control file is unsafe: $name"
+        continue
+        ;;
+      *.partial|.CURRENT.tmp*|.deleting-*|.journal-confirm-*|.restore-payload-*)
+        fail "Single-backup publication left staging or deletion artifacts: $name"
+        ;;
+    esac
+    [[ ! -L $entry ]] || fail "Backup root contains unexpected symbolic link: $name"
+    [[ -d $entry ]] || fail "Backup root contains unexpected non-directory entry: $name"
+    valid_backup_id "$name" || fail "Backup root contains malformed or unexpected directory: $name"
+    for req in epoch.json SHA256SUMS SHA256SUMS.hmac VERIFIED JOURNAL_CONFIRMED; do
+      [[ -f $entry/$req && ! -L $entry/$req && -s $entry/$req ]] ||
+        fail "Backup snapshot directory is missing required regular artifact $req: $name"
+    done
+    candidate_version=$(awk -F'[: ,]+' '/"version"/ {print $3; exit}' "$entry/epoch.json" 2>/dev/null || true)
+    candidate_release=$(awk -F'"' '/"oscarVersion"/ {print $4; exit}' "$entry/epoch.json" 2>/dev/null || true)
+    candidate_format=$(awk -F'"' '/"format"/ {print $4; exit}' "$entry/epoch.json" 2>/dev/null || true)
+    candidate_backup_id=$(awk -F'"' '/"backupId"/ {print $4; exit}' "$entry/epoch.json" 2>/dev/null || true)
+    candidate_state=$(awk -F'"' '/"state"/ {print $4; exit}' "$entry/epoch.json" 2>/dev/null || true)
+    [[ $candidate_version == 2 ]] ||
+      fail "Backup snapshot directory is not a schema-v2 recovery point: $name"
+    [[ $candidate_format == oscar-backup-epoch && $candidate_backup_id == "$name" && $candidate_state == CREATED ]] ||
+      fail "Backup snapshot directory has malformed epoch metadata: $name"
+    valid_oscar_semver "$candidate_release" ||
+      fail "Backup snapshot directory has invalid oscarVersion: $name"
+    if [[ $candidate_release == "$expected_release" ]]; then
+      current_release_schema2_count=$((current_release_schema2_count + 1))
+      if [[ $name == "$current_backup_id" ]]; then
+        current_seen=true
+      fi
+    else
+      if [[ $name == "$current_backup_id" ]]; then
+        fail "CURRENT snapshot $name belongs to release $candidate_release instead of expected $expected_release."
+      fi
+      preserved_prior_release_count=$((preserved_prior_release_count + 1))
+    fi
+  done < <(find "$backup_dir" -mindepth 1 -maxdepth 1 -print0)
+
+  [[ $current_release_schema2_count == 1 && $current_seen == true ]] ||
+    fail "Single mode must retain exactly one committed schema-v2 snapshot for release $expected_release pointed to by CURRENT (found currentRelease=$current_release_schema2_count, currentSeen=$current_seen, preservedPriorRelease=$preserved_prior_release_count)."
+  printf '%s|%s\n' "$current_release_schema2_count" "$preserved_prior_release_count"
+)
+inspect_backup_preflight() (
+  set -Eeuo pipefail
+  local backup_dir_input=$1 backup_key_file=$2 app_image=$3 expected_release=$4 env_release=$5
+  local backup_mode=$6 expected_deployment=$7 storage_script=$8
+  local expected_uid=${EUID:-$(id -u)}
+  local handover_supported=false
+  preflight_work=''
+  trap '[[ -n ${preflight_work:-} ]] && rm -rf -- "$preflight_work"' EXIT HUP INT TERM
+  if storage_script_supports_cross_release_handover "$storage_script"; then
+    handover_supported=true
+  fi
+
+  emit_result() {
+    local state=$1 passed=$2 root_valid=$3 current_present=$4 backup_id=$5 cur_ver=$6 prior_ver=$7 diag=$8
+    local dir_json id_json cur_ver_json prior_ver_json diag_json mode_json exp_json env_json
+    dir_json=$(json_escape_string "$backup_dir_display")
+    mode_json=$(json_escape_string "$backup_mode")
+    exp_json=$(json_escape_string "$expected_release")
+    env_json=$(json_escape_string "$env_release")
+    diag_json=$(json_escape_string "$diag")
+    if [[ -n $backup_id ]]; then id_json="\"$(json_escape_string "$backup_id")\""; else id_json=null; fi
+    if [[ -n $cur_ver ]]; then cur_ver_json="\"$(json_escape_string "$cur_ver")\""; else cur_ver_json=null; fi
+    if [[ -n $prior_ver ]]; then prior_ver_json="\"$(json_escape_string "$prior_ver")\""; else prior_ver_json=null; fi
+    printf '{"state":"%s","passed":%s,"backupMode":"%s","backupDir":"%s","backupRootValid":%s,"currentPresent":%s,"expectedRelease":"%s","envRelease":"%s","currentBackupId":%s,"currentReleaseVersion":%s,"priorReleaseVersion":%s,"crossReleaseHandoverSupported":%s,"diagnostic":"%s"}\n' \
+      "$state" "$passed" "$mode_json" "$dir_json" "$root_valid" "$current_present" \
+      "$exp_json" "$env_json" "$id_json" "$cur_ver_json" "$prior_ver_json" \
+      "$handover_supported" "$diag_json"
+  }
+
+  local backup_dir_display=$backup_dir_input
+  if [[ $backup_mode != single ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "OSCAR_BACKUP_MODE in deployment .env is $backup_mode instead of single"
+    exit 0
+  fi
+  if ! valid_oscar_semver "$expected_release"; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Expected release version $expected_release is not a valid semver"
+    exit 0
+  fi
+  if [[ ! -d $backup_dir_input || -L $backup_dir_input ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Configured OSCAR_BACKUP_DIR is missing, linked, or not a regular directory"
+    exit 0
+  fi
+  local backup_dir
+  backup_dir=$(realpath -e -- "$backup_dir_input" 2>/dev/null || true)
+  if [[ -z $backup_dir || $backup_dir == / || ! -d $backup_dir || -L $backup_dir ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Configured OSCAR_BACKUP_DIR could not be resolved to a safe non-root directory"
+    exit 0
+  fi
+  backup_dir_display=$backup_dir
+
+  local root_owner root_group root_mode
+  root_owner=$(file_owner_id "$backup_dir" 2>/dev/null || echo -1)
+  root_group=$(file_group_id "$backup_dir" 2>/dev/null || echo -1)
+  root_mode=$(file_mode "$backup_dir" 2>/dev/null || echo missing)
+  if [[ $root_owner != "$expected_uid" || $root_mode != 700 || ( $expected_uid == 0 && $root_group != 0 ) ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Backup root must be administrator-owned with mode 0700 (found owner=$root_owner group=$root_group mode=$root_mode)"
+    exit 0
+  fi
+
+  local marker="$backup_dir/.oscar-storage-root"
+  if [[ ! -f $marker || -L $marker || ! -s $marker ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Backup root identity marker .oscar-storage-root is missing, empty, linked, or non-regular"
+    exit 0
+  fi
+  local marker_owner marker_group marker_mode
+  marker_owner=$(file_owner_id "$marker" 2>/dev/null || echo -1)
+  marker_group=$(file_group_id "$marker" 2>/dev/null || echo -1)
+  marker_mode=$(file_mode "$marker" 2>/dev/null || echo missing)
+  if [[ $marker_owner != "$expected_uid" || $marker_mode != 600 || ( $expected_uid == 0 && $marker_group != 0 ) ]]; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Backup root identity marker .oscar-storage-root must be administrator-owned with mode 0600 (found owner=$marker_owner group=$marker_group mode=$marker_mode)"
+    exit 0
+  fi
+  local marker_format marker_version marker_deployment marker_kind marker_adoption marker_adopted_at marker_adopted_by
+  marker_format=$(identity_value "$marker" format)
+  marker_version=$(identity_value "$marker" version)
+  marker_deployment=$(identity_value "$marker" deployment_id)
+  marker_kind=$(identity_value "$marker" root_kind)
+  marker_adoption=$(identity_value "$marker" adoption)
+  marker_adopted_at=$(identity_value "$marker" adopted_at)
+  marker_adopted_by=$(identity_value "$marker" adopted_by)
+  if [[ $(wc -l <"$marker" | tr -d '[:space:]') != 8 ||
+        $(grep -Fxc 'format=oscar-storage-root-identity' "$marker" || true) != 1 ||
+        $(grep -Fxc 'version=1' "$marker" || true) != 1 ||
+        $(grep -Fxc 'root_kind=backup' "$marker" || true) != 1 ||
+        $(grep -Ec '^adoption=(new|explicit-existing)$' "$marker" || true) != 1 ||
+        $(grep -Ec '^claimed_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' "$marker" || true) != 1 ||
+        $(grep -Ec '^adopted_at=(none|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$' "$marker" || true) != 1 ||
+        $(grep -Ec '^adopted_by=(none|[A-Za-z0-9_.@-]{1,128})$' "$marker" || true) != 1 ||
+        $marker_format != oscar-storage-root-identity || $marker_version != 1 || $marker_kind != backup ]] ||
+     ! valid_uuid "$marker_deployment" ||
+     { [[ -n $expected_deployment ]] && [[ $marker_deployment != "$expected_deployment" ]]; } ||
+     ! { [[ $marker_adoption == new && $marker_adopted_at == none && $marker_adopted_by == none ]] ||
+         [[ $marker_adoption == explicit-existing && $marker_adopted_at != none && $marker_adopted_by != none ]]; }; then
+    emit_result backup-root-invalid false false false '' '' '' \
+      "Backup root identity marker .oscar-storage-root failed schema or deployment-identity validation"
+    exit 0
+  fi
+
+  local current="$backup_dir/CURRENT"
+  if [[ ! -e $current && ! -L $current ]]; then
+    emit_result empty true true false '' '' '' \
+      "Backup root is initialized and ready with no CURRENT snapshot yet"
+    exit 0
+  fi
+
+  if [[ ! -f $current || -L $current ]]; then
+    emit_result corrupt-current false true true '' '' '' \
+      "CURRENT pointer is a symbolic link or non-regular file"
+    exit 0
+  fi
+  local current_owner current_group current_mode
+  current_owner=$(file_owner_id "$current" 2>/dev/null || echo -1)
+  current_group=$(file_group_id "$current" 2>/dev/null || echo -1)
+  current_mode=$(file_mode "$current" 2>/dev/null || echo missing)
+  if [[ $current_owner != "$expected_uid" || $current_mode != 600 || ( $expected_uid == 0 && $current_group != 0 ) ]]; then
+    emit_result corrupt-current false true true '' '' '' \
+      "CURRENT pointer must be administrator-owned with mode 0600 (found owner=$current_owner group=$current_group mode=$current_mode)"
+    exit 0
+  fi
+  local line1 line2 line3 line4 current_backup_id current_hmac_expected
+  line1=$(sed -n '1p' "$current")
+  line2=$(sed -n '2p' "$current")
+  line3=$(sed -n '3p' "$current")
+  line4=$(sed -n '4p' "$current")
+  if [[ $(wc -l <"$current" | tr -d '[:space:]') != 4 ||
+        $line1 != format=oscar-current-backup ||
+        $line2 != version=1 ||
+        ! $line3 =~ ^backup_id=([0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})$ ||
+        ! $line4 =~ ^hmac_sha256=([A-Za-z0-9+/]{43}=)$ ]]; then
+    emit_result corrupt-current false true true '' '' '' \
+      "CURRENT pointer is malformed or does not match canonical 4-line format"
+    exit 0
+  fi
+  current_backup_id=${line3#backup_id=}
+  current_hmac_expected=${line4#hmac_sha256=}
+  if ! cmp -s -- "$current" <(printf 'format=oscar-current-backup\nversion=1\nbackup_id=%s\nhmac_sha256=%s\n' \
+      "$current_backup_id" "$current_hmac_expected"); then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT pointer is not in canonical LF-terminated form for backup $current_backup_id"
+    exit 0
+  fi
+  if [[ -z $app_image || ! -f $backup_key_file || -L $backup_key_file || ! -s $backup_key_file ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "OSCAR_BACKUP_KEY_FILE or OSCAR application image is unavailable to authenticate CURRENT backup $current_backup_id"
+    exit 0
+  fi
+  local current_hmac_actual
+  current_hmac_actual=$(calculate_current_pointer_hmac "$current" "$backup_key_file" "$app_image" 2>/dev/null || true)
+  if [[ $current_hmac_actual != "$current_hmac_expected" ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT pointer HMAC-SHA-256 authentication failed for backup $current_backup_id"
+    exit 0
+  fi
+
+  local snap_root="$backup_dir/$current_backup_id"
+  if [[ ! -d $snap_root || -L $snap_root ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT target snapshot directory is missing, linked, or not a directory for backup $current_backup_id"
+    exit 0
+  fi
+  local snap_owner snap_group snap_mode snap_real
+  snap_owner=$(file_owner_id "$snap_root" 2>/dev/null || echo -1)
+  snap_group=$(file_group_id "$snap_root" 2>/dev/null || echo -1)
+  snap_mode=$(file_mode "$snap_root" 2>/dev/null || echo missing)
+  if [[ $snap_owner != "$expected_uid" || $snap_mode != 700 || ( $expected_uid == 0 && $snap_group != 0 ) ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot directory $current_backup_id must be administrator-owned with mode 0700 (found owner=$snap_owner group=$snap_group mode=$snap_mode)"
+    exit 0
+  fi
+  snap_real=$(realpath -e -- "$snap_root" 2>/dev/null || true)
+  if [[ $snap_real != "$snap_root" ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot directory path is not canonical for backup $current_backup_id"
+    exit 0
+  fi
+
+  local req
+  for req in SHA256SUMS SHA256SUMS.hmac VERIFIED JOURNAL_CONFIRMED epoch.json; do
+    if [[ ! -f $snap_root/$req || -L $snap_root/$req || ! -s $snap_root/$req ]]; then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id is missing or has unsafe required file $req"
+      exit 0
+    fi
+  done
+
+  if [[ $(file_size "$snap_root/SHA256SUMS") -gt 16777216 ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id SHA256SUMS exceeds 16 MiB bound"
+    exit 0
+  fi
+  local sums_hmac_expected sums_hmac_actual
+  sums_hmac_expected=$(tr -d '\r\n' <"$snap_root/SHA256SUMS.hmac")
+  if [[ ! $sums_hmac_expected =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id SHA256SUMS.hmac is malformed"
+    exit 0
+  fi
+  sums_hmac_actual=$(calculate_backup_manifest_hmac "$snap_root" "$backup_key_file" "$app_image" 2>/dev/null || true)
+  if [[ $sums_hmac_actual != "$sums_hmac_expected" ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id SHA256SUMS HMAC-SHA-256 authentication failed"
+    exit 0
+  fi
+
+  preflight_work=$(mktemp -d /tmp/oscar-regression-backup-preflight.XXXXXXXX)
+  local manifest_paths="$preflight_work/manifest-paths"
+  : >"$manifest_paths"
+
+  local entry_count=0 epoch_entries=0 oscar_state_entries=0 archive_entries=0 wal_entries=0
+  local epoch_expected_sha='' oscar_state_sha='' line digest relative candidate resolved
+  while IFS= read -r line || [[ -n $line ]]; do
+    entry_count=$((entry_count + 1))
+    if ((entry_count > 10000)); then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id SHA256SUMS exceeds 10000 entries"
+      exit 0
+    fi
+    if [[ ! $line =~ ^([0-9a-f]{64})\ \ \./([A-Za-z0-9._/-]+)$ ]]; then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id SHA256SUMS contains a noncanonical entry"
+      exit 0
+    fi
+    digest=${BASH_REMATCH[1]}
+    relative=${BASH_REMATCH[2]}
+    if ! valid_backup_relative_path "$relative"; then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id SHA256SUMS contains an unsafe path"
+      exit 0
+    fi
+    case $relative in
+      VERIFIED|JOURNAL_CONFIRMED|SHA256SUMS|SHA256SUMS.hmac)
+        emit_result corrupt-current false true true "$current_backup_id" '' '' \
+          "CURRENT snapshot $current_backup_id SHA256SUMS unexpectedly includes sidecar $relative"
+        exit 0
+        ;;
+      epoch.json) epoch_entries=$((epoch_entries + 1)); epoch_expected_sha=$digest ;;
+      oscar-state.tar.gz) oscar_state_entries=$((oscar_state_entries + 1)); oscar_state_sha=$digest ;;
+      archive.tar.gz) archive_entries=$((archive_entries + 1)) ;;
+      wal-archive.tar.gz) wal_entries=$((wal_entries + 1)) ;;
+    esac
+    candidate="$snap_root/$relative"
+    if [[ ! -f $candidate || -L $candidate ]]; then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id is missing authenticated payload $relative"
+      exit 0
+    fi
+    resolved=$(realpath -e -- "$candidate" 2>/dev/null || true)
+    if [[ $resolved != "$snap_real"/* ]]; then
+      emit_result corrupt-current false true true "$current_backup_id" '' '' \
+        "CURRENT snapshot $current_backup_id payload $relative escapes snapshot root"
+      exit 0
+    fi
+    printf '%s\n' "$relative" >>"$manifest_paths"
+  done <"$snap_root/SHA256SUMS"
+
+  if ((entry_count == 0 || epoch_entries != 1 || oscar_state_entries != 1 || archive_entries != 1 || wal_entries != 0)) ||
+     [[ -n $(LC_ALL=C sort "$manifest_paths" | uniq -d) ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id SHA256SUMS manifest inventory is incomplete, duplicated, or non-schema-v2"
+    exit 0
+  fi
+  if [[ $(sha256_file "$snap_root/epoch.json") != "$epoch_expected_sha" ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id epoch.json SHA-256 does not match authenticated SHA256SUMS"
+    exit 0
+  fi
+
+  local verified_owner verified_group verified_mode verified_at
+  verified_owner=$(file_owner_id "$snap_root/VERIFIED" 2>/dev/null || echo -1)
+  verified_group=$(file_group_id "$snap_root/VERIFIED" 2>/dev/null || echo -1)
+  verified_mode=$(file_mode "$snap_root/VERIFIED" 2>/dev/null || echo missing)
+  verified_at=$(sed -n '1p' "$snap_root/VERIFIED")
+  if [[ $verified_owner != "$expected_uid" || $verified_mode != 600 || ( $expected_uid == 0 && $verified_group != 0 ) ||
+        ! $verified_at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+     ! cmp -s -- "$snap_root/VERIFIED" <(printf '%s\n' "$verified_at"); then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id VERIFIED marker is unsafe or malformed"
+    exit 0
+  fi
+
+  local jc="$snap_root/JOURNAL_CONFIRMED"
+  local jc_owner jc_group jc_mode j1 j2 j3 j4 j5 jc_hmac_expected jc_hmac_actual
+  jc_owner=$(file_owner_id "$jc" 2>/dev/null || echo -1)
+  jc_group=$(file_group_id "$jc" 2>/dev/null || echo -1)
+  jc_mode=$(file_mode "$jc" 2>/dev/null || echo missing)
+  j1=$(sed -n '1p' "$jc")
+  j2=$(sed -n '2p' "$jc")
+  j3=$(sed -n '3p' "$jc")
+  j4=$(sed -n '4p' "$jc")
+  j5=$(sed -n '5p' "$jc")
+  if [[ $jc_owner != "$expected_uid" || $jc_mode != 600 || ( $expected_uid == 0 && $jc_group != 0 ) ||
+        $(wc -l <"$jc" | tr -d '[:space:]') != 5 ||
+        $j1 != format=oscar-journal-backup-confirmation ||
+        $j2 != version=2 ||
+        $j3 != "backup_id=$current_backup_id" ||
+        $j4 != "oscar_state_sha256=$oscar_state_sha" ||
+        ! $j5 =~ ^hmac_sha256=([A-Za-z0-9+/]{43}=)$ ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id JOURNAL_CONFIRMED sidecar is unsafe or malformed"
+    exit 0
+  fi
+  jc_hmac_expected=${j5#hmac_sha256=}
+  if ! cmp -s -- "$jc" <(printf 'format=oscar-journal-backup-confirmation\nversion=2\nbackup_id=%s\noscar_state_sha256=%s\nhmac_sha256=%s\n' \
+      "$current_backup_id" "$oscar_state_sha" "$jc_hmac_expected"); then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id JOURNAL_CONFIRMED sidecar is not in canonical LF-terminated form"
+    exit 0
+  fi
+  jc_hmac_actual=$(calculate_journal_confirmation_hmac "$jc" "$backup_key_file" "$app_image" 2>/dev/null || true)
+  if [[ $jc_hmac_actual != "$jc_hmac_expected" ]]; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id JOURNAL_CONFIRMED HMAC-SHA-256 authentication failed"
+    exit 0
+  fi
+
+  local epoch_id epoch_backup epoch_format epoch_version epoch_release epoch_state epoch_created
+  epoch_id=$(awk -F'"' '/"backupEpochId"/ {print $4; exit}' "$snap_root/epoch.json")
+  epoch_backup=$(awk -F'"' '/"backupId"/ {print $4; exit}' "$snap_root/epoch.json")
+  epoch_format=$(awk -F'"' '/"format"/ {print $4; exit}' "$snap_root/epoch.json")
+  epoch_version=$(awk -F'[: ,]+' '/"version"/ {print $3; exit}' "$snap_root/epoch.json")
+  epoch_release=$(awk -F'"' '/"oscarVersion"/ {print $4; exit}' "$snap_root/epoch.json")
+  epoch_state=$(awk -F'"' '/"state"/ {print $4; exit}' "$snap_root/epoch.json")
+  epoch_created=$(awk -F'"' '/"createdAt"/ {print $4; exit}' "$snap_root/epoch.json")
+  if ! valid_uuid "$epoch_id" ||
+     [[ $epoch_backup != "$current_backup_id" || $epoch_format != oscar-backup-epoch ||
+        $epoch_version != 2 || $epoch_state != CREATED ||
+        ! $epoch_created =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+     ! valid_oscar_semver "$epoch_release"; then
+    emit_result corrupt-current false true true "$current_backup_id" '' '' \
+      "CURRENT snapshot $current_backup_id epoch.json metadata, schema version, or oscarVersion is invalid"
+    exit 0
+  fi
+
+  if [[ $epoch_release == "$expected_release" ]]; then
+    emit_result current-release true true true "$current_backup_id" "$epoch_release" '' \
+      "CURRENT snapshot $current_backup_id is authentic and matches expected release $expected_release"
+    exit 0
+  fi
+
+  if [[ $handover_supported == true ]]; then
+    emit_result prior-release-handover-supported true true true "$current_backup_id" "$epoch_release" "$epoch_release" \
+      "CURRENT snapshot $current_backup_id is an authentic prior-release ($epoch_release) recovery point and oscar-storage.sh supports cross-release handover to $expected_release"
+    exit 0
+  fi
+
+  emit_result prior-release-unsupported false true true "$current_backup_id" "$epoch_release" "$epoch_release" \
+    "Backup preflight precondition failed: CURRENT snapshot $current_backup_id belongs to prior release $epoch_release while deployment expects $expected_release, and target oscar-storage.sh does not support cross-release CURRENT handover"
+  exit 0
+)
 append_live_backup_member() {
   local inventory=$1 kind=$2 member=$3 expected_sha=${4:-} expected_bytes=${5:-}
   local live result_sha result_bytes
@@ -4530,12 +4984,10 @@ EOF
     [[ -d $root/postgres/pg_wal && ! -L $root/postgres/pg_wal &&
        $(find "$root/postgres/pg_wal" -mindepth 1 -maxdepth 1 -type f -name '[0-9A-F][0-9A-F]*' -print | wc -l | tr -d '[:space:]') -gt 0 ]] ||
       fail 'Schema-v2 base backup does not contain streamed WAL.'
-    schema2_count=0
-    while IFS= read -r candidate; do
-      candidate_version=$(awk -F'[: ,]+' '/"version"/ {print $3; exit}' "$candidate/epoch.json" 2>/dev/null || true)
-      [[ $candidate_version != 2 ]] || schema2_count=$((schema2_count+1))
-    done < <(find "$backup_dir" -mindepth 1 -maxdepth 1 -type d -name '????????T??????Z-????????' -print)
-    [[ $schema2_count == 1 ]] || fail 'Single mode must retain exactly one committed schema-v2 snapshot.'
+    snapshot_audit=$(audit_single_mode_backup_snapshots "$backup_dir" "$backup" "$epoch_release")
+    IFS='|' read -r current_release_schema2_count preserved_prior_release_snapshots <<<"$snapshot_audit"
+    [[ $current_release_schema2_count == 1 && $preserved_prior_release_snapshots =~ ^[0-9]+$ ]] ||
+      fail 'Single mode must retain exactly one committed schema-v2 snapshot for the current release.'
     staging_count=$(find "$backup_dir" -mindepth 1 -maxdepth 1 \
       \( -name '*.partial' -o -name '.CURRENT.tmp.*' -o -name '.deleting-*' \) -print | wc -l | tr -d '[:space:]')
     [[ $staging_count == 0 ]] || fail 'Single-backup publication left staging or deletion artifacts.'
@@ -4990,8 +5442,8 @@ SQL
     fi
     cleanup_backup_check
     trap - EXIT
-    printf '{"backupId":"%s","backupMode":"single","schemaVersion":2,"currentAuthenticated":true,"currentSnapshotCount":1,"walArchiveTarAbsent":true,"streamedWalPresent":true,"stagingArtifacts":0,"atomicStateMachineExact":%s,"pruneRetired":%s,"automaticVerification":true,"supportedVerification":true,"independentCoreAuthentication":true,"authenticatedManifest":true,"journalConfirmationAuthenticated":true,"journalConfirmedPublications":%s,"regularMarkers":true,"epochValid":true,"verifiedEpoch":%s,"archiveGenerationInventoryExact":true,"archiveGenerationCount":%s,"journalReceipts":%s,"journalReceiptReferencesValid":true,"journalReceiptSegmentsVerified":%s,"duckDbScratchExcluded":%s,"retainedMediaPrefixPresent":%s,"mediaMetadataCheckpointIncluded":%s,"processedObservationIndexesIncluded":%s,"deletionIndexesIncluded":%s,"retainedMediaManifestsIncluded":%s,"retainedMediaJpegsIncluded":%s,"retainedMediaExpectedSets":%s,"retainedMediaExpectedMembers":%s,"retainedMediaExactMembersVerified":%s,"expectedProcessedIndexes":%s,"expectedDeletionIndexes":%s,"backupMemberCount":%s,"restoreAttempted":false}\n' \
-      "$backup" "$atomic_state_machine_exact" "$prune_retired" "$journal_confirmed_count" "$([[ $epoch == 1 ]] && echo true || echo false)" "$generation_count" "$receipt_count" "$receipt_segments_verified" \
+    printf '{"backupId":"%s","backupMode":"single","schemaVersion":2,"currentAuthenticated":true,"currentSnapshotCount":%s,"preservedPriorReleaseSnapshots":%s,"walArchiveTarAbsent":true,"streamedWalPresent":true,"stagingArtifacts":0,"atomicStateMachineExact":%s,"pruneRetired":%s,"automaticVerification":true,"supportedVerification":true,"independentCoreAuthentication":true,"authenticatedManifest":true,"journalConfirmationAuthenticated":true,"journalConfirmedPublications":%s,"regularMarkers":true,"epochValid":true,"verifiedEpoch":%s,"archiveGenerationInventoryExact":true,"archiveGenerationCount":%s,"journalReceipts":%s,"journalReceiptReferencesValid":true,"journalReceiptSegmentsVerified":%s,"duckDbScratchExcluded":%s,"retainedMediaPrefixPresent":%s,"mediaMetadataCheckpointIncluded":%s,"processedObservationIndexesIncluded":%s,"deletionIndexesIncluded":%s,"retainedMediaManifestsIncluded":%s,"retainedMediaJpegsIncluded":%s,"retainedMediaExpectedSets":%s,"retainedMediaExpectedMembers":%s,"retainedMediaExactMembersVerified":%s,"expectedProcessedIndexes":%s,"expectedDeletionIndexes":%s,"backupMemberCount":%s,"restoreAttempted":false}\n' \
+      "$backup" "$current_release_schema2_count" "$preserved_prior_release_snapshots" "$atomic_state_machine_exact" "$prune_retired" "$journal_confirmed_count" "$([[ $epoch == 1 ]] && echo true || echo false)" "$generation_count" "$receipt_count" "$receipt_segments_verified" \
       "$duck_scratch_excluded" "$retained_prefix" "$checkpoint_included" "$processed_indexes" \
       "$deletion_indexes" "$retained_manifests" "$retained_jpegs" "$expected_sets" \
       "$expected_member_count" "$exact_retained_members" "$processed_expected" "$deletion_expected" "$member_count"
@@ -5399,6 +5851,40 @@ SQL
     printf '{%s,"postgresAnonymousVolumeCount":%s,"postgresDataVolumeDestination":"%s","postgresTmpfsMaskAbsent":%s,"postgresShmBytes":%s,"gatewayKeepaliveCount":%s,"gatewayMqttLocationPresent":%s,"gatewayMqttProxyBufferingOff":%s,"gatewayMqttWebsocketHeaders":%s}\n' \
       "$db_inner" "$pg_anon_vols" "$pg_data_dest" "$pg_tmpfs_mask_absent" "${pg_shm_bytes:-0}" \
       "$gw_keepalive" "$gw_mqtt_present" "$gw_mqtt_buffering_off" "$gw_mqtt_ws_headers"
+    ;;
+
+  backup-preflight)
+    requested_release=${1:-}
+    if [[ -n $requested_release ]]; then
+      valid_oscar_semver "$requested_release" || fail 'Requested backup-preflight expected release is invalid.'
+    fi
+    env_release=$(env_value OSCAR_VERSION missing)
+    expected_release=${requested_release:-$env_release}
+    backup_mode=$(env_value OSCAR_BACKUP_MODE disabled)
+    backup_dir_raw=$(env_value OSCAR_BACKUP_DIR ../oscar-storage/backups)
+    backup_dir=$(absolute_path "$backup_dir_raw")
+    backup_key_file=$(absolute_path "$(env_value OSCAR_BACKUP_KEY_FILE ./secrets/backup-key.txt)")
+    if [[ -f $backup_key_file && ! -L $backup_key_file ]]; then
+      backup_key_file=$(realpath -e -- "$backup_key_file" 2>/dev/null || printf '%s' "$backup_key_file")
+    fi
+    expected_deployment=$(env_value OSCAR_DEPLOYMENT_ID '')
+    app_image=''
+    if [[ -e $backup_dir/CURRENT || -L $backup_dir/CURRENT ]]; then
+      while IFS= read -r candidate_image; do
+        case $candidate_image in
+          oscar:*) [[ -z $app_image ]] || fail 'Compose selects multiple OSCAR application images.'; app_image=$candidate_image ;;
+        esac
+      done < <(compose config --images)
+    fi
+    inspect_backup_preflight \
+      "$backup_dir" \
+      "$backup_key_file" \
+      "$app_image" \
+      "$expected_release" \
+      "$env_release" \
+      "$backup_mode" \
+      "$expected_deployment" \
+      "$release_dir/oscar-storage.sh"
     ;;
 
   *) fail "Unknown storage probe action: $action" ;;

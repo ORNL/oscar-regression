@@ -312,6 +312,15 @@ export async function preflight(this: ScenarioRunnerHost): Promise<void> {
       observed: `${rpms.length} RPMs (total emulator=${allRpms.length}; scopedOnline=${this.config.expectedOnlineLanes.length}); reserved lane running=${String(reserved?.running)}`,
     };
   });
+
+  if (this.config.storageWorkflow !== "disabled" &&
+      this.config.storageBackupWorkflow !== "disabled" &&
+      this.config.storageBackupMode === "single" &&
+      this.config.oscarSshTarget &&
+      this.config.oscarReleaseDirectory &&
+      this.config.storageTargetAcknowledgement) {
+    await this.verifySingleModeBackupPreflight("preflight");
+  }
 }
 
 

@@ -246,6 +246,8 @@ export class RegressionScenariosBase {
 
   retainedMediaProofDeferred = false;
 
+  backupPreflightCompleted = false;
+
   lastRecognizedOcrContainer: string | undefined;
 
   stopRequested: () => boolean = () => false;
