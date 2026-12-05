@@ -243,7 +243,15 @@ export interface CheckMetadata {
 
 
 export interface ReportCase {
-  reportType: "RDS_SITE" | "LANE" | "EVENT" | "ADJUDICATION" | "VEHICLE_INCIDENT" | "OPERATOR_ASSESSMENT";
+  reportType:
+    | "RDS_SITE"
+    | "LANE"
+    | "EVENT"
+    | "ADJUDICATION"
+    | "VEHICLE_INCIDENT"
+    | "OPERATOR_ASSESSMENT"
+    | "OPERATIONAL_ANALYTICS"
+    | "SUBSYSTEM_HEALTH";
   eventType?: "ALARMS" | "ALARMS_OCCUPANCIES" | "SOH";
   vehicleId?: string;
 }

@@ -147,6 +147,22 @@ import {
   OPERATOR_ASSESSMENT_UI_TESTIDS,
 } from "../operator-assessment.js";
 import {
+  assessFleetBenchmarkContract,
+  assessHostAdminContract,
+  assessOperationalAnalyticsContract,
+  assessPostMaintenanceVerificationContract,
+  buildAdversarialLeakingFleetExport,
+  HOST_ADMIN_SECTION_TESTIDS,
+  HOST_ADMIN_SECURITY_BOUNDARY_FORBIDDEN_PROBES,
+  HOST_ADMIN_SECURITY_BOUNDARY_PARAM_PROBES,
+  isV420Release,
+  V420_ENDPOINTS,
+  V420_UI_TESTIDS,
+  validateHostAdminStatusPayload,
+  type HostAdminLiveActionObservation,
+  type HostAdminSecurityBoundaryProbeResult,
+} from "../v420-analytics-and-admin.js";
+import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
   assessArchiveHealth,
@@ -427,6 +443,7 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
     let viewerHandoffRbacExecuted = false;
     let viewerPostHandoffImportStatus: number | undefined;
     const requireOperatorAssessment = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 2, 0);
+    const requireV420 = isV420Release(this.config.storageExpectedRelease);
     const operatorAssessmentCsrfHeaders = {
       Accept: "application/json",
       "Content-Type": "application/json",
@@ -438,6 +455,14 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
     let operatorOperatorAssessmentRbacExecuted = false;
     let operatorGetOperatorAssessmentStatus: number | undefined;
     let operatorPostOperatorAssessmentBackfillStatus: number | undefined;
+    let viewerV420RbacExecuted = false;
+    let viewerPostFleetBenchmarkStatus: number | undefined;
+    let viewerGetHostAdminStatus: number | undefined;
+    let viewerPostHostAdminActionStatus: number | undefined;
+    let operatorV420RbacExecuted = false;
+    let operatorPostFleetBenchmarkStatus: number | undefined;
+    let operatorGetHostAdminStatus: number | undefined;
+    let operatorPostHostAdminActionStatus: number | undefined;
 
     await this.check({
       scenario: "subsystem-diagnostics",
@@ -588,6 +613,30 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
               await oaBackfillRes.dispose();
               viewerOperatorAssessmentRbacExecuted = true;
             }
+
+            if (requireV420) {
+              const fbRes = await ctx.request.post(
+                this.viewerUrl(V420_ENDPOINTS.fleetBenchmarkAggregate),
+                {headers: csrfHeaders, data: {exports: []}},
+              );
+              viewerPostFleetBenchmarkStatus = fbRes.status();
+              await fbRes.dispose();
+
+              const haStatusRes = await ctx.request.get(
+                this.viewerUrl(V420_ENDPOINTS.hostAdminStatus),
+                {headers: {Accept: "application/json"}},
+              );
+              viewerGetHostAdminStatus = haStatusRes.status();
+              await haStatusRes.dispose();
+
+              const haActionRes = await ctx.request.post(
+                this.viewerUrl(V420_ENDPOINTS.hostAdminAction),
+                {headers: csrfHeaders, data: {action: "ups-status", params: {}}},
+              );
+              viewerPostHostAdminActionStatus = haActionRes.status();
+              await haActionRes.dispose();
+              viewerV420RbacExecuted = true;
+            }
           });
         }
 
@@ -650,6 +699,30 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
               operatorPostOperatorAssessmentBackfillStatus = oaBackfillRes.status();
               await oaBackfillRes.dispose();
               operatorOperatorAssessmentRbacExecuted = true;
+            }
+
+            if (requireV420) {
+              const fbRes = await ctx.request.post(
+                this.viewerUrl(V420_ENDPOINTS.fleetBenchmarkAggregate),
+                {headers: csrfHeaders, data: {exports: []}},
+              );
+              operatorPostFleetBenchmarkStatus = fbRes.status();
+              await fbRes.dispose();
+
+              const haStatusRes = await ctx.request.get(
+                this.viewerUrl(V420_ENDPOINTS.hostAdminStatus),
+                {headers: {Accept: "application/json"}},
+              );
+              operatorGetHostAdminStatus = haStatusRes.status();
+              await haStatusRes.dispose();
+
+              const haActionRes = await ctx.request.post(
+                this.viewerUrl(V420_ENDPOINTS.hostAdminAction),
+                {headers: csrfHeaders, data: {action: "ups-status", params: {}}},
+              );
+              operatorPostHostAdminActionStatus = haActionRes.status();
+              await haActionRes.dispose();
+              operatorV420RbacExecuted = true;
             }
           });
         }
@@ -2201,6 +2274,589 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         const evidence = assessment.passed
           ? ""
           : await this.screenshotOnFailure(page, "subsystem-diagnostics-operator-assessment");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+    }
+
+    // 14. Instant Multi-Year Operational Analytics API & /national-view UI (v4.2.0+, ORNL/oscar#159)
+    if (requireV420) {
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify OSCAR v4.2.0+ Instant Multi-Year Operational Analytics API, sub-2s latency, speed >100 kph filtering, auth guard, and /national-view Operational Analytics tab",
+        target: `${V420_ENDPOINTS.operationalAnalytics}?windowDays=3650&granularity=monthly and /national-view`,
+        expected: "Admin GET returns HTTP 200 in <2000ms with valid siteSummary, series, 7x24 shiftHeatmap, speedDistribution (<=100 kph), and lane SLA percentages in [0,100]; unauth returns 401; /national-view national-tab-operational-analytics opens operational-analytics-panel with KPI cards, 24x7 heatmap, and 30d/1y/10y switches with 0 errors",
+      }, async () => {
+        const queryPath = `${V420_ENDPOINTS.operationalAnalytics}?windowDays=3650&granularity=monthly`;
+        const t0 = performance.now();
+        const adminRes = await page.context().request.get(this.viewerUrl(queryPath), {
+          headers: {Accept: "application/json"},
+        });
+        const adminGetLatencyMs = performance.now() - t0;
+        const adminGetStatus = adminRes.status();
+        const adminGetNoStore = hasNoStoreCacheControl(adminRes.headers());
+        const adminGetBody: unknown = adminGetStatus === 200 ? await adminRes.json().catch(() => null) : null;
+        await adminRes.dispose();
+
+        const unauthRes = await this.browser.unauthenticatedOscarGet(queryPath);
+
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const beforeConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        await this.goto(page, "/national-view");
+        const tab = page.getByTestId(V420_UI_TESTIDS.nationalTabOperationalAnalytics);
+        const tabVisible = await tab
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true)
+          .catch(() => false);
+        let tabClicked = false;
+        let panelVisible = false;
+        let kpiCardsVisible = false;
+        let heatmapVisible = false;
+        let horizon30dOk = false;
+        let horizon1yOk = false;
+        let horizon10yOk = false;
+
+        if (tabVisible) {
+          const initialApiPromise = page
+            .waitForResponse(
+              (res) => res.url().includes(V420_ENDPOINTS.operationalAnalytics),
+              {timeout: 15_000},
+            )
+            .catch(() => null);
+          await tab.click();
+          tabClicked = await poll(
+            async () => (await tab.getAttribute("aria-selected").catch(() => null)) === "true",
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 100, description: "operational-analytics tab active"},
+          ).then(() => true, () => false);
+          await initialApiPromise;
+
+          const panel = page.getByTestId(V420_UI_TESTIDS.operationalAnalyticsPanel);
+          panelVisible = await panel
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+
+          if (panelVisible) {
+            const kpiChecks = await Promise.all([
+              panel.getByTestId(V420_UI_TESTIDS.analyticsKpiOccupancies)
+                .waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false),
+              panel.getByTestId(V420_UI_TESTIDS.analyticsKpiRpmUptime)
+                .waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false),
+              panel.getByTestId(V420_UI_TESTIDS.analyticsKpiCameraUptime)
+                .waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false),
+              panel.getByTestId(V420_UI_TESTIDS.analyticsKpiSpeedCompliance)
+                .waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false),
+            ]);
+            kpiCardsVisible = kpiChecks.every(Boolean);
+
+            heatmapVisible = await panel.getByTestId(V420_UI_TESTIDS.analyticsShiftHeatmap)
+              .waitFor({state: "visible", timeout: 10_000})
+              .then(() => true)
+              .catch(() => false);
+
+            const switchHorizon = async (btnTestId: string, expectedWindowDays: number): Promise<boolean> => {
+              const btn = panel.getByTestId(btnTestId);
+              if (!(await btn.isVisible().catch(() => false))) return false;
+              const respPromise = page
+                .waitForResponse(
+                  (res) =>
+                    res.url().includes(V420_ENDPOINTS.operationalAnalytics) &&
+                    res.url().includes(`windowDays=${expectedWindowDays}`),
+                  {timeout: 15_000},
+                )
+                .catch(() => null);
+              await btn.click();
+              const pressed = await poll(
+                async () => (await btn.getAttribute("aria-pressed").catch(() => null)) === "true",
+                Boolean,
+                {timeoutMs: 8_000, intervalMs: 100, description: `${btnTestId} pressed`},
+              ).then(() => true, () => false);
+              const apiRes = await respPromise;
+              return pressed && (apiRes === null || apiRes.ok());
+            };
+
+            horizon30dOk = await switchHorizon(V420_UI_TESTIDS.analyticsWindow30, 30);
+            horizon1yOk = await switchHorizon(V420_UI_TESTIDS.analyticsWindow365, 365);
+            horizon10yOk = await switchHorizon(V420_UI_TESTIDS.analyticsWindow3650, 3650);
+          }
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const afterConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        const assessment = assessOperationalAnalyticsContract({
+          adminGetStatus,
+          adminGetNoStore,
+          adminGetLatencyMs,
+          adminGetBody,
+          expectedGranularity: "monthly",
+          unauthGetStatus: unauthRes.status,
+          ui: {
+            tabVisible,
+            tabClicked,
+            panelVisible,
+            kpiCardsVisible,
+            heatmapVisible,
+            horizon30dOk,
+            horizon1yOk,
+            horizon10yOk,
+            newPageErrors: afterPageErrors - beforePageErrors,
+            newConsoleErrors: afterConsoleErrors - beforeConsoleErrors,
+          },
+        });
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-operational-analytics");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+
+      // 15. Post-Maintenance Before/After Verification API (v4.2.0+, ORNL/oscar#160)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify OSCAR v4.2.0+ Post-Maintenance Before/After Verification endpoint and /subsystems annotation attachments",
+        target: `${V420_ENDPOINTS.serviceAnnotationVerifications} and ${V420_ENDPOINTS.subsystems}`,
+        expected: "GET /service-annotations/verifications returns HTTP 200 with schemaVersion=1 and valid verifications[]; GET /subsystems attaches valid verification objects with valid status enum and evidence-first summary onto existing serviceAnnotations",
+      }, async () => {
+        const [verRes, subsRes] = await Promise.all([
+          page.context().request.get(this.viewerUrl(V420_ENDPOINTS.serviceAnnotationVerifications), {
+            headers: {Accept: "application/json"},
+          }),
+          page.context().request.get(this.viewerUrl(V420_ENDPOINTS.subsystems), {
+            headers: {Accept: "application/json"},
+          }),
+        ]);
+        const verificationsGetStatus = verRes.status();
+        const verificationsGetNoStore = hasNoStoreCacheControl(verRes.headers());
+        const verificationsBody: unknown = verificationsGetStatus === 200
+          ? await verRes.json().catch(() => null)
+          : null;
+        await verRes.dispose();
+
+        const subsystemsGetStatus = subsRes.status();
+        const subsystemsBody: unknown = subsystemsGetStatus === 200
+          ? await subsRes.json().catch(() => null)
+          : null;
+        await subsRes.dispose();
+
+        const assessment = assessPostMaintenanceVerificationContract({
+          verificationsGetStatus,
+          verificationsGetNoStore,
+          verificationsBody,
+          subsystemsGetStatus,
+          subsystemsBody,
+        });
+
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+        };
+      });
+
+      // 16. Cross-Site Equipment & Firmware Reliability Benchmarking API, Privacy Gate, RBAC/CSRF & UI (v4.2.0+, ORNL/oscar#161)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify OSCAR v4.2.0+ extended /national-summary, /fleet-benchmark/aggregate 2-copy aggregation, adversarial privacy-gate rejection, RBAC/CSRF gating, and /national-view Fleet Benchmark tab",
+        target: `${V420_ENDPOINTS.nationalSummary}, ${V420_ENDPOINTS.fleetBenchmarkAggregate}, and /national-view`,
+        expected: "GET /national-summary includes laneCount/observedHours30d/rpmUptimePct30d/cameraUptimePct30d/topDtcTrends with zero PII; POST /fleet-benchmark/aggregate accepts 2 clean copies (200, exportsAccepted=2, privacyGatePassedAll=true), rejects synthetic IPv4+free-text leak (422/400), rejects unauth (401) & non-admin/missing-CSRF (403); /national-view national-tab-fleet-benchmark opens fleet-benchmark-panel with 0 errors",
+      }, async () => {
+        const nsRes = await page.context().request.get(this.viewerUrl(V420_ENDPOINTS.nationalSummary), {
+          headers: {Accept: "application/json"},
+        });
+        const nationalSummaryStatus = nsRes.status();
+        const nationalSummaryBody: unknown = nationalSummaryStatus === 200
+          ? await nsRes.json().catch(() => null)
+          : null;
+        await nsRes.dispose();
+
+        const previewRes = await page.context().request.post(
+          this.viewerUrl(V420_ENDPOINTS.fleetExportPreview),
+          {
+            headers: csrfHeaders,
+            data: {
+              windowDays: 90,
+              pseudonymMode: "EPHEMERAL_PER_EXPORT",
+              climateTags: ["HUMID_COASTAL"],
+              dailyThroughputTier: "1K_TO_5K",
+            },
+          },
+        );
+        const previewStatus = previewRes.status();
+        const previewJson = previewStatus === 200
+          ? (await previewRes.json().catch(() => null)) as {
+              privacyChecklist?: {passed?: boolean};
+              exportPayload?: Record<string, unknown>;
+            } | null
+          : null;
+        await previewRes.dispose();
+
+        const previewPassedPrivacyGate = previewJson?.privacyChecklist?.passed === true;
+        const cleanExportPayload = previewJson?.exportPayload ?? null;
+
+        let aggregateStatus = 0;
+        let aggregateNoStore = false;
+        let aggregateBody: unknown = null;
+        let adversarialLeakStatus = 0;
+        let missingCsrfStatus = 0;
+
+        if (cleanExportPayload) {
+          const aggRes = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.fleetBenchmarkAggregate),
+            {
+              headers: csrfHeaders,
+              data: {exports: [cleanExportPayload, cleanExportPayload]},
+            },
+          );
+          aggregateStatus = aggRes.status();
+          aggregateNoStore = hasNoStoreCacheControl(aggRes.headers());
+          aggregateBody = aggregateStatus === 200 ? await aggRes.json().catch(() => null) : null;
+          await aggRes.dispose();
+
+          const leakingCopy = buildAdversarialLeakingFleetExport(cleanExportPayload);
+          const leakRes = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.fleetBenchmarkAggregate),
+            {
+              headers: csrfHeaders,
+              data: {exports: [leakingCopy]},
+            },
+          );
+          adversarialLeakStatus = leakRes.status();
+          await leakRes.dispose();
+
+          // Explicit missing-CSRF check (omit X-Requested-With and Origin headers)
+          const noCsrfRes = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.fleetBenchmarkAggregate),
+            {
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+              },
+              data: {exports: [cleanExportPayload]},
+            },
+          );
+          missingCsrfStatus = noCsrfRes.status();
+          await noCsrfRes.dispose();
+        }
+
+        const unauthAgg = await this.browser.unauthenticatedOscarPost(
+          V420_ENDPOINTS.fleetBenchmarkAggregate,
+          {exports: cleanExportPayload ? [cleanExportPayload] : []},
+        );
+
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const beforeConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        await this.goto(page, "/national-view");
+        const tab = page.getByTestId(V420_UI_TESTIDS.nationalTabFleetBenchmark);
+        const tabVisible = await tab
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true)
+          .catch(() => false);
+        let tabClicked = false;
+        let panelVisible = false;
+        if (tabVisible) {
+          await tab.click();
+          tabClicked = await poll(
+            async () => (await tab.getAttribute("aria-selected").catch(() => null)) === "true",
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 100, description: "fleet-benchmark tab active"},
+          ).then(() => true, () => false);
+          panelVisible = await page.getByTestId(V420_UI_TESTIDS.fleetBenchmarkPanel)
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .then(() => true)
+            .catch(() => false);
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const afterConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        const assessment = assessFleetBenchmarkContract({
+          nationalSummaryStatus,
+          nationalSummaryBody,
+          sensitiveSentinels: adversarialSentinels,
+          previewStatus,
+          previewPassedPrivacyGate,
+          aggregateStatus,
+          aggregateNoStore,
+          aggregateBody,
+          expectedExportsAccepted: 2,
+          adversarialLeakStatus,
+          unauthAggregateStatus: unauthAgg.status,
+          missingCsrfStatus,
+          viewerChecksExecuted: viewerV420RbacExecuted,
+          ...(viewerPostFleetBenchmarkStatus !== undefined
+            ? {viewerAggregateStatus: viewerPostFleetBenchmarkStatus}
+            : {}),
+          operatorChecksExecuted: operatorV420RbacExecuted,
+          ...(operatorPostFleetBenchmarkStatus !== undefined
+            ? {operatorAggregateStatus: operatorPostFleetBenchmarkStatus}
+            : {}),
+          ui: {
+            tabVisible,
+            tabClicked,
+            panelVisible,
+            newPageErrors: afterPageErrors - beforePageErrors,
+            newConsoleErrors: afterConsoleErrors - beforeConsoleErrors,
+          },
+        });
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-fleet-benchmark");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+
+      // 17. Zero-SSH Host-Admin Bridge API, Security Boundaries, Safe Read-Only Action & /health?tab=infrastructure UI (v4.2.0+, ORNL/oscar#177)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "security",
+        action: "verify OSCAR v4.2.0+ HostAdminServlet RBAC/CSRF, 19-action allowlist, forbidden/out-of-bounds 400 rejections, safe read-only host-admin action, and /health?tab=infrastructure HostAdminConsole UI",
+        target: `${V420_ENDPOINTS.hostAdminStatus}, ${V420_ENDPOINTS.hostAdminAction}, and /health?tab=infrastructure`,
+        expected: "unauth returns 401; non-admin & missing-CSRF return 403; Admin GET /status exposes all 19 allowlisted actions and 0 forbidden actions; forbidden actions & out-of-bounds params return 400; safe read-only action succeeds when agent active (or records CLI fallback); /health?tab=infrastructure renders host-admin-console with all 6 sections, 1-click Root CA link, zero live-shutdown button, and 0 errors",
+      }, async () => {
+        const [unauthStatus, adminStatusRes, missingCsrfRes] = await Promise.all([
+          this.browser.unauthenticatedOscarGet(V420_ENDPOINTS.hostAdminStatus),
+          page.context().request.get(this.viewerUrl(V420_ENDPOINTS.hostAdminStatus), {
+            headers: {Accept: "application/json"},
+          }),
+          page.context().request.post(this.viewerUrl(V420_ENDPOINTS.hostAdminAction), {
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+            },
+            data: {action: "ups-status", params: {}},
+          }),
+        ]);
+
+        const adminStatusCode = adminStatusRes.status();
+        const adminStatusNoStore = hasNoStoreCacheControl(adminStatusRes.headers());
+        const adminStatusBody: unknown = adminStatusCode === 200
+          ? await adminStatusRes.json().catch(() => null)
+          : null;
+        await adminStatusRes.dispose();
+
+        const missingCsrfActionCode = missingCsrfRes.status();
+        await missingCsrfRes.dispose();
+
+        const forbiddenActionProbes: HostAdminSecurityBoundaryProbeResult[] = [];
+        for (const forbiddenAction of HOST_ADMIN_SECURITY_BOUNDARY_FORBIDDEN_PROBES) {
+          const res = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.hostAdminAction),
+            {
+              headers: csrfHeaders,
+              data: {action: forbiddenAction, params: {}},
+            },
+          );
+          forbiddenActionProbes.push({label: forbiddenAction, status: res.status()});
+          await res.dispose();
+        }
+
+        const outOfBoundsParamProbes: HostAdminSecurityBoundaryProbeResult[] = [];
+        for (const probe of HOST_ADMIN_SECURITY_BOUNDARY_PARAM_PROBES) {
+          const res = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.hostAdminAction),
+            {
+              headers: csrfHeaders,
+              data: {action: probe.action, params: probe.params},
+            },
+          );
+          outOfBoundsParamProbes.push({label: probe.label, status: res.status()});
+          await res.dispose();
+        }
+
+        const statusCheck = validateHostAdminStatusPayload(adminStatusBody);
+        let liveAction: HostAdminLiveActionObservation;
+        if (adminStatusCode === 200 && statusCheck.agentActive && statusCheck.hostAdminEnabled && !statusCheck.busy) {
+          const safeAction = "host-check";
+          const submitRes = await page.context().request.post(
+            this.viewerUrl(V420_ENDPOINTS.hostAdminAction),
+            {
+              headers: csrfHeaders,
+              data: {action: safeAction, params: {}},
+            },
+          );
+          const submitStatus = submitRes.status();
+          const submitJson = (submitStatus === 200 || submitStatus === 202)
+            ? (await submitRes.json().catch(() => null)) as {requestId?: string} | null
+            : null;
+          await submitRes.dispose();
+
+          const requestId = typeof submitJson?.requestId === "string" ? submitJson.requestId.trim() : "";
+          let resultStatus = 0;
+          let resultBody: unknown = null;
+          if (requestId) {
+            const polled = await poll(
+              async () => {
+                const res = await page.context().request.get(
+                  this.viewerUrl(`${V420_ENDPOINTS.hostAdminResultsPrefix}/${encodeURIComponent(requestId)}`),
+                  {headers: {Accept: "application/json"}},
+                );
+                const st = res.status();
+                const body: unknown = st === 200 ? await res.json().catch(() => null) : null;
+                await res.dispose();
+                if (st === 404) return null;
+                if (st !== 200) return {status: st, body};
+                const taskState = body && typeof body === "object" && "state" in body
+                  ? String((body as {state?: unknown}).state ?? "")
+                  : "";
+                if (taskState === "SUCCEEDED" || taskState === "FAILED") {
+                  return {status: st, body};
+                }
+                return null;
+              },
+              (v): v is {status: number; body: unknown} => v !== null,
+              {timeoutMs: 60_000, intervalMs: 1_000, description: `host-admin ${safeAction} completion`},
+            ).catch(() => null);
+            if (polled) {
+              resultStatus = polled.status;
+              resultBody = polled.body;
+            }
+          }
+          liveAction = {
+            executed: true,
+            action: safeAction,
+            submitStatus,
+            ...(requestId ? {requestId} : {}),
+            resultStatus,
+            resultBody,
+          };
+        } else {
+          const reason = !statusCheck.agentActive
+            ? "agentActive=false (CLI-only fallback)"
+            : !statusCheck.hostAdminEnabled
+              ? "hostAdminEnabled=false (CLI-only fallback)"
+              : statusCheck.busy
+                ? "host-admin busy"
+                : `status=${adminStatusCode}`;
+          liveAction = {executed: false, skippedReason: reason};
+        }
+
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const beforeConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        await this.goto(page, "/health?tab=infrastructure");
+        const consoleEl = page.getByTestId(V420_UI_TESTIDS.hostAdminConsole);
+        const consoleVisible = await consoleEl
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true)
+          .catch(() => false);
+
+        const sectionsVisible: Record<string, boolean> = {};
+        let rootCaDownloadLinkPresent = false;
+        let liveShutdownButtonCount = 0;
+
+        if (consoleVisible) {
+          for (const sectionId of HOST_ADMIN_SECTION_TESTIDS) {
+            sectionsVisible[sectionId] = await consoleEl
+              .getByTestId(sectionId)
+              .waitFor({state: "visible", timeout: 8_000})
+              .then(() => true)
+              .catch(() => false);
+          }
+
+          // Expand TLS section if collapsed to verify 1-click Root CA download link
+          const tlsToggle = consoleEl.getByTestId(`${V420_UI_TESTIDS.hostAdminTlsSection}-toggle`);
+          if (await tlsToggle.isVisible().catch(() => false)) {
+            const expanded = await tlsToggle.getAttribute("aria-expanded").catch(() => null);
+            if (expanded !== "true") {
+              await tlsToggle.click().catch(() => undefined);
+            }
+          }
+          const tlsSection = consoleEl.getByTestId(V420_UI_TESTIDS.hostAdminTlsSection);
+          const caLink = tlsSection
+            .locator('[data-testid="host-admin-tls-download-ca-btn"], a[href*="tls-certificate"]')
+            .first();
+          const caLinkVisible = await caLink
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+          if (caLinkVisible) {
+            const href = await caLink.getAttribute("href").catch(() => null);
+            rootCaDownloadLinkPresent = Boolean(href && href.includes("tls-certificate"));
+          }
+
+          // Expand UPS section if collapsed and confirm zero live-shutdown button exists
+          const upsToggle = consoleEl.getByTestId(`${V420_UI_TESTIDS.hostAdminUpsSection}-toggle`);
+          if (await upsToggle.isVisible().catch(() => false)) {
+            const expanded = await upsToggle.getAttribute("aria-expanded").catch(() => null);
+            if (expanded !== "true") {
+              await upsToggle.click().catch(() => undefined);
+            }
+          }
+          liveShutdownButtonCount = await consoleEl.evaluate((root) => {
+            let count = 0;
+            const buttons = root.querySelectorAll("button, [role='button']");
+            for (const btn of buttons) {
+              const testId = (btn.getAttribute("data-testid") ?? "").toLowerCase();
+              const label = (btn.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+              if (
+                testId.includes("ups-shutdown") ||
+                testId.includes("live-shutdown") ||
+                /^(?:live\s+)?(?:ups[- ])?shutdown(?:\s+now|\s+host)?$/.test(label) ||
+                label === "power off host"
+              ) {
+                count++;
+              }
+            }
+            return count;
+          }).catch(() => 0);
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const afterConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        const assessment = assessHostAdminContract({
+          unauthStatusCode: unauthStatus.status,
+          viewerChecksExecuted: viewerV420RbacExecuted,
+          ...(viewerGetHostAdminStatus !== undefined ? {viewerStatusCode: viewerGetHostAdminStatus} : {}),
+          ...(viewerPostHostAdminActionStatus !== undefined ? {viewerActionCode: viewerPostHostAdminActionStatus} : {}),
+          operatorChecksExecuted: operatorV420RbacExecuted,
+          ...(operatorGetHostAdminStatus !== undefined ? {operatorStatusCode: operatorGetHostAdminStatus} : {}),
+          ...(operatorPostHostAdminActionStatus !== undefined ? {operatorActionCode: operatorPostHostAdminActionStatus} : {}),
+          missingCsrfActionCode,
+          adminStatusCode,
+          adminStatusNoStore,
+          adminStatusBody,
+          forbiddenActionProbes,
+          outOfBoundsParamProbes,
+          liveAction,
+          ui: {
+            consoleVisible,
+            sectionsVisible,
+            rootCaDownloadLinkPresent,
+            liveShutdownButtonCount,
+            newPageErrors: afterPageErrors - beforePageErrors,
+            newConsoleErrors: afterConsoleErrors - beforeConsoleErrors,
+          },
+        });
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-host-admin");
         return {
           passed: assessment.passed,
           observed: assessment.failures.length > 0

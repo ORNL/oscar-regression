@@ -90,6 +90,12 @@ import {
   extractDiagnosticsStatus,
   type DiagnosticsExtHttpObservation,
 } from "../diagnostics-extension.js";
+import {
+  assessVisualRuleEditorUi,
+  isV420Release,
+  V420_UI_TESTIDS,
+  VISUAL_RULE_EDITOR_MIN_BUILTIN_RULES,
+} from "../v420-analytics-and-admin.js";
 import {assessKnownClearTamperBaseline, RpmEmulatorClient} from "../emulator.js";
 import {REQUIRED_OPERATIONAL_VIEW_KEYS} from "../lane-config.js";
 import {MetricsSampler} from "../metrics.js";
@@ -882,6 +888,78 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         const evidence = assessment.passed
           ? ""
           : await this.screenshotOnFailure(page, "runtime-extensions-diagnostics-failed");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+    }
+
+    // v4.2.0+ Visual 20-Rule Predictive Maintenance Editor on /extensions?tab=diagnostics (ORNL/oscar#177)
+    if (requireDiagnosticsExtension && isV420Release(this.config.storageExpectedRelease)) {
+      await this.check({
+        scenario: "runtime-extensions",
+        category: "diagnostics",
+        action: "verify OSCAR v4.2.0+ Visual 20-Rule Predictive Maintenance Editor renders all 20 built-in rules, toggle switches, and bounded numeric parameter inputs without mutating production rules",
+        target: "/extensions?tab=diagnostics (diagnostics-visual-rule-editor)",
+        expected: "Admin sees diagnostics-visual-rule-editor rendering >= 20 rules from activeRuleCatalog with >= 20 toggle switches, bounded numeric parameter inputs, and 0 viewer page/console errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const beforeConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        await this.goto(page, "/extensions?tab=diagnostics");
+        const editor = page.getByTestId(V420_UI_TESTIDS.diagnosticsVisualRuleEditor);
+        const editorVisible = await editor
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .then(() => true)
+          .catch(() => false);
+
+        let renderedRuleCount = 0;
+        let toggleSwitchCount = 0;
+        let boundedNumericInputCount = 0;
+
+        if (editorVisible) {
+          await poll(
+            async () => editor.locator('[data-testid^="visual-rule-card-"]').count(),
+            (count) => count >= VISUAL_RULE_EDITOR_MIN_BUILTIN_RULES,
+            {
+              timeoutMs: this.config.uiTimeoutMs,
+              intervalMs: 250,
+              description: "20 built-in rules rendered in diagnostics-visual-rule-editor",
+            },
+          ).catch(() => 0);
+
+          renderedRuleCount = await editor.locator('[data-testid^="visual-rule-card-"]').count();
+          toggleSwitchCount = await editor
+            .locator('[data-testid^="rule-toggle-"]')
+            .count();
+          boundedNumericInputCount = await editor
+            .locator(
+              '[data-testid^="rule-param-"] input[inputmode="decimal"], ' +
+                '[data-testid^="rule-param-"] input[inputmode="numeric"], ' +
+                '[data-testid^="rule-param-"] input[type="number"]',
+            )
+            .count();
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const afterConsoleErrors = this.reporter.errors.filter((err) => err.source === "viewer-console").length;
+
+        const assessment = assessVisualRuleEditorUi({
+          editorVisible,
+          renderedRuleCount,
+          toggleSwitchCount,
+          boundedNumericInputCount,
+          newPageErrors: afterPageErrors - beforePageErrors,
+          newConsoleErrors: afterConsoleErrors - beforeConsoleErrors,
+        });
+
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "runtime-extensions-visual-rule-editor-failed");
         return {
           passed: assessment.passed,
           observed: assessment.failures.length > 0

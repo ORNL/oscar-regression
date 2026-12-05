@@ -146,6 +146,16 @@ import {
   type OperatorAssessmentReportFormatObservation,
 } from "../operator-assessment.js";
 import {
+  assessOperationalAnalyticsReports,
+  isV420Release,
+  OPERATIONAL_ANALYTICS_REPORT_TYPE,
+  SUBSYSTEM_HEALTH_REPORT_TYPE,
+  V420_REPORT_FORMATS,
+  validateOperationalAnalyticsReportArtifact,
+  validateSubsystemHealthReportPostMaintenanceJson,
+  type V420ReportFormatObservation,
+} from "../v420-analytics-and-admin.js";
+import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
   assessArchiveHealth,
@@ -1437,7 +1447,9 @@ export async function generateReport(this: ScenarioRunnerHost, page: Page, repor
       : reportType === "ADJUDICATION" ? "Adjudication Report"
         : reportType === "VEHICLE_INCIDENT" ? "Vehicle Incident Report"
           : reportType === "OPERATOR_ASSESSMENT" ? "Operator Assessment"
-            : "Event Report";
+            : reportType === "OPERATIONAL_ANALYTICS" ? "Operational Analytics"
+              : reportType === "SUBSYSTEM_HEALTH" ? "Subsystem Health"
+                : "Event Report";
   const laneNumber = this.config.testLaneLabel.match(/\d+/)?.[0] ?? "";
   const expectedLane = ["LANE", "ADJUDICATION"].includes(reportType) && laneNumber
     ? new RegExp(`lane-\\s*0*${Number(laneNumber)}\\b`, "i").test(text)
@@ -1706,6 +1718,217 @@ export async function reporting(this: ScenarioRunnerHost, cases: ReportCase[]): 
           evidence,
         };
       });
+
+      // v4.2.0+ Streaming OPERATIONAL_ANALYTICS multi-format report (ORNL/oscar#159)
+      if (isV420Release(this.config.storageExpectedRelease)) {
+      await this.check({
+        scenario: "reporting",
+        category: "reports",
+        action: "verify OPERATIONAL_ANALYTICS multi-format streaming reports (PDF, CSV, JSON, XLSX)",
+        target: "/report (OPERATIONAL_ANALYTICS)",
+        expected: "Admin generates valid downloadable PDF, CSV, JSON, and XLSX OPERATIONAL_ANALYTICS reports with valid siteSummary/series/lanes JSON schema and 0 new page errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const formatObservations: V420ReportFormatObservation[] = [];
+
+        for (const format of V420_REPORT_FORMATS) {
+          try {
+            await this.goto(page, "/report");
+            await page.getByRole("heading", {name: "Report Generator", exact: true}).waitFor();
+            await this.selectMui(page, "Node Selector");
+            await this.selectMui(page, "Report Type", OPERATIONAL_ANALYTICS_REPORT_TYPE);
+            const radioByValue = page.locator(`input[type="radio"][name="reportFormat"][value="${format}"]`).first();
+            if (await radioByValue.isVisible().catch(() => false)) {
+              await radioByValue.check();
+            } else {
+              const fallbackRadio = format === "XLSX"
+                ? page.getByRole("radio", {name: /Excel|XLSX/i}).first()
+                : page.getByRole("radio", {name: format, exact: true}).first();
+              await fallbackRadio.check();
+            }
+            await this.selectMui(page, "Time Range", "last30days");
+            await page.getByRole("button", {name: "Generate Report"}).click();
+
+            const expectedExt = `.${format.toLowerCase()}`;
+            const dlBtn = page.getByTestId("download-generated-report");
+            const outcome = await poll(async () => {
+              if (await dlBtn.isVisible().catch(() => false)) {
+                const href = await dlBtn.getAttribute("href").catch(() => null);
+                const cleanPath = href ? href.split("?")[0]?.split("#")[0]?.toLowerCase() ?? "" : "";
+                if (href && cleanPath.endsWith(expectedExt)) {
+                  return {href, error: ""};
+                }
+              }
+              const bodyText = await page.locator("body").innerText().catch(() => "");
+              const failure = bodyText.match(/report (?:generation|request) failed[^\n]*/i)?.[0] ?? "";
+              return failure ? {href: "", error: failure} : null;
+            }, (value): value is {href: string; error: string} => value !== null, {
+              timeoutMs: this.config.eventTimeoutMs,
+              intervalMs: 1_000,
+              description: `OPERATIONAL_ANALYTICS ${format} report completion`,
+            });
+
+            if (!outcome || outcome.error || !outcome.href) {
+              formatObservations.push({
+                format,
+                status: 0,
+                byteLength: 0,
+                formatValid: false,
+                error: outcome?.error || `${format} download button did not appear`,
+              });
+              continue;
+            }
+
+            const res = await page.context().request.get(new URL(outcome.href, this.config.oscarBaseUrl).toString());
+            const status = res.status();
+            const body = status === 200 ? await res.body() : Buffer.alloc(0);
+            await res.dispose();
+
+            const artifactCheck = validateOperationalAnalyticsReportArtifact(format, body);
+            let formatValid = artifactCheck.valid;
+            let artifactError = artifactCheck.reason;
+
+            if (formatValid && format === "PDF") {
+              const parser = new PDFParse({data: body});
+              try {
+                const parsed = await parser.getText();
+                const normalized = parsed.text.replaceAll(/\s+/g, " ").trim();
+                if (parsed.total < 1 || normalized.length < 40) {
+                  formatValid = false;
+                  artifactError = `PDF text too short or empty (pages=${parsed.total}, chars=${normalized.length})`;
+                }
+              } finally {
+                await parser.destroy();
+              }
+            }
+
+            if (status === 200 && body.byteLength > 0) {
+              const saved = join(this.reporter.downloadDir, `operational-analytics-report.${format.toLowerCase()}`);
+              writeFileSync(saved, body);
+            }
+
+            formatObservations.push({
+              format,
+              status,
+              byteLength: body.byteLength,
+              formatValid,
+              ...(artifactCheck.parsedJson !== undefined ? {parsedJson: artifactCheck.parsedJson} : {}),
+              ...(artifactError ? {error: artifactError} : {}),
+            });
+          } catch (err) {
+            formatObservations.push({
+              format,
+              status: 0,
+              byteLength: 0,
+              formatValid: false,
+              error: describeError(err),
+            });
+          }
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const newPageErrors = afterPageErrors - beforePageErrors;
+        const reportAssessment = assessOperationalAnalyticsReports({
+          executed: true,
+          formats: formatObservations,
+        });
+        const passed = reportAssessment.passed && newPageErrors === 0;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "report-operational-analytics-failed");
+        const formatDetails = formatObservations
+          .map((item) => `${item.format}:${item.status}/${item.byteLength}B/valid=${item.formatValid}${item.error ? `(${item.error})` : ""}`)
+          .join(", ");
+        return {
+          passed,
+          observed: `${reportAssessment.summary}; newPageErrors=${newPageErrors}; details=[${formatDetails}]${
+            reportAssessment.failures.length > 0 ? `; failures=${reportAssessment.failures.join(" | ")}` : ""
+          }`,
+          evidence,
+        };
+      });
+
+      // v4.2.0+ SUBSYSTEM_HEALTH JSON report Post-Maintenance Verification section (ORNL/oscar#160)
+      await this.check({
+        scenario: "reporting",
+        category: "reports",
+        action: "verify SUBSYSTEM_HEALTH JSON report includes post-maintenance verification section",
+        target: "/report (SUBSYSTEM_HEALTH JSON)",
+        expected: "SUBSYSTEM_HEALTH JSON report downloads with HTTP 200 and includes a valid postMaintenanceVerifications array with 0 new page errors",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        await this.goto(page, "/report");
+        await page.getByRole("heading", {name: "Report Generator", exact: true}).waitFor();
+        await this.selectMui(page, "Node Selector");
+        await this.selectMui(page, "Report Type", SUBSYSTEM_HEALTH_REPORT_TYPE);
+        const jsonRadio = page.locator('input[type="radio"][name="reportFormat"][value="JSON"]').first();
+        if (await jsonRadio.isVisible().catch(() => false)) {
+          await jsonRadio.check();
+        } else {
+          await page.getByRole("radio", {name: "JSON", exact: true}).first().check();
+        }
+        await this.selectMui(page, "Time Range", "last30days");
+        await page.getByRole("button", {name: "Generate Report"}).click();
+
+        const dlBtn = page.getByTestId("download-generated-report");
+        const outcome = await poll(async () => {
+          if (await dlBtn.isVisible().catch(() => false)) {
+            const href = await dlBtn.getAttribute("href").catch(() => null);
+            const cleanPath = href ? href.split("?")[0]?.split("#")[0]?.toLowerCase() ?? "" : "";
+            if (href && cleanPath.endsWith(".json")) {
+              return {href, error: ""};
+            }
+          }
+          const bodyText = await page.locator("body").innerText().catch(() => "");
+          const failure = bodyText.match(/report (?:generation|request) failed[^\n]*/i)?.[0] ?? "";
+          return failure ? {href: "", error: failure} : null;
+        }, (value): value is {href: string; error: string} => value !== null, {
+          timeoutMs: this.config.eventTimeoutMs,
+          intervalMs: 1_000,
+          description: "SUBSYSTEM_HEALTH JSON report completion",
+        });
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const newPageErrors = afterPageErrors - beforePageErrors;
+        if (!outcome || outcome.error || !outcome.href) {
+          const evidence = await this.screenshotOnFailure(page, "report-subsystem-health-json-failed");
+          return {
+            passed: false,
+            observed: `error=${outcome?.error || "SUBSYSTEM_HEALTH JSON download link did not appear"}; newPageErrors=${newPageErrors}`,
+            evidence,
+          };
+        }
+
+        const res = await page.context().request.get(new URL(outcome.href, this.config.oscarBaseUrl).toString());
+        const status = res.status();
+        const bodyBuf = status === 200 ? await res.body() : Buffer.alloc(0);
+        await res.dispose();
+
+        if (status === 200 && bodyBuf.byteLength > 0) {
+          writeFileSync(join(this.reporter.downloadDir, "subsystem-health-report.json"), bodyBuf);
+        }
+
+        let parsedJson: unknown = null;
+        let parseError = "";
+        if (status === 200 && bodyBuf.byteLength > 0) {
+          try {
+            parsedJson = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(bodyBuf));
+          } catch (err) {
+            parseError = describeError(err);
+          }
+        }
+        const pmvCheck = parseError
+          ? {valid: false, violations: [parseError], verificationCount: 0, annotationCount: 0}
+          : validateSubsystemHealthReportPostMaintenanceJson(parsedJson);
+        const passed = status === 200 && bodyBuf.byteLength > 0 && pmvCheck.valid && newPageErrors === 0;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "report-subsystem-health-json-failed");
+        return {
+          passed,
+          observed: `status=${status}; bytes=${bodyBuf.byteLength}; verifications=${pmvCheck.verificationCount}; annotations=${pmvCheck.annotationCount}; newPageErrors=${newPageErrors}${
+            pmvCheck.violations.length > 0 ? `; violations=${pmvCheck.violations.join(" | ")}` : ""
+          }`,
+          evidence,
+        };
+      });
+      }
     } finally {
       await page.close();
     }
