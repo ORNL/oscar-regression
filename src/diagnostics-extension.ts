@@ -44,6 +44,12 @@ export interface DiagnosticsRuntimeExtensionObservation {
   templatePack: DiagnosticsExtHttpObservation;
   /** GET /sensorhub/oscar/extensions/diagnostics/export */
   exportPack: DiagnosticsExtHttpObservation;
+  /** Require activeRuleCatalog (>=20 rules) in both template and export (OSCAR >= 4.1.3) */
+  requireActiveRuleCatalog?: boolean;
+  /** Verbatim round-trip upload status for downloaded starter template (expected 200 when run) */
+  templateRoundTripUploadStatus?: number;
+  /** Verbatim round-trip upload status for downloaded active export (expected 200 when run) */
+  exportRoundTripUploadStatus?: number;
   /** Unauthenticated RBAC probe HTTP statuses (expected 401/403/302) */
   unauthGetExportStatus: number;
   unauthPostUploadStatus: number;
@@ -193,9 +199,66 @@ export function extractDiagnosticsStatus(body: unknown): Record<string, unknown>
 }
 
 /**
+ * Validates the read-only `activeRuleCatalog` array embedded in OSCAR >= 4.1.3
+ * diagnostics starter templates and exported packs.
+ */
+export function validateActiveRuleCatalog(
+  catalog: unknown,
+  label: string,
+  minRules = 20,
+): string[] {
+  const errors: string[] = [];
+  if (!Array.isArray(catalog)) {
+    return [`${label}.activeRuleCatalog must be an array`];
+  }
+  if (catalog.length < minRules) {
+    errors.push(`${label}.activeRuleCatalog has ${catalog.length} rules (expected >= ${minRules})`);
+  }
+  for (let i = 0; i < catalog.length; i++) {
+    const entry = catalog[i];
+    if (!isRecord(entry)) {
+      errors.push(`${label}.activeRuleCatalog[${i}] must be an object`);
+      continue;
+    }
+    if (typeof entry.ruleId !== "string" || entry.ruleId.trim().length === 0) {
+      errors.push(`${label}.activeRuleCatalog[${i}].ruleId must be a non-empty string`);
+    }
+    if (typeof entry.targetDtc !== "string") {
+      errors.push(`${label}.activeRuleCatalog[${i}].targetDtc must be a string`);
+    }
+    if (typeof entry.displayName !== "string" || entry.displayName.trim().length === 0) {
+      errors.push(`${label}.activeRuleCatalog[${i}].displayName must be a non-empty string`);
+    }
+    if (typeof entry.enabled !== "boolean") {
+      errors.push(`${label}.activeRuleCatalog[${i}].enabled must be a boolean`);
+    }
+    if (!Array.isArray(entry.parameters)) {
+      errors.push(`${label}.activeRuleCatalog[${i}].parameters must be an array`);
+    } else {
+      for (let j = 0; j < entry.parameters.length; j++) {
+        const param = entry.parameters[j];
+        if (!isRecord(param) || typeof param.name !== "string" || param.name.trim().length === 0) {
+          errors.push(`${label}.activeRuleCatalog[${i}].parameters[${j}] missing valid name`);
+          break;
+        }
+        if (param.defaultValue === undefined || param.effectiveValue === undefined) {
+          errors.push(`${label}.activeRuleCatalog[${i}].parameters[${j}] missing defaultValue/effectiveValue`);
+          break;
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+/**
  * Validates that a parsed JSON document conforms to `org.oscar.diagnostics-pack` v1.
  */
-export function validateDiagnosticsPackV1(body: unknown, label: string): string[] {
+export function validateDiagnosticsPackV1(
+  body: unknown,
+  label: string,
+  options: {requireActiveRuleCatalog?: boolean; minCatalogRules?: number} = {},
+): string[] {
   const errors: string[] = [];
   if (!isRecord(body)) {
     return [`${label} payload is not a JSON object`];
@@ -225,6 +288,9 @@ export function validateDiagnosticsPackV1(body: unknown, label: string): string[
         errors.push(`${label}.ruleParameterOverrides[${ruleId}] must be an object`);
       }
     }
+  }
+  if (body.activeRuleCatalog !== undefined || options.requireActiveRuleCatalog) {
+    errors.push(...validateActiveRuleCatalog(body.activeRuleCatalog, label, options.minCatalogRules ?? 20));
   }
   return errors;
 }
@@ -348,11 +414,20 @@ export function assessDiagnosticsRuntimeExtension(
   const statusOk = failures.length === statusStartErrs;
 
   // 2. Starter template GET /sensorhub/oscar/extensions/templates/diagnostics-pack.json
+  const catalogOpts = {
+    ...(obs.requireActiveRuleCatalog ? {requireActiveRuleCatalog: true} : {}),
+    minCatalogRules: builtinRuleCount ?? 20,
+  };
   const templateStartErrs = failures.length;
   if (obs.templatePack.status !== 200) {
     failures.push(`GET /extensions/templates/diagnostics-pack.json HTTP ${obs.templatePack.status} (expected 200)`);
   } else {
-    failures.push(...validateDiagnosticsPackV1(obs.templatePack.body, "template"));
+    failures.push(...validateDiagnosticsPackV1(obs.templatePack.body, "template", catalogOpts));
+  }
+  if (obs.templateRoundTripUploadStatus !== undefined && obs.templateRoundTripUploadStatus !== 200) {
+    failures.push(
+      `verbatim round-trip POST template -> /extensions/diagnostics/upload HTTP ${obs.templateRoundTripUploadStatus} (expected 200)`,
+    );
   }
   const templateOk = failures.length === templateStartErrs;
 
@@ -361,7 +436,12 @@ export function assessDiagnosticsRuntimeExtension(
   if (obs.exportPack.status !== 200) {
     failures.push(`GET /extensions/diagnostics/export HTTP ${obs.exportPack.status} (expected 200)`);
   } else {
-    failures.push(...validateDiagnosticsPackV1(obs.exportPack.body, "export"));
+    failures.push(...validateDiagnosticsPackV1(obs.exportPack.body, "export", catalogOpts));
+  }
+  if (obs.exportRoundTripUploadStatus !== undefined && obs.exportRoundTripUploadStatus !== 200) {
+    failures.push(
+      `verbatim round-trip POST export -> /extensions/diagnostics/upload HTTP ${obs.exportRoundTripUploadStatus} (expected 200)`,
+    );
   }
   const exportOk = failures.length === exportStartErrs;
 
