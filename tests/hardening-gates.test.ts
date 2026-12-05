@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtempSync, rmSync} from "node:fs";
+import {mkdtempSync, readFileSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {join, resolve} from "node:path";
 import {ALL_SCENARIOS, loadConfig} from "../src/config.js";
 import {
   ADJUDICATION_PROVENANCE_SENTINEL,
@@ -24,9 +24,12 @@ import {
   extractArchiveHoldActiveIds,
   extractBulkProvenanceSnapshot,
   extractCreatedHoldId,
+  extractNormalizedPassVehicleIds,
   findUnexpectedSkips,
+  isMapBearingViewerRoute,
   normalizeVehicleIdForOracle,
   parseExpectedOnlineLanes,
+  passMatchesVehicleSearchQuery,
   type ColdBootStormObservation,
   type ConcurrencyWorkerMetrics,
 } from "../src/hardening-oracles.js";
@@ -138,6 +141,114 @@ test("Gate 1: assessAdversarialVehicleSearchResponse validates prefix, substring
   assert.equal(badTruncationAndSlow.passed, false);
   assert.ok(badTruncationAndSlow.failures.some((f) => f.includes("truncated===true")));
   assert.ok(badTruncationAndSlow.failures.some((f) => f.includes("exceeds 15000ms")));
+});
+
+test("Gate 1: vehicle-search oracle honors OCR and historical adjudication vehicle IDs while still failing true false positives", () => {
+  const ocrMatchedPass = {
+    occupancyObsId: "obs-ocr-both",
+    vehicleId: "CAIU 363617-4",
+    normalizedVehicleId: "CAIU3636174",
+    vehicleIdSource: "both",
+    ocr: {
+      value: "OOLU 067028-9",
+      normalizedValue: "OOLU0670289",
+    },
+    adjudications: [{vehicleId: "CAIU 363617-4"}],
+  };
+  const historicalAdjMatchedPass = {
+    occupancyObsId: "obs-readjudicated",
+    vehicleId: "EITU 061004-9",
+    normalizedVehicleId: "EITU0610049",
+    vehicleIdSource: "adjudicated",
+    adjudications: [
+      {vehicleId: "OOLU2161439"},
+      {vehicleId: "EITU 061004-9"},
+    ],
+  };
+  const trueFalsePositivePass = {
+    occupancyObsId: "obs-unrelated",
+    vehicleId: "MSCU 528572-5",
+    normalizedVehicleId: "MSCU5285725",
+    ocr: {
+      value: "CMAU 123456-7",
+      normalizedValue: "CMAU1234567",
+    },
+    adjudications: [
+      {vehicleId: "HLXU 987654-3"},
+      {vehicleId: "MSCU 528572-5"},
+    ],
+  };
+
+  assert.deepEqual(extractNormalizedPassVehicleIds(ocrMatchedPass), ["CAIU3636174", "OOLU0670289"]);
+  assert.deepEqual(extractNormalizedPassVehicleIds(historicalAdjMatchedPass), ["EITU0610049", "OOLU2161439"]);
+
+  // Valid OCR + historical adjudication matches pass startsWith, contains, equals, and isNotEmpty
+  assert.equal(passMatchesVehicleSearchQuery(ocrMatchedPass, "OOLU", "startsWith"), true);
+  assert.equal(passMatchesVehicleSearchQuery(ocrMatchedPass, "OLU0", "contains"), true);
+  assert.equal(passMatchesVehicleSearchQuery(ocrMatchedPass, "OOLU0670289", "equals"), true);
+  assert.equal(passMatchesVehicleSearchQuery(historicalAdjMatchedPass, "OOLU", "startsWith"), true);
+  assert.equal(passMatchesVehicleSearchQuery(historicalAdjMatchedPass, "OLU2", "contains"), true);
+  assert.equal(passMatchesVehicleSearchQuery(historicalAdjMatchedPass, "OOLU2161439", "equals"), true);
+  assert.equal(passMatchesVehicleSearchQuery({ocr: {value: "OOLU0123456"}}, "", "isNotEmpty"), true);
+  assert.equal(passMatchesVehicleSearchQuery({adjudications: [{vehicleId: "OOLU0123456"}]}, "", "isNotEmpty"), true);
+  assert.equal(passMatchesVehicleSearchQuery({ocr: {}, adjudications: [{}]}, "", "isNotEmpty"), false);
+
+  const validMixed = assessAdversarialVehicleSearchResponse(
+    200,
+    {
+      totalMatched: 2,
+      truncated: false,
+      passes: [ocrMatchedPass, historicalAdjMatchedPass],
+    },
+    {
+      query: "OOLU",
+      matchMode: "startsWith",
+      expectedLimit: 200,
+      durationMs: 320,
+      requireNonEmpty: true,
+    },
+  );
+  assert.equal(validMixed.passed, true, validMixed.summary);
+  assert.equal(validMixed.falsePositiveCount, 0);
+
+  // True false positive where NONE of top-level / ocr / adjudications match MUST still fail hard
+  const withFalsePositive = assessAdversarialVehicleSearchResponse(
+    200,
+    {
+      totalMatched: 3,
+      truncated: false,
+      passes: [ocrMatchedPass, historicalAdjMatchedPass, trueFalsePositivePass],
+    },
+    {
+      query: "OOLU",
+      matchMode: "startsWith",
+      expectedLimit: 200,
+      durationMs: 350,
+      requireNonEmpty: true,
+    },
+  );
+  assert.equal(withFalsePositive.passed, false);
+  assert.equal(withFalsePositive.falsePositiveCount, 1);
+  assert.deepEqual(withFalsePositive.falsePositiveSamples, ["MSCU5285725"]);
+
+  const withContainsFalsePositive = assessAdversarialVehicleSearchResponse(
+    200,
+    {
+      totalMatched: 2,
+      truncated: false,
+      passes: [ocrMatchedPass, trueFalsePositivePass],
+    },
+    {
+      query: "OLU0",
+      matchMode: "contains",
+      expectedLimit: 200,
+      durationMs: 280,
+      requireNonEmpty: true,
+    },
+  );
+  assert.equal(withContainsFalsePositive.passed, false);
+  assert.equal(withContainsFalsePositive.falsePositiveCount, 1);
+  assert.deepEqual(withContainsFalsePositive.falsePositiveSamples, ["MSCU5285725"]);
 });
 
 test("Gate 1: assessConcurrentVehicleSearchBurst validates 3-way burst and rejects 503/wall-time breaches", () => {
@@ -745,6 +856,45 @@ test("Gate 7A: classifyBrowserRequestOrigin and assessAirGapBrowserRequests enfo
   );
   assert.equal(audit.passed, false);
   assert.equal(audit.externalRequests.length, 2);
+});
+
+test("Gate 7A: isMapBearingViewerRoute allows online basemap tiles only on map-bearing routes and viewerNavigation enforces strict non-map policy", () => {
+  for (const mapRoute of [
+    "/",
+    "/map",
+    "/dashboards",
+    "/quick-view",
+    "https://192.0.2.10/",
+    "https://192.0.2.10/map?zoom=8",
+    "https://192.0.2.10/dashboards/",
+    "https://192.0.2.10/quick-view#lane",
+  ]) {
+    assert.equal(isMapBearingViewerRoute(mapRoute), true, `expected map-bearing route: ${mapRoute}`);
+  }
+  for (const nonMapRoute of [
+    "/event-log",
+    "/health",
+    "/report",
+    "/alarm-transfer",
+    "/national-view",
+    "/users",
+    "/usb-backups",
+    "/extensions",
+    "/servers",
+    "/lane-view",
+    "/event-details?eventId=abc",
+    "https://192.0.2.10/event-log",
+    "https://192.0.2.10/health",
+    "https://192.0.2.10/lane-view?name=Lane50",
+  ]) {
+    assert.equal(isMapBearingViewerRoute(nonMapRoute), false, `expected non-map route: ${nonMapRoute}`);
+  }
+
+  const navSource = readFileSync(resolve("src/scenarios/navigation-and-health.ts"), "utf8");
+  assert.ok(navSource.includes("isMapBearingViewerRoute(page.url())"));
+  assert.ok(navSource.includes("airGapOnMapRoute = isMapBearingViewerRoute(path)"));
+  assert.ok(navSource.includes("allowMapTileHosts: false"));
+  assert.ok(navSource.includes("allowMapTileHosts: !offlinePmTilesDefault"));
 });
 
 // ============================================================================

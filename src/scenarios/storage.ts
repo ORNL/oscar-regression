@@ -144,6 +144,7 @@ import {
   assessArchiveHealth,
   assessArchiveScratchRestart,
   assessArchiveScratch,
+  assessBackupPreflight,
   assessCompactionHealth,
   assessFoundation40Health,
   assessImmutableStageHealth,
@@ -152,6 +153,7 @@ import {
   assessNodeFormHttpsState,
   assessRetainedMediaResponse,
   assessRetentionRuntimeHealth,
+  assessSingleModeBackupSnapshotLayout,
   assessStoragePlatform,
   compactionHealthIsSafe,
   encodeOshBigId,
@@ -588,6 +590,49 @@ export async function proveConfiguredRetainedMediaEvent(this: ScenarioRunnerHost
 
 
 
+export async function verifySingleModeBackupPreflight(
+  this: ScenarioRunnerHost,
+  scenario: "preflight" | "storage-health" | "storage-lifecycle",
+  existingProbe?: StorageProbeClient,
+): Promise<boolean> {
+  if (this.config.storageWorkflow === "disabled" ||
+      this.config.storageBackupWorkflow === "disabled" ||
+      this.config.storageBackupMode !== "single") {
+    return true;
+  }
+  if (!existingProbe &&
+      (!this.config.oscarSshTarget ||
+       !this.config.oscarReleaseDirectory ||
+       !this.config.storageTargetAcknowledgement)) {
+    return true;
+  }
+  const ownedProbe = existingProbe ? undefined : this.createStorageProbe();
+  const probe = existingProbe ?? ownedProbe!;
+  try {
+    const passed = await this.check<boolean>({
+      scenario,
+      category: "backup",
+      action: "verify single-mode backup root preflight",
+      target: this.config.targetHost,
+      expected: "OSCAR_BACKUP_DIR is admin-owned 0700 with valid .oscar-storage-root, and any existing CURRENT snapshot is authentic for the expected release or supported for cross-release handover",
+    }, async () => {
+      const raw = await probe.runJson<unknown>("backup-preflight", [this.config.storageExpectedRelease]);
+      const assessment = assessBackupPreflight(raw, this.config.storageExpectedRelease);
+      return {
+        passed: assessment.passed,
+        value: assessment.passed,
+        observed: assessment.summary,
+      };
+    });
+    this.backupPreflightCompleted = true;
+    return passed === true;
+  } finally {
+    await ownedProbe?.cleanup();
+  }
+}
+
+
+
 export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
   if (this.storageUnavailable("storage-health")) return;
   const probe = this.createStorageProbe();
@@ -672,6 +717,10 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
           value.servicesUnchanged === true && value.backupEpochsUnchanged === true;
         return {passed, observed: JSON.stringify(value)};
       });
+    } else if (this.config.storageBackupWorkflow !== "disabled" &&
+        this.config.storageBackupMode === "single" &&
+        !this.backupPreflightCompleted) {
+      await this.verifySingleModeBackupPreflight("storage-health", probe);
     }
 
     await this.check({
@@ -958,6 +1007,18 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
           value.servicesUnchanged === true && value.backupEpochsUnchanged === true;
         return {passed, observed: JSON.stringify(value)};
       });
+    } else if (this.config.storageBackupWorkflow !== "disabled" &&
+        this.config.storageBackupMode === "single" &&
+        !this.backupPreflightCompleted) {
+      const backupPreflightAccepted = await this.verifySingleModeBackupPreflight(
+        "storage-lifecycle",
+        probe,
+      );
+      if (!backupPreflightAccepted) {
+        throw new Error(
+          "Storage lifecycle mutation refused because single-mode backup root preflight failed",
+        );
+      }
     }
 
     const retentionRuntimeAccepted = await this.check({
@@ -1596,9 +1657,11 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
         const deletionMetadataIncluded = Number.isSafeInteger(Number(value.deletionIndexesIncluded)) &&
           Number.isSafeInteger(expectedDeletion) && expectedDeletion >= 0 &&
           Number(value.deletionIndexesIncluded) === expectedDeletion;
+        const snapshotLayout = assessSingleModeBackupSnapshotLayout(value);
         return {passed: value.automaticVerification === true && value.supportedVerification === true &&
           value.backupMode === "single" && Number(value.schemaVersion) === 2 &&
           value.currentAuthenticated === true && Number(value.currentSnapshotCount) === 1 &&
+          snapshotLayout.passed &&
           value.walArchiveTarAbsent === true && value.streamedWalPresent === true &&
           Number(value.stagingArtifacts) === 0 && value.atomicStateMachineExact === true &&
           value.pruneRetired === true &&

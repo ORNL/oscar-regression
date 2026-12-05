@@ -1816,3 +1816,225 @@ export function selectTopOcrContainerCandidate<T extends {
     (b.confidence - a.confidence) || (b.readCount - a.readCount),
   )[0];
 }
+
+const BACKUP_ID_PATTERN = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/;
+const OSCAR_SEMVER_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export const BACKUP_PREFLIGHT_STATES = [
+  "empty",
+  "current-release",
+  "prior-release-handover-supported",
+  "prior-release-unsupported",
+  "corrupt-current",
+  "backup-root-invalid",
+] as const;
+
+export type BackupPreflightState = typeof BACKUP_PREFLIGHT_STATES[number];
+
+export interface BackupPreflightProbe {
+  state: BackupPreflightState;
+  passed: boolean;
+  backupMode: string;
+  backupDir: string;
+  backupRootValid: boolean;
+  currentPresent: boolean;
+  expectedRelease: string;
+  envRelease: string;
+  currentBackupId: string | null;
+  currentReleaseVersion: string | null;
+  priorReleaseVersion: string | null;
+  crossReleaseHandoverSupported: boolean;
+  diagnostic: string;
+}
+
+export interface BackupPreflightAssessment {
+  passed: boolean;
+  state: BackupPreflightState;
+  probe: BackupPreflightProbe;
+  summary: string;
+}
+
+function booleanField(value: unknown, field: string): boolean {
+  if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
+  return value;
+}
+
+function nullablePatternText(value: unknown, field: string, pattern: RegExp): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value !== "string" || !pattern.test(value)) {
+    throw new Error(`${field} must be null or match ${pattern}`);
+  }
+  return value;
+}
+
+/**
+ * Strictly validates the read-only minute-0 `backup-preflight` probe payload and
+ * enforces cross-field fail-closed invariants across empty, current-release,
+ * cross-release handover, unsupported prior-release, and corrupt states.
+ */
+export function assessBackupPreflight(
+  value: unknown,
+  expectedRelease?: string,
+): BackupPreflightAssessment {
+  const raw = object(value, "backup preflight probe");
+  const rawState = text(raw.state, "backup preflight state");
+  if (!BACKUP_PREFLIGHT_STATES.includes(rawState as BackupPreflightState)) {
+    throw new Error(`Unsupported backup preflight state: ${rawState}`);
+  }
+  const state = rawState as BackupPreflightState;
+  const probe: BackupPreflightProbe = {
+    state,
+    passed: booleanField(raw.passed, "backup preflight passed"),
+    backupMode: text(raw.backupMode, "backupMode"),
+    backupDir: text(raw.backupDir, "backupDir"),
+    backupRootValid: booleanField(raw.backupRootValid, "backupRootValid"),
+    currentPresent: booleanField(raw.currentPresent, "currentPresent"),
+    expectedRelease: text(raw.expectedRelease, "expectedRelease"),
+    envRelease: text(raw.envRelease, "envRelease"),
+    currentBackupId: nullablePatternText(raw.currentBackupId, "currentBackupId", BACKUP_ID_PATTERN),
+    currentReleaseVersion: nullablePatternText(
+      raw.currentReleaseVersion,
+      "currentReleaseVersion",
+      OSCAR_SEMVER_PATTERN,
+    ),
+    priorReleaseVersion: nullablePatternText(
+      raw.priorReleaseVersion,
+      "priorReleaseVersion",
+      OSCAR_SEMVER_PATTERN,
+    ),
+    crossReleaseHandoverSupported: booleanField(
+      raw.crossReleaseHandoverSupported,
+      "crossReleaseHandoverSupported",
+    ),
+    diagnostic: text(raw.diagnostic, "diagnostic"),
+  };
+
+  if (expectedRelease !== undefined && probe.expectedRelease !== expectedRelease) {
+    return {
+      passed: false,
+      state,
+      probe,
+      summary:
+        `backup-preflight precondition failed (state=${state}): probe expectedRelease ` +
+        `${probe.expectedRelease} does not match configured STORAGE_EXPECTED_RELEASE ${expectedRelease}`,
+    };
+  }
+
+  switch (state) {
+    case "empty": {
+      const consistent =
+        probe.passed &&
+        probe.backupMode === "single" &&
+        probe.backupRootValid &&
+        !probe.currentPresent &&
+        probe.currentBackupId === null &&
+        probe.currentReleaseVersion === null &&
+        probe.priorReleaseVersion === null;
+      return {
+        passed: consistent,
+        state,
+        probe,
+        summary: consistent
+          ? `backup-preflight passed (state=empty, backupDir=${probe.backupDir}, expectedRelease=${probe.expectedRelease}, handoverSupported=${probe.crossReleaseHandoverSupported})`
+          : `backup-preflight precondition failed (state=empty): inconsistent probe fields (${probe.diagnostic})`,
+      };
+    }
+    case "current-release": {
+      const consistent =
+        probe.passed &&
+        probe.backupMode === "single" &&
+        probe.backupRootValid &&
+        probe.currentPresent &&
+        probe.currentBackupId !== null &&
+        probe.currentReleaseVersion === probe.expectedRelease &&
+        probe.priorReleaseVersion === null;
+      return {
+        passed: consistent,
+        state,
+        probe,
+        summary: consistent
+          ? `backup-preflight passed (state=current-release, backupId=${probe.currentBackupId}, release=${probe.currentReleaseVersion}, backupDir=${probe.backupDir})`
+          : `backup-preflight precondition failed (state=current-release): inconsistent probe fields (${probe.diagnostic})`,
+      };
+    }
+    case "prior-release-handover-supported": {
+      const consistent =
+        probe.passed &&
+        probe.backupMode === "single" &&
+        probe.backupRootValid &&
+        probe.currentPresent &&
+        probe.currentBackupId !== null &&
+        probe.priorReleaseVersion !== null &&
+        probe.currentReleaseVersion === probe.priorReleaseVersion &&
+        probe.priorReleaseVersion !== probe.expectedRelease &&
+        probe.crossReleaseHandoverSupported;
+      return {
+        passed: consistent,
+        state,
+        probe,
+        summary: consistent
+          ? `backup-preflight passed (state=prior-release-handover-supported, backupId=${probe.currentBackupId}, priorReleaseVersion=${probe.priorReleaseVersion}, expectedRelease=${probe.expectedRelease}, handoverSupported=true)`
+          : `backup-preflight precondition failed (state=prior-release-handover-supported): inconsistent probe fields (${probe.diagnostic})`,
+      };
+    }
+    case "prior-release-unsupported":
+      return {
+        passed: false,
+        state,
+        probe,
+        summary:
+          `backup-preflight precondition failed (state=prior-release-unsupported, ` +
+          `backupId=${probe.currentBackupId ?? "unknown"}, ` +
+          `priorReleaseVersion=${probe.priorReleaseVersion ?? "unknown"}, ` +
+          `expectedRelease=${probe.expectedRelease}): ${probe.diagnostic}`,
+      };
+    case "corrupt-current":
+      return {
+        passed: false,
+        state,
+        probe,
+        summary:
+          `backup-preflight precondition failed (state=corrupt-current, ` +
+          `backupId=${probe.currentBackupId ?? "none"}, backupDir=${probe.backupDir}): ${probe.diagnostic}`,
+      };
+    case "backup-root-invalid":
+      return {
+        passed: false,
+        state,
+        probe,
+        summary:
+          `backup-preflight precondition failed (state=backup-root-invalid, ` +
+          `backupDir=${probe.backupDir}): ${probe.diagnostic}`,
+      };
+  }
+}
+
+export interface SingleModeBackupSnapshotLayoutAssessment {
+  passed: boolean;
+  currentSnapshotCount: number;
+  preservedPriorReleaseSnapshots: number;
+  stagingArtifacts: number;
+  summary: string;
+}
+
+export function assessSingleModeBackupSnapshotLayout(
+  value: unknown,
+): SingleModeBackupSnapshotLayoutAssessment {
+  const probe = object(value, "single-mode backup snapshot layout");
+  const currentSnapshotCount = typeof probe.currentSnapshotCount === "number" &&
+    Number.isSafeInteger(probe.currentSnapshotCount) ? probe.currentSnapshotCount : -1;
+  const preservedPriorReleaseSnapshots = typeof probe.preservedPriorReleaseSnapshots === "number" &&
+    Number.isSafeInteger(probe.preservedPriorReleaseSnapshots) ? probe.preservedPriorReleaseSnapshots : -1;
+  const stagingArtifacts = typeof probe.stagingArtifacts === "number" &&
+    Number.isSafeInteger(probe.stagingArtifacts) ? probe.stagingArtifacts : -1;
+  const passed = currentSnapshotCount === 1 &&
+    preservedPriorReleaseSnapshots >= 0 &&
+    stagingArtifacts === 0;
+  return {
+    passed,
+    currentSnapshotCount,
+    preservedPriorReleaseSnapshots,
+    stagingArtifacts,
+    summary: `currentSnapshotCount=${currentSnapshotCount}, preservedPriorReleaseSnapshots=${preservedPriorReleaseSnapshots}, stagingArtifacts=${stagingArtifacts}`,
+  };
+}

@@ -274,6 +274,7 @@ import {
   verifyRetainedMediaGallery as _verifyRetainedMediaGallery,
   recordRetainedBackupExpectations as _recordRetainedBackupExpectations,
   proveConfiguredRetainedMediaEvent as _proveConfiguredRetainedMediaEvent,
+  verifySingleModeBackupPreflight as _verifySingleModeBackupPreflight,
   storageHealth as _storageHealth,
   storageLifecycle as _storageLifecycle,
   storageRestoreDrill as _storageRestoreDrill,
@@ -351,6 +352,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
   async verifyRetainedMediaGallery(page: Page, eventId: string, scenario: "storage-health" | "storage-lifecycle", action: string, evidenceName: string): Promise<void> { return _verifyRetainedMediaGallery.call(this, page, eventId, scenario, action, evidenceName); }
   recordRetainedBackupExpectations(eventId: string, assessment: ReturnType<typeof assessRetainedMediaResponse>): void { return _recordRetainedBackupExpectations.call(this, eventId, assessment); }
   async proveConfiguredRetainedMediaEvent(eventId: string, scenario: "storage-health" | "storage-lifecycle"): Promise<boolean> { return _proveConfiguredRetainedMediaEvent.call(this, eventId, scenario); }
+  async verifySingleModeBackupPreflight(scenario: "preflight" | "storage-health" | "storage-lifecycle", existingProbe?: StorageProbeClient): Promise<boolean> { return _verifySingleModeBackupPreflight.call(this, scenario, existingProbe); }
   async storageHealth(): Promise<void> { return _storageHealth.call(this); }
   async storageLifecycle(): Promise<void> { return _storageLifecycle.call(this); }
   async storageRestoreDrill(): Promise<void> { return _storageRestoreDrill.call(this); }

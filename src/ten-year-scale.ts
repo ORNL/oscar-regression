@@ -1805,6 +1805,93 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
   }
 }
 
+async function applyUnadjudicatedAlarmEventFilter(
+  page: Page,
+  uiTimeoutMs: number,
+  laneFilter?: {operator: "Equals" | "Does not equal"; laneLabel: string},
+): Promise<void> {
+  const stepTimeout = Math.min(uiTimeoutMs, 10_000);
+  const filterBtn = page.getByRole("button", {name: /advanced filters/i}).first();
+  await filterBtn.click({timeout: stepTimeout});
+  const dialog = page.getByRole("dialog", {name: /advanced filters/i});
+  await dialog.waitFor({state: "visible", timeout: stepTimeout});
+  try {
+    await dialog.getByRole("button", {name: /clear all/i}).click({timeout: stepTimeout});
+    const boxes = dialog.getByRole("combobox");
+
+    // Rule 1: Status Is any of [Gamma, Neutron, Gamma & Neutron] (default new rule is Status + Is any of)
+    await dialog.getByRole("button", {name: /add condition/i}).click({timeout: stepTimeout});
+    await boxes.nth(3).click({timeout: stepTimeout});
+    await page.getByRole("option", {name: "Gamma", exact: true}).click({timeout: stepTimeout});
+    await page.getByRole("option", {name: "Neutron", exact: true}).click({timeout: stepTimeout});
+    await page.getByRole("option", {name: "Gamma & Neutron", exact: true}).click({timeout: stepTimeout});
+    if (await page.getByRole("listbox").isVisible().catch(() => false)) {
+      await page.keyboard.press("Escape");
+    }
+
+    // Optional Rule 2: Lane ID Equals / Does not equal <laneLabel>
+    let adjBase = 4;
+    if (laneFilter) {
+      await dialog.getByRole("button", {name: /add condition/i}).click({timeout: stepTimeout});
+      await boxes.nth(4).click({timeout: stepTimeout});
+      await page.getByRole("option", {name: "Lane ID", exact: true}).click({timeout: stepTimeout});
+      await poll(
+        () => boxes.nth(4).innerText(),
+        (val) => val.trim() === "Lane ID",
+        {timeoutMs: stepTimeout, intervalMs: 100, description: "Lane ID field in unadjudicated filter"},
+      );
+      if (laneFilter.operator === "Does not equal") {
+        await boxes.nth(5).click({timeout: stepTimeout});
+        await page.getByRole("option", {name: "Does not equal", exact: true}).click({timeout: stepTimeout});
+        await poll(
+          () => boxes.nth(5).innerText(),
+          (val) => val.trim() === "Does not equal",
+          {timeoutMs: stepTimeout, intervalMs: 100, description: "Lane ID Does not equal operator"},
+        );
+      }
+      await boxes.nth(6).click({timeout: stepTimeout});
+      await page.getByRole("option", {name: laneFilter.laneLabel, exact: true}).click({timeout: stepTimeout});
+      await poll(
+        () => boxes.nth(6).innerText(),
+        (val) => val.trim() === laneFilter.laneLabel,
+        {timeoutMs: stepTimeout, intervalMs: 100, description: `Lane ID=${laneFilter.laneLabel} value`},
+      );
+      adjBase = 7;
+    }
+
+    // Final Rule: Adjudicated Is empty (server-side pushdown adjudicatedIdsCount=0; added last so earlier indices never shift)
+    await dialog.getByRole("button", {name: /add condition/i}).click({timeout: stepTimeout});
+    await boxes.nth(adjBase).click({timeout: stepTimeout});
+    await page.getByRole("option", {name: "Adjudicated", exact: true}).click({timeout: stepTimeout});
+    await poll(
+      () => boxes.nth(adjBase).innerText(),
+      (val) => val.trim() === "Adjudicated",
+      {timeoutMs: stepTimeout, intervalMs: 100, description: "Adjudicated field in unadjudicated filter"},
+    );
+    await boxes.nth(adjBase + 1).click({timeout: stepTimeout});
+    await page.getByRole("option", {name: "Is empty", exact: true}).click({timeout: stepTimeout});
+    await poll(
+      () => boxes.nth(adjBase + 1).innerText(),
+      (val) => val.trim() === "Is empty",
+      {timeoutMs: stepTimeout, intervalMs: 100, description: "Adjudicated Is empty operator"},
+    );
+
+    await dialog.getByRole("button", {name: /apply filters/i}).click({timeout: stepTimeout});
+    await dialog.waitFor({state: "hidden", timeout: stepTimeout});
+  } catch (err) {
+    if (await page.getByRole("listbox").isVisible().catch(() => false)) {
+      await page.keyboard.press("Escape").catch(() => {});
+    }
+    if (await dialog.isVisible().catch(() => false)) {
+      await dialog.getByRole("button", {name: /cancel|close/i}).first().click({timeout: 2_000}).catch(async () => {
+        await page.keyboard.press("Escape").catch(() => {});
+      });
+      await dialog.waitFor({state: "hidden", timeout: 3_000}).catch(() => {});
+    }
+    throw err;
+  }
+}
+
 async function runOfflineLaneBulkDialogResilienceCheck(
   ctx: TenYearScaleContext,
   page: Page,
@@ -1843,42 +1930,116 @@ async function runOfflineLaneBulkDialogResilienceCheck(
     const selectableCheckbox = page
       .locator('.MuiDataGrid-row [data-field="__check__"] input[type="checkbox"]:not([disabled])')
       .first();
+    let chosenCheckbox = selectableCheckbox;
     let activeLaneLabel = laneLabel;
     let hasRow = false;
-    let filterFailed = false;
-    let firstFilterErr: unknown;
-    for (const candidate of candidateLanes) {
+    let primaryFilterErr: unknown;
+
+    // Pass 1: Fast check on primary offline lane without additional filter conditions.
+    if (candidateLanes.length > 0) {
+      const primary = candidateLanes[0]!;
       try {
-        await ctx.applyLaneEventFilter(page, undefined, candidate);
+        await ctx.applyLaneEventFilter(page, undefined, primary);
+        const found = await selectableCheckbox.waitFor({state: "visible", timeout: 6_000})
+          .then(() => true)
+          .catch(() => false);
+        if (found) {
+          activeLaneLabel = primary;
+          hasRow = true;
+        }
       } catch (filterErr) {
-        if (candidate === laneLabel) {
-          filterFailed = true;
-          firstFilterErr = filterErr;
+        primaryFilterErr = filterErr;
+      }
+    }
+
+    // Pass 2: Filter for unadjudicated alarms (`Status in [Gamma, Neutron, Gamma & Neutron]` +
+    // `Adjudicated Is empty`) across candidate offline lanes so portals whose recent Page-0 rows
+    // are already adjudicated still surface selectable historical rows deterministically.
+    const hasAdvancedFilterUi = typeof page.getByRole === "function";
+    if (!hasRow && hasAdvancedFilterUi) {
+      for (const candidate of candidateLanes) {
+        try {
+          await applyUnadjudicatedAlarmEventFilter(page, ctx.config.uiTimeoutMs, {
+            operator: "Equals",
+            laneLabel: candidate,
+          });
+        } catch {
+          continue;
+        }
+        const found = await selectableCheckbox.waitFor({
+          state: "visible",
+          timeout: candidate === laneLabel ? 8_000 : 4_000,
+        }).then(() => true).catch(() => false);
+        if (found) {
+          activeLaneLabel = candidate;
+          hasRow = true;
           break;
         }
-        continue;
-      }
-      const found = await selectableCheckbox.waitFor({state: "visible", timeout: candidate === laneLabel ? 10_000 : 4_000})
-        .then(() => true)
-        .catch(() => false);
-      if (found) {
-        activeLaneLabel = candidate;
-        hasRow = true;
-        break;
       }
     }
-    if (filterFailed) {
-      ctx.skip(meta, `offline lane ${laneLabel} unavailable in Event Log filter (${describeError(firstFilterErr)})`);
-      return;
+
+    // Pass 3: Fallback across all non-reserved lanes filtered to unadjudicated alarms.
+    // The POST command route is intercepted and aborted, so zero operational state is mutated.
+    if (!hasRow && hasAdvancedFilterUi) {
+      let excludedReservedApplied = false;
+      try {
+        await applyUnadjudicatedAlarmEventFilter(page, ctx.config.uiTimeoutMs, {
+          operator: "Does not equal",
+          laneLabel: ctx.config.testLaneLabel,
+        });
+        excludedReservedApplied = true;
+      } catch {
+        excludedReservedApplied = false;
+      }
+      if (excludedReservedApplied) {
+        const found = await selectableCheckbox.waitFor({state: "visible", timeout: 8_000})
+          .then(() => true)
+          .catch(() => false);
+        if (found) {
+          activeLaneLabel = `non-${ctx.config.testLaneLabel} (unadjudicated)`;
+          hasRow = true;
+        }
+      }
+      if (!hasRow) {
+        try {
+          await applyUnadjudicatedAlarmEventFilter(page, ctx.config.uiTimeoutMs);
+          const anyFound = await selectableCheckbox.waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+          if (anyFound) {
+            const rows = page.locator(".MuiDataGrid-row");
+            const rowCount = await rows.count();
+            for (let idx = 0; idx < rowCount; idx++) {
+              const row = rows.nth(idx);
+              const rowLane = (await row.locator('[data-field="laneId"]').first().innerText().catch(() => "")).trim();
+              if (rowLane === ctx.config.testLaneLabel) continue;
+              const cb = row.locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])').first();
+              if (await cb.isVisible().catch(() => false)) {
+                chosenCheckbox = cb;
+                activeLaneLabel = rowLane || "unadjudicated-alarm";
+                hasRow = true;
+                break;
+              }
+            }
+          }
+        } catch {
+          // fall through to skip only if every unadjudicated filter attempt fails
+        }
+      }
     }
+
     if (!hasRow) {
-      ctx.skip(meta, `no selectable unadjudicated historical row visible across offline lanes (${candidateLanes.join(", ")})`);
+      if (primaryFilterErr !== undefined) {
+        ctx.skip(meta, `offline lane ${laneLabel} unavailable in Event Log filter (${describeError(primaryFilterErr)})`);
+      } else {
+        ctx.skip(meta, `no selectable unadjudicated historical row visible across offline lanes (${candidateLanes.join(", ")}) or unfiltered unadjudicated alarms`);
+      }
       return;
     }
 
     await page.route(commandRoutePattern, commandInterceptor);
 
-    await selectableCheckbox.check({timeout: 8_000});
+    await chosenCheckbox.check({timeout: 8_000});
     const bulkOpenBtn = page.getByRole("button", {name: /Adjudicate 1 selected/i}).first();
     await bulkOpenBtn.waitFor({state: "visible", timeout: 8_000});
     await bulkOpenBtn.click();

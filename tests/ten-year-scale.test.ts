@@ -943,3 +943,206 @@ test("runTenYearScaleScenario Check #12 verifies Bulk Adjudication 0-of-1 progre
   assert.equal(stuckZeroOfZero.uiOutcomes[0]?.status, "incorrect");
   assert.equal(stuckZeroOfZero.unrouted, true);
 });
+
+test("runTenYearScaleScenario Check #12 falls back to Event Log Unadjudicated filter when Page 0 rows are already adjudicated (0 skips)", async () => {
+  const runFallbackScenario = async (mode: "candidate-unadjudicated" | "non-reserved-unadjudicated") => {
+    let running = false;
+    let cancelled = false;
+    let closed = false;
+    let unrouted = false;
+    let dialogOpen = false;
+    let appliedUnadjudicated = false;
+    let activeLaneFilter = "";
+    let activeLaneOperator = "Equals";
+    const comboboxValues: string[] = ["Match ALL (AND)"];
+    let pendingBoxIdx = -1;
+
+    const mockReq = {
+      get: async (urlStr: string) => {
+        const parsed = new URL(urlStr);
+        const make = (status: number, body: string) => ({
+          status: () => status,
+          ok: () => status >= 200 && status < 300,
+          text: async () => body,
+          json: async () => JSON.parse(body),
+          body: async () => Buffer.from(body),
+          dispose: async () => {},
+        });
+        if (parsed.pathname === "/sensorhub/api/datastreams") {
+          return make(200, JSON.stringify({
+            items: [
+              {id: "ds-occ-42", outputName: "occupancy", "system@link": {uid: "urn:osh:system:lane:lane-42"}, phenomenonTime: ["2017-01-01T00:00:00Z", "2025-05-01T00:00:00Z"]},
+            ],
+          }));
+        }
+        if (parsed.pathname === "/sensorhub/api/controlstreams") return make(200, JSON.stringify({items: []}));
+        if (parsed.pathname === "/sensorhub/api/observations/count") return make(200, JSON.stringify({count: 250_000}));
+        return make(404, "Not Found");
+      },
+    };
+
+    const rowVisibleNow = (): boolean => {
+      if (!appliedUnadjudicated) return false;
+      if (mode === "candidate-unadjudicated") {
+        return activeLaneOperator === "Equals" && activeLaneFilter === "Lane42";
+      }
+      return activeLaneOperator === "Does not equal" && activeLaneFilter === "Lane50";
+    };
+
+    const filterDialogMock = {
+      waitFor: async (opts?: {state?: string}) => {
+        if (opts?.state === "hidden" && dialogOpen) throw new Error("filter dialog still open");
+      },
+      isVisible: async () => dialogOpen,
+      getByRole: (role: string, opts?: {name?: string | RegExp}) => {
+        const name = String(opts?.name ?? "");
+        if (role === "combobox") {
+          return {
+            nth: (idx: number) => ({
+              click: async () => { pendingBoxIdx = idx; },
+              innerText: async () => comboboxValues[idx] ?? "",
+            }),
+          };
+        }
+        if (role === "button" && /clear all/i.test(name)) {
+          return {
+            click: async () => {
+              comboboxValues.length = 1;
+              activeLaneFilter = "";
+              activeLaneOperator = "Equals";
+              appliedUnadjudicated = false;
+            },
+          };
+        }
+        if (role === "button" && /add condition/i.test(name)) {
+          return {
+            click: async () => {
+              comboboxValues.push("Status", "Is any of", "");
+            },
+          };
+        }
+        if (role === "button" && /apply filters/i.test(name)) {
+          return {
+            click: async () => {
+              appliedUnadjudicated = comboboxValues.includes("Adjudicated") && comboboxValues.includes("Is empty");
+              const laneIdx = comboboxValues.indexOf("Lane ID");
+              if (laneIdx >= 0) {
+                activeLaneOperator = comboboxValues[laneIdx + 1] ?? "Equals";
+                activeLaneFilter = comboboxValues[laneIdx + 2] ?? "";
+              }
+              dialogOpen = false;
+            },
+          };
+        }
+        if (role === "button" && /cancel|close/i.test(name)) {
+          return {first: () => ({click: async () => { dialogOpen = false; }})};
+        }
+        throw new Error(`Unexpected filter dialog role=${role} name=${name}`);
+      },
+    };
+
+    const bulkDialogMock = {
+      waitFor: async (opts?: {state?: string}) => {
+        if (opts?.state === "hidden" && !closed) throw new Error("bulk dialog stayed open");
+      },
+      getByRole: (_role: string, opts?: {name?: string | RegExp}) => {
+        const name = String(opts?.name ?? "");
+        if (name === "Adjudicate 1") return {isDisabled: async () => true, click: async () => { running = true; }};
+        if (name === "Cancel") return {isEnabled: async () => true, click: async () => { cancelled = true; running = false; }};
+        if (name === "Close") return {isVisible: async () => cancelled, waitFor: async () => {}, click: async () => { closed = true; }};
+        throw new Error(`Unexpected bulk dialog button: ${name}`);
+      },
+      getByTestId: () => ({
+        count: async () => (running ? 1 : 0),
+        isVisible: async () => running,
+        innerText: async () => "Completed 0 of 1",
+      }),
+    };
+
+    const mockPage = {
+      context: () => ({request: mockReq}),
+      locator: (selector: string) => ({
+        first: () => ({
+          waitFor: async () => {
+            if (selector === ".MuiDataGrid-root") return;
+            if (!rowVisibleNow()) throw new Error("no enabled checkbox visible yet");
+          },
+          check: async () => {
+            if (!rowVisibleNow()) throw new Error("cannot check absent row");
+          },
+        }),
+      }),
+      getByRole: (role: string, opts?: {name?: string | RegExp}) => {
+        const name = String(opts?.name ?? "");
+        if (role === "button" && /advanced filters/i.test(name)) {
+          return {first: () => ({click: async () => { dialogOpen = true; }})};
+        }
+        if (role === "dialog" && /advanced filters/i.test(name)) return filterDialogMock;
+        if (role === "dialog" && /bulk adjudication/i.test(name)) return bulkDialogMock;
+        if (role === "option") {
+          return {
+            click: async () => {
+              if (pendingBoxIdx >= 0) {
+                comboboxValues[pendingBoxIdx] = name;
+                if (name === "Lane ID") comboboxValues[pendingBoxIdx + 1] = "Equals";
+              }
+            },
+          };
+        }
+        if (role === "listbox") return {isVisible: async () => false};
+        if (role === "button" && /Adjudicate 1 selected/i.test(name)) {
+          return {first: () => ({waitFor: async () => {}, click: async () => {}})};
+        }
+        throw new Error(`Unexpected page role=${role} name=${name}`);
+      },
+      keyboard: {press: async () => {}},
+      route: async () => {},
+      unroute: async () => { unrouted = true; },
+      close: async () => {},
+    };
+
+    const uiOutcomes: Array<{status: string; observed: string}> = [];
+    const skips: string[] = [];
+    await runTenYearScaleScenario({
+      config: createMockConfig({
+        tenYearScaleWorkflow: "required",
+        tenYearRunMultiYearReports: false,
+      }),
+      browser: {
+        oscarPage: async () => mockPage,
+        unauthenticatedOscarGet: async () => ({status: 401, cacheControl: ""}),
+      } as unknown as BrowserHarness,
+      viewerUrl: (p) => `https://192.0.2.10${p}`,
+      goto: async () => 200,
+      screenshotOnFailure: async () => "",
+      applyLaneEventFilter: async () => {
+        // Simulate Page 0 already adjudicated on initial pass
+        appliedUnadjudicated = false;
+      },
+      selectMui: async () => {},
+      check: async () => undefined,
+      skip: (meta, reason) => {
+        if (meta.category === "ui-resilience") skips.push(reason);
+      },
+      recordOutcome: (meta, observed, status) => {
+        if (meta.category === "ui-resilience") uiOutcomes.push({status, observed});
+      },
+    });
+    return {uiOutcomes, skips, unrouted, closed};
+  };
+
+  const cand = await runFallbackScenario("candidate-unadjudicated");
+  assert.deepEqual(cand.skips, []);
+  assert.equal(cand.uiOutcomes.length, 1);
+  assert.equal(cand.uiOutcomes[0]?.status, "correct");
+  assert.equal(cand.unrouted, true);
+  assert.equal(cand.closed, true);
+
+  const nonReserved = await runFallbackScenario("non-reserved-unadjudicated");
+  assert.deepEqual(nonReserved.skips, []);
+  assert.equal(nonReserved.uiOutcomes.length, 1);
+  assert.equal(nonReserved.uiOutcomes[0]?.status, "correct");
+  assert.match(nonReserved.uiOutcomes[0]?.observed ?? "", /non-Lane50/);
+  assert.equal(nonReserved.unrouted, true);
+  assert.equal(nonReserved.closed, true);
+});

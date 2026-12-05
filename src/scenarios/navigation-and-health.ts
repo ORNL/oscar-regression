@@ -215,6 +215,7 @@ import {
 import {
   assessAirGapBrowserRequests,
   assessScopedLaneOnlineHealth,
+  isMapBearingViewerRoute,
 } from "../hardening-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
@@ -312,6 +313,15 @@ export async function preflight(this: ScenarioRunnerHost): Promise<void> {
       observed: `${rpms.length} RPMs (total emulator=${allRpms.length}; scopedOnline=${this.config.expectedOnlineLanes.length}); reserved lane running=${String(reserved?.running)}`,
     };
   });
+
+  if (this.config.storageWorkflow !== "disabled" &&
+      this.config.storageBackupWorkflow !== "disabled" &&
+      this.config.storageBackupMode === "single" &&
+      this.config.oscarSshTarget &&
+      this.config.oscarReleaseDirectory &&
+      this.config.storageTargetAcknowledgement) {
+    await this.verifySingleModeBackupPreflight("preflight");
+  }
 }
 
 
@@ -335,8 +345,11 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
   const mapAirGapUrls: string[] = [];
   let airGapOnMapRoute = false;
   const onNavAirGapRequest = (req: Request) => {
-    if (airGapOnMapRoute) mapAirGapUrls.push(req.url());
-    else nonMapAirGapUrls.push(req.url());
+    if (airGapOnMapRoute || isMapBearingViewerRoute(page.url())) {
+      mapAirGapUrls.push(req.url());
+    } else {
+      nonMapAirGapUrls.push(req.url());
+    }
   };
   page.on("request", onNavAirGapRequest);
   let offlinePmTilesDefault = false;
@@ -359,7 +372,7 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
         scenario: "viewer-navigation", category: "viewer", action: `open ${path}`,
         target: path, expected: `HTTP success and visible ${marker} content`,
       }, async () => {
-        airGapOnMapRoute = path === "/map";
+        airGapOnMapRoute = isMapBearingViewerRoute(path);
         try {
           const status = await this.goto(page, path);
           const markerLocator = path === "/"
@@ -1668,7 +1681,7 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
       action: "verify zero external internet requests across Viewer navigation routes",
       target: this.config.oscarBaseUrl,
       expected:
-        "zero external internet requests on all Viewer routes (explicitly allowlisting online OSM/Esri tiles on /map only when no offline PMTiles default basemap is active)",
+        "zero external internet requests on all Viewer routes (explicitly allowlisting online OSM/Esri tiles on map-bearing routes /, /map, /dashboards, /quick-view only when no offline PMTiles default basemap is active)",
     }, async () => {
       const allowedOrigins = this.config.oscarFederatedPeerBaseUrl ? [this.config.oscarFederatedPeerBaseUrl] : [];
       const nonMapAssessment = assessAirGapBrowserRequests(nonMapAirGapUrls, {
