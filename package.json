@@ -21,6 +21,8 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
     "test:smoke": "tsx src/cli.ts --profile smoke",
+    "test:candidate-fast": "tsx src/cli.ts --profile candidate-fast",
+    "test:windows-acceptance": "tsx src/cli.ts --profile windows-acceptance",
     "test:full": "tsx src/cli.ts --profile full",
     "test:3.9.2-release": "tsx src/cli.ts --profile 3.9.2-release",
     "test:3.11.0-release": "tsx src/cli.ts --profile 3.11.0-release",

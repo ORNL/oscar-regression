@@ -1,6 +1,13 @@
 import type {LaneConfigOracle} from "./lane-config.js";
 
-export type Profile = "smoke" | "full" | "3.9.2-release" | "3.11.0-release" | "restore-drill";
+export type Profile =
+  | "smoke"
+  | "candidate-fast"
+  | "windows-acceptance"
+  | "full"
+  | "3.9.2-release"
+  | "3.11.0-release"
+  | "restore-drill";
 
 export type CapabilityMode = "auto" | "required" | "disabled";
 
@@ -104,6 +111,7 @@ export interface SuiteConfig {
   tenYearRunMultiYearReports: boolean;
   resultsRoot: string;
   scenarioFilter: Set<string>;
+  failFastPhase?: boolean;
 }
 
 export interface FunctionalResult {

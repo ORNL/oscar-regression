@@ -816,11 +816,11 @@ test("isTransientRowSelectionError recognizes DataGrid detachment, overlay inter
 });
 
 test("full regression adjudication scenario exercises Dashboard bounded 2-row bulk adjudication with settled pagination and alarm-media tracking", () => {
-  const scenarios = readFileSync(resolve("src/scenarios.ts"), "utf8");
-  const adjStart = scenarios.indexOf("private async adjudicationAndAlarmTransfer");
-  const bulkStart = scenarios.indexOf("private async verifyBoundedBulkAdjudicationOnDashboard", adjStart);
-  const nextMethod = scenarios.indexOf("private async emlAutoAdjudication", bulkStart);
-  assert.ok(adjStart > 0 && bulkStart > adjStart && nextMethod > bulkStart);
+  const scenarios = readFileSync(resolve("src/scenarios/rpm-and-adjudication.ts"), "utf8");
+  const adjStart = scenarios.indexOf("export async function adjudicationAndAlarmTransfer");
+  const bulkStart = scenarios.indexOf("export async function verifyBoundedBulkAdjudicationOnDashboard", adjStart);
+  const nextMethod = scenarios.indexOf("export async function extendedOccupancy", bulkStart);
+  assert.ok(adjStart >= 0 && bulkStart > adjStart && nextMethod > bulkStart);
 
   const adjBody = scenarios.slice(adjStart, bulkStart);
   assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);

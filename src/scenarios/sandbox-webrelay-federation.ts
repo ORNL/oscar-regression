@@ -1,0 +1,1938 @@
+import {execFile} from "node:child_process";
+import {createSocket} from "node:dgram";
+import {readFileSync, writeFileSync} from "node:fs";
+import {createHash, randomUUID} from "node:crypto";
+import {createServer as createHttpServer, type IncomingMessage, type ServerResponse} from "node:http";
+import {basename, join} from "node:path";
+import {promisify} from "node:util";
+import {request as playwrightRequest, type APIRequestContext, type Locator, type Page, type Request, type Response} from "playwright";
+import {PDFParse} from "pdf-parse";
+import {BrowserHarness} from "../browser.js";
+import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
+import {sshMuxOptions} from "../ssh-mux.js";
+import {
+  discoverSpectroscopicCatalog,
+  resolveOperatorDispositionFromSelectedIsotopes,
+} from "../spectroscopic-catalog.js";
+import {
+  alarmMediaForensicsPassed,
+  assertAlarmVideoAssociationUnique,
+  assessAlarmMediaForensics,
+  assessAlarmVideoObservation,
+  cameraUidsForSystemComponents,
+  laneUidForSystemName,
+  type AlarmVideoAssociation,
+} from "../alarm-media-oracles.js";
+import {
+  assessDashboardConnectionResolution,
+  assessDashboardKnownClearTamper,
+  assessHealthObservationBatches,
+  connectionDataStreamIds,
+  DASHBOARD_HEALTH_FIXTURE_ROUTE_TIMEOUT_MS,
+  DASHBOARD_HEALTH_MAX_BATCH_STREAMS,
+  DASHBOARD_HEALTH_MAX_IN_FLIGHT,
+  expectedDashboardConnectionIds,
+  healthRowHasRpmConnectionState,
+  forceConnectionObservationsOffline,
+  forceSingleConnectionObservationOffline,
+  guardDashboardHealthFixtureRoute,
+  parseHealthObservationBatch,
+} from "../dashboard-health.js";
+import {
+  ADVANCED_DATE_FILTER_MAX_BYTES,
+  assessAdvancedDateFilterResponses,
+  buildAdvancedDateFilterProbeUrls,
+  deriveExclusiveDateCutoff,
+  eventObservationStartTimes,
+  hasDashboardAlarmPredicate,
+  isEventObservationPageUrl,
+} from "../event-filter-oracle.js";
+import {
+  assessDashboardLoadAndNextPageLatency,
+  assessDashboardWidgetCustomization,
+  assessEventLogBackwardPaginationAndScaling,
+  assessEventLogOnDemandUpSet,
+  assessLaneViewStatusTableFaults,
+  assessLiveVideoStartupAndAdvance,
+  assessMultiCameraFeedCycle,
+  assessViewerCachePolicy,
+  canonicalAlarmTransferDocumentJson,
+  DASHBOARD_COUNT_QUERY_MAX_MS,
+  DASHBOARD_DATASTREAMS_COLLECTION_MAX_MS,
+  DASHBOARD_INITIAL_FIRST_ROW_MAX_MS,
+  DASHBOARD_NEXT_PAGE_MAX_MS,
+  EVENT_LOG_BACKWARD_10X_MAX_MS,
+  EVENT_LOG_BACKWARD_10X_MAX_PAGE_QUERIES,
+  EVENT_LOG_DEEP_OFFSET_MAX_MS,
+  EVENT_LOG_INITIAL_FIRST_ROW_MAX_MS,
+  EVENT_LOG_MAX_DUPLICATE_OFFSET_REQUESTS,
+  EVENT_LOG_UPSET_EXPAND_MAX_MS,
+  importedAlarmChartsRendered,
+  LIVE_VIDEO_MAX_STARTUP_MS,
+  liveLaneTelemetryChartsAdvancing,
+  liveLaneTelemetryChartsRendered,
+  operationalViewScopePair,
+  scopedUuidOperationalViewChecksEnabled,
+  type AlarmChartCanvasSnapshot,
+  type AlarmChartSeries,
+  type EventLogBackwardSortModeObservation,
+  type EventLogDeepOffsetProbeObservation,
+  type MultiCameraFeedObservation,
+} from "../coverage-oracles.js";
+import {
+  assessDiagnosticsRuntimeExtension,
+  buildInvalidOutOfBoundsDiagnosticsPack,
+  buildValidDiagnosticsTuningPack,
+  DIAGNOSTICS_CANARY_OVERRIDE_VALUE,
+  DIAGNOSTICS_CANARY_PARAM_NAME,
+  DIAGNOSTICS_CANARY_RULE_ID,
+  DIAGNOSTICS_EXTENSION_ENDPOINTS,
+  extractDiagnosticsStatus,
+  type DiagnosticsExtHttpObservation,
+} from "../diagnostics-extension.js";
+import {assessKnownClearTamperBaseline, RpmEmulatorClient} from "../emulator.js";
+import {REQUIRED_OPERATIONAL_VIEW_KEYS} from "../lane-config.js";
+import {MetricsSampler} from "../metrics.js";
+import {navigateWithBoundedRetry} from "../navigation.js";
+import {RunReporter} from "../reporter.js";
+import {StorageProbeClient} from "../storage-probe.js";
+import {
+  assessBulkAcknowledgeRoundTrip,
+  assessDiagnosticsGreekLocalizationUi,
+  assessDiskCapacityForecastGuard,
+  assessGlobalActiveAlarmBanner,
+  assessIndicatorLifecycleTransitions,
+  assessLaneViewIsa101Hmi,
+  assessMaintenanceHandoffRoundTrip,
+  assessMaintenancePopoverRouting,
+  assessSubsystemDiagnosticsRbac,
+  assessZeroInteractiveDuckDbOpens,
+  buildAdversarialPrivacyAnnotation,
+  buildNonDestructiveCanaryServiceReceipt,
+  DIAGNOSTICS_ENDPOINTS,
+  encodeServiceReceiptQrFrames,
+  expectedBackfillUiTestId,
+  extractBackfillStatus,
+  extractDuckDbOpenCounter,
+  GREEK_LETTER_PATTERN,
+  hasNoStoreCacheControl,
+  isHealthIssuesDeepLink,
+  pickActiveIndicatorForLifecycleTest,
+  pickActiveIndicatorsForBulkTest,
+  pickSafeBackfillControlSequence,
+  validateAdvisorsPayload,
+  validateAssessmentRulesPayload,
+  validateBackfillStatus,
+  validateFleetExportPreviewPayload,
+  validateHostTrendsPayload,
+  validateIndicatorMetricsContract,
+  validateLaneTrendsPayload,
+  validateNationalSummaryPayload,
+  validateNonLaneDrilldownContract,
+  validateSubsystemsPayload,
+  type DiagnosticsCardUiSample,
+  type HealthPageTab,
+  type InteractiveUiRequestRecord,
+  type JsonHttpObservation,
+  type LaneViewDiurnalProfileObservation,
+  type MaintenancePopoverItem,
+  type TextHttpObservation,
+} from "../subsystem-diagnostics.js";
+import {
+  archiveScratchRestartIsSafe,
+  archiveScratchIsSafe,
+  assessArchiveHealth,
+  assessArchiveScratchRestart,
+  assessArchiveScratch,
+  assessCompactionHealth,
+  assessFoundation40Health,
+  assessImmutableStageHealth,
+  assessJpeg,
+  assessMediaMetadataHealth,
+  assessNodeFormHttpsState,
+  assessRetainedMediaResponse,
+  assessRetentionRuntimeHealth,
+  assessStoragePlatform,
+  compactionHealthIsSafe,
+  encodeOshBigId,
+  foundation40HealthIsSafe,
+  immutableStageHealthIsSafe,
+  isOsc40PlusRelease,
+  isReleaseAtLeast,
+  MAX_RETAINED_FRAME_BYTES,
+  mediaMetadataHealthIsSafe,
+  OSCAR_STORAGE_SCHEMA_CHECKSUM,
+  OSCAR_STORAGE_SCHEMA_VERSION,
+  parseCollectionIds,
+  selectTopOcrContainerCandidate,
+  retentionRuntimeReady,
+  sandboxRuntimeLayoutIsSafe40Plus,
+  storagePlatformHasExactReleaseIdentity,
+  storageMetricFromProbe,
+  validateUpsStatusPayload,
+} from "../storage-oracles.js";
+import {isPublicObservationId} from "../public-observation-id.js";
+import {alarmRowMatchesTrigger, type AlarmTriggerIdentity} from "../alarm-trigger.js";
+import {
+  assessDailyJournalStatus,
+  directJournalRestartPreserved,
+  type DailyJournalStatus,
+  type DirectJournalLaneState,
+} from "../daily-journal-oracle.js";
+import type {RpmConfig, RpmStatus, StorageExpectedRelease, SuiteConfig} from "../types.js";
+import {describeError, normalizePathname, poll, safeName, sleep} from "../util.js";
+import {
+  assertNationalRefreshCompletedControl,
+  assertFreshNationalStatisticsObservation,
+  assertNationalRefreshPendingControl,
+  assessExactNationalStatisticsObservation,
+  assessLatestNationalStatisticsObservation,
+  assessNationalStatisticsCommandStatus,
+  assessNationalStatisticsCommandSubmission,
+  classifyNationalStatisticsViewerObservationResponse,
+  isNationalRefreshCompletedControl,
+  NATIONAL_REFRESH_CONTROL_SELECTOR,
+  NATIONAL_STATISTICS_COMPLETION_TIMEOUT_MS,
+  NATIONAL_STATISTICS_FIELDS,
+  NATIONAL_STATISTICS_OBSERVED_PROPERTY,
+  nationalStatisticsEqual,
+  parseRenderedNationalStatistics,
+  type NationalStatisticsCommandProgress,
+  type NationalStatisticsField,
+  type NationalStatisticsObservation,
+  type NationalRefreshControlState,
+} from "../national-statistics.js";
+import {
+  assessPageZeroRefillAfterAdjudication,
+  isEventTableTransitionSettled,
+  UI_ENDURANCE_PAGE_SIZE,
+} from "../ui-endurance-oracles.js";
+import {
+  PRESERVE_PRE_INDEXED_CARGO_UFF_MIN_COUNT,
+  runTenYearScaleScenario,
+  shouldPreservePreIndexedCargoUff,
+} from "../ten-year-scale.js";
+import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
+import type {ScenarioRunnerHost} from "./index.js";
+
+
+
+export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
+  const capabilityMeta: CheckMetadata = {
+    scenario: "training-sandbox",
+    category: "training-sandbox",
+    action: "verify OSCAR 3.11.3+ ephemeral Hands-On Training Sandbox capability",
+    target: "oscar-sandbox.sh",
+    expected: "SSH storage probe resolves oscar-sandbox.sh on target host",
+  };
+  if (this.config.trainingSandboxWorkflow === "disabled") {
+    this.skip(capabilityMeta, "TRAINING_SANDBOX_WORKFLOW=disabled");
+    return;
+  }
+
+  const sshConfigured = Boolean(
+    this.config.oscarSshTarget && this.config.oscarReleaseDirectory && this.config.storageTargetAcknowledgement,
+  );
+  if (!sshConfigured) {
+    if (this.config.trainingSandboxWorkflow === "auto") {
+      this.skip(capabilityMeta, "SSH storage probe is not configured for training-sandbox (auto)");
+    } else {
+      this.reporter.outcome(
+        capabilityMeta.scenario, capabilityMeta.category, capabilityMeta.action, capabilityMeta.target,
+        capabilityMeta.expected, "SSH storage probe not configured", "incorrect", 0,
+      );
+    }
+    return;
+  }
+
+  const probe = this.alarmMediaProbe ?? new StorageProbeClient(this.config, this.reporter.runId);
+  let beforeSnap = await probe.sandboxIsolationSnapshot();
+  if (!beforeSnap.sandboxScriptPresent) {
+    if (this.config.trainingSandboxWorkflow === "auto") {
+      this.skip(capabilityMeta, "oscar-sandbox.sh is absent on pre-3.11.3 build (auto)");
+    } else {
+      this.reporter.outcome(
+        capabilityMeta.scenario, capabilityMeta.category, capabilityMeta.action, capabilityMeta.target,
+        capabilityMeta.expected, "oscar-sandbox.sh missing", "incorrect", 0,
+      );
+    }
+    return;
+  }
+
+  if (beforeSnap.sandboxContainerCount > 0 || beforeSnap.sandboxVolumeCount > 0) {
+    await probe.sandboxStop();
+    beforeSnap = await probe.sandboxIsolationSnapshot();
+  }
+
+  this.reporter.outcome(
+    capabilityMeta.scenario, capabilityMeta.category, capabilityMeta.action, capabilityMeta.target,
+    capabilityMeta.expected,
+    `present=true; preConfigSha=${beforeSnap.stateConfigSha256.slice(0, 12)}`,
+    "correct", 0,
+  );
+
+  const opPage = await this.browser.oscarPage();
+  const browserInstance = opPage.context().browser();
+  if (!browserInstance) {
+    await opPage.close();
+    throw new Error("Playwright browser instance unavailable for training-sandbox");
+  }
+
+  const sandboxPort = 8444;
+  const parsedOpUrl = new URL(this.config.oscarBaseUrl);
+  const sandboxBaseUrl = `https://${parsedOpUrl.hostname}:${sandboxPort}`;
+
+  try {
+    await this.check({
+      scenario: "training-sandbox",
+      category: "sandbox-launch",
+      action: "start isolated ephemeral oscar-sandbox stack on :8444",
+      target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`,
+      expected: "oscar.sh sandbox start brings up gateway+oscar+postgres healthy while operational :443 stays sandboxMode=false",
+    }, async () => {
+      await probe.sandboxStart(sandboxPort, 15);
+      const opRes = await opPage.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/sandbox/active"),
+        {headers: {Accept: "application/json"}},
+      );
+      const opBody = opRes.ok() ? (await opRes.json()) as {sandboxMode?: boolean} : {};
+      await opRes.dispose();
+      const passed = opBody.sandboxMode === false;
+      return {
+        passed,
+        observed: `sandboxStarted=true; operationalSandboxMode=${String(opBody.sandboxMode)}`,
+      };
+    });
+
+    if (isOsc40PlusRelease(this.config.storageExpectedRelease)) {
+      await this.check({
+        scenario: "training-sandbox",
+        category: "sandbox-pg19-layout",
+        action: "verify OSCAR 4.0+ Training Sandbox PostgreSQL 19 versioned PGDATA and zero anonymous Docker volumes",
+        target: "oscar-sandbox-postgres",
+        expected: "sandbox postgres runs PG >= 19 with PGDATA=/var/lib/postgresql/<major>/docker, named sandbox_pg on /var/lib/postgresql, zero anonymous volumes, and no /var/lib/postgresql tmpfs mask",
+      }, async () => {
+        const layout = await probe.sandboxRuntimeLayout();
+        return {
+          passed: sandboxRuntimeLayoutIsSafe40Plus(layout),
+          observed: JSON.stringify(layout),
+        };
+      });
+    }
+
+    const sbCtx = await browserInstance.newContext({
+      viewport: {width: 1920, height: 1080},
+      ignoreHTTPSErrors: true,
+      httpCredentials: {
+        username: this.config.oscarUsername,
+        password: this.config.oscarPassword,
+      },
+    });
+    const sbPage = await sbCtx.newPage();
+    try {
+      await sbPage.goto(`${sandboxBaseUrl}/`, {waitUntil: "domcontentloaded", timeout: this.config.uiTimeoutMs});
+      const loginUser = sbPage.getByLabel("Username");
+      if (await loginUser.isVisible({timeout: 4_000}).catch(() => false)) {
+        await loginUser.fill(this.config.oscarUsername);
+        await sbPage.getByLabel("Password").fill(this.config.oscarPassword);
+        await Promise.all([
+          sbPage.waitForURL((u) => !u.pathname.startsWith("/login"), {timeout: 25_000}),
+          sbPage.getByRole("button", {name: "Sign in", exact: true}).click(),
+        ]);
+      }
+
+      await this.check({
+        scenario: "training-sandbox",
+        category: "operator-academy-lab",
+        action: "verify Training Coach dock auto-navigates / -> /event-log on NORM Code 9999 injection, displays Code 9999 row, and emits zero preload warnings",
+        target: `${sandboxBaseUrl}/`,
+        expected: "sandboxMode=true, archiveEnabled=false, onlineLaneCount>=1, auto-navigation to /event-log, visible Code 9999 row, and zero link preload warnings",
+      }, async () => {
+        const preloadWarnings: string[] = [];
+        const onConsole = (msg: {text(): string}) => {
+          const t = msg.text();
+          if (t.includes("was preloaded using link preload")) {
+            preloadWarnings.push(t);
+          }
+        };
+        sbPage.on("console", onConsole);
+        try {
+          await sbPage.goto(`${sandboxBaseUrl}/`, {waitUntil: "domcontentloaded", timeout: this.config.uiTimeoutMs});
+          await sbPage.getByTestId("navbar-sandbox-indicator").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          if (!(await sbPage.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+            await sbPage.getByTestId("navbar-training-coach-toggle").click();
+          }
+          await sbPage.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
+          await sbPage.getByTestId("training-lab-chip-op-3").click();
+          await sbPage.waitForURL((u) => u.pathname.includes("/event-log"), {timeout: 10_000});
+          await sbPage.getByTestId("training-inject-norm_eml").click();
+
+          let activeJson: {
+            sandboxMode?: boolean;
+            archiveEnabled?: boolean;
+            verification?: {onlineLaneCount?: number; emlCode9999Count?: number};
+          } = {};
+          const deadline = Date.now() + 20_000;
+          while (Date.now() < deadline) {
+            const r = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`, {
+              headers: {Accept: "application/json"},
+            });
+            if (r.ok()) {
+              activeJson = await r.json();
+            }
+            await r.dispose();
+            if ((activeJson.verification?.emlCode9999Count ?? 0) >= 1) {
+              break;
+            }
+            await sbPage.waitForTimeout(1_000);
+          }
+
+          await sbPage.waitForFunction(
+            () => {
+              const txt = document.body?.innerText || "";
+              return txt.includes("9999") && txt.includes("EML Non-Threat");
+            },
+            {timeout: 10_000},
+          ).catch(() => {});
+          const bodyTxt = await sbPage.evaluate(() => document.body?.innerText || "");
+          const visibleCode9999 = bodyTxt.includes("9999") && bodyTxt.includes("EML Non-Threat");
+          const navigatedToEventLog = sbPage.url().includes("/event-log");
+
+          const passed =
+            activeJson.sandboxMode === true &&
+            activeJson.archiveEnabled === false &&
+            (activeJson.verification?.onlineLaneCount ?? 0) >= 1 &&
+            (activeJson.verification?.emlCode9999Count ?? 0) >= 1 &&
+            navigatedToEventLog &&
+            visibleCode9999 &&
+            preloadWarnings.length === 0;
+          const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-operator-lab-failed");
+          return {
+            passed,
+            observed: `sandboxMode=${String(activeJson.sandboxMode)}; archiveEnabled=${String(activeJson.archiveEnabled)}; onlineLanes=${activeJson.verification?.onlineLaneCount ?? 0}; emlCode9999=${activeJson.verification?.emlCode9999Count ?? 0}; navigatedToEventLog=${navigatedToEventLog}; visibleCode9999=${visibleCode9999}; preloadWarnings=${preloadWarnings.length}`,
+            evidence,
+          };
+        } finally {
+          sbPage.off("console", onConsole);
+        }
+      });
+
+      await this.check({
+        scenario: "training-sandbox",
+        category: "certificate-and-admin-split",
+        action: "verify watermarked PDF Completion Record export and Track 3 Split-Pane SensorHub Admin",
+        target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`,
+        expected: "certificate endpoint returns valid PDF >= 4 KiB and Track 3 opens /sensorhub/admin iframe",
+      }, async () => {
+        const certRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`, {
+          headers: {
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json",
+          },
+          data: {
+            traineeName: "Regression Operator",
+            completedLabs: [
+              {trackId: "operator", labId: "1.3", title: "NORM (Code 9999)", status: "verified"},
+            ],
+          },
+        });
+        const certStatus = certRes.status();
+        const certBytes = certRes.ok() ? await certRes.body() : Buffer.alloc(0);
+        await certRes.dispose();
+        const pdfValid = certStatus === 200 && certBytes.length >= 4096 && certBytes.subarray(0, 5).toString("ascii") === "%PDF-";
+
+        await sbPage.getByTestId("training-track-btn-administrator").click();
+        const splitBtn = sbPage.getByTestId("training-toggle-split-admin");
+        await splitBtn.waitFor({state: "visible", timeout: 15_000});
+        await splitBtn.click();
+        await sbPage.getByTestId("sandbox-split-admin-shell").waitFor({state: "visible", timeout: 15_000});
+        const iframeVisible = await sbPage.getByTestId("sandbox-admin-iframe").isVisible();
+
+        await sbPage.getByTestId("training-lab-chip-adm-5").click();
+        await sbPage.waitForURL((u) => u.pathname.includes("/health"), {timeout: 10_000});
+        await sbPage.getByTestId("training-inject-stage_webrelay_demo").click();
+        await sbPage.waitForFunction(
+          () => {
+            const el = document.querySelector('[data-testid="training-active-lab-status"]');
+            return Boolean(el && /Auto-Verified/i.test(el.textContent || ""));
+          },
+          {timeout: 15_000},
+        );
+        const lab35Verified = true;
+
+        const passed = pdfValid && iframeVisible && lab35Verified;
+        const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-admin-split-failed");
+        return {
+          passed,
+          observed: `certStatus=${certStatus}; certBytes=${certBytes.length}; splitAdminIframe=${iframeVisible}; lab35WebRelayVerified=${lab35Verified}`,
+          evidence,
+        };
+      });
+
+      if (isOsc40PlusRelease(this.config.storageExpectedRelease)) {
+        const expect411Plus = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 1);
+        const expectedSupCount = expect411Plus ? 6 : 5;
+        const expectedTotalLabs = 8 + expectedSupCount + 9;
+        await this.check({
+          scenario: "training-sandbox",
+          category: expect411Plus ? "guided-academy-23-labs" : "guided-academy-22-labs",
+          action: `verify holistic ${expectedTotalLabs}-lab (8/${expectedSupCount}/9) Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Lab 3.9 Release Channels`,
+          target: `${sandboxBaseUrl}/`,
+          expected: `tracks expose 8 Operator + ${expectedSupCount} Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades`,
+        }, async () => {
+          await sbPage.getByTestId("training-track-btn-operator").click();
+          const opCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
+          const roleScopeVisible = await sbPage.getByTestId("training-track-role-scope").isVisible();
+          const nativeProgressVisible = (await sbPage.locator('[data-testid="training-track-progress"] progress').count()) >= 1;
+          const pitfallsVisible = await sbPage.getByTestId("training-coach-pitfalls").isVisible();
+
+          const keyTermsDetails = sbPage.getByTestId("training-coach-key-terms");
+          const keyTermsVisible = await keyTermsDetails.isVisible();
+          if (keyTermsVisible && !(await keyTermsDetails.evaluate((el) => (el as HTMLDetailsElement).open))) {
+            await keyTermsDetails.locator("summary").click();
+          }
+          const keyTermsDtCount = await keyTermsDetails.locator("dl dt").count();
+
+          await sbPage.getByTestId("training-track-btn-supervisor").click();
+          const supCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
+
+          await sbPage.getByTestId("training-track-btn-administrator").click();
+          const admCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
+
+          await sbPage.getByTestId("training-lab-chip-adm-lifecycle").click();
+          const dockText = await sbPage.getByTestId("training-coach-dock").innerText();
+          const lifecycleCoversChannels = /Release Channel/i.test(dockText) && /4\.0\.0/i.test(dockText);
+
+          const passed =
+            opCount === 8 &&
+            supCount === expectedSupCount &&
+            admCount === 9 &&
+            roleScopeVisible &&
+            nativeProgressVisible &&
+            pitfallsVisible &&
+            keyTermsVisible &&
+            keyTermsDtCount >= 2 &&
+            lifecycleCoversChannels;
+          const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, `training-sandbox-${expectedTotalLabs}-labs-failed`);
+          return {
+            passed,
+            observed: `labCounts=${opCount}/${supCount}/${admCount}; roleScope=${roleScopeVisible}; progress=${nativeProgressVisible}; pitfalls=${pitfallsVisible}; keyTermsDt=${keyTermsDtCount}; lifecycleChannels=${lifecycleCoversChannels}`,
+            evidence,
+          };
+        });
+      }
+    } finally {
+      await sbCtx.close().catch(() => {});
+    }
+  } finally {
+    await probe.sandboxStop().catch((err) => this.reporter.error("training-sandbox", "sandbox-stop", err));
+    await opPage.close().catch(() => {});
+  }
+
+  await this.check({
+    scenario: "training-sandbox",
+    category: "zero-production-residue",
+    action: "verify sandbox stop flushes all sandbox containers/volumes and leaves zero operational DB, Parquet, or config.json residue",
+    target: "operational PostgreSQL + Parquet archive + config.json",
+    expected: "unchanged config.json SHA-256 and zero sandbox datastreams, observations, archive files, containers, or volumes",
+  }, async () => {
+    const afterSnap = await probe.sandboxIsolationSnapshot();
+    const passed =
+      afterSnap.stateConfigSha256 === beforeSnap.stateConfigSha256 &&
+      afterSnap.postgresSandboxDatastreamCount === 0 &&
+      afterSnap.postgresSandboxObsCount === 0 &&
+      afterSnap.archiveSandboxFileCount === 0 &&
+      afterSnap.sandboxContainerCount === 0 &&
+      afterSnap.sandboxVolumeCount === 0;
+    return {
+      passed,
+      observed: `configUnchanged=${afterSnap.stateConfigSha256 === beforeSnap.stateConfigSha256}; sbDs=${afterSnap.postgresSandboxDatastreamCount}; sbObs=${afterSnap.postgresSandboxObsCount}; sbArchive=${afterSnap.archiveSandboxFileCount}; sbContainers=${afterSnap.sandboxContainerCount}; sbVolumes=${afterSnap.sandboxVolumeCount}`,
+    };
+  });
+}
+
+
+
+export async function resolveRunnerOutboundIp(this: ScenarioRunnerHost, targetHost: string): Promise<string> {
+  return await new Promise<string>((resolveIp, rejectIp) => {
+    const sock = createSocket("udp4");
+    sock.once("error", (err) => {
+      try { sock.close(); } catch { /* ignore */ }
+      rejectIp(err);
+    });
+    sock.connect(443, targetHost, () => {
+      try {
+        const addr = sock.address();
+        sock.close();
+        resolveIp(addr.address);
+      } catch (err) {
+        try { sock.close(); } catch { /* ignore */ }
+        rejectIp(err);
+      }
+    });
+  });
+}
+
+
+
+export async function laneWebRelay(this: ScenarioRunnerHost): Promise<void> {
+  const capabilityMeta = {
+    scenario: "lane-webrelay",
+    category: "lane-webrelay",
+    action: "verify OSCAR 3.11.4+ per-lane ControlByWeb WebRelay-Quad capability",
+    target: `${this.config.oscarBaseUrl}/sensorhub/oscar/webrelay/status`,
+    expected: "authenticated admin endpoint returns lane WebRelay catalog",
+  };
+
+  if (this.config.laneWebRelayWorkflow === "disabled") {
+    this.skip(capabilityMeta, "LANE_WEBRELAY_WORKFLOW=disabled");
+    return;
+  }
+
+  const page = await this.browser.oscarPage();
+  await page.goto(`${this.config.oscarBaseUrl}/health`, {
+    waitUntil: "domcontentloaded",
+    timeout: this.config.uiTimeoutMs,
+  });
+
+  const statusRes = await page.context().request.get(
+    `${this.config.oscarBaseUrl}/sensorhub/oscar/webrelay/status`,
+    {headers: {Accept: "application/json"}},
+  );
+  const initialHttpStatus = statusRes.status();
+  if (initialHttpStatus === 404) {
+    await statusRes.dispose();
+    if (this.config.laneWebRelayWorkflow === "auto") {
+      this.skip(capabilityMeta, "/sensorhub/oscar/webrelay/status is absent on pre-3.11.4 build (auto)");
+      return;
+    }
+    throw new Error("LANE_WEBRELAY_WORKFLOW=required but /sensorhub/oscar/webrelay/status returned 404");
+  }
+
+  const initialPayload = statusRes.ok()
+    ? (await statusRes.json() as {isAdmin?: boolean; lanes?: Array<Record<string, any>>})
+    : {isAdmin: false, lanes: []};
+  await statusRes.dispose();
+
+  const targetLaneEntry = (initialPayload.lanes ?? []).find(
+    (entry) => String(entry.laneName ?? "") === this.config.testLaneLabel,
+  );
+
+  await this.check(capabilityMeta, async () => ({
+    passed: initialHttpStatus === 200 && initialPayload.isAdmin === true && Boolean(targetLaneEntry),
+    observed: `httpStatus=${initialHttpStatus}; isAdmin=${String(initialPayload.isAdmin)}; foundTestLane=${Boolean(targetLaneEntry)}`,
+  }));
+  if (!targetLaneEntry) {
+    return;
+  }
+
+  // Start ephemeral mock ControlByWeb WebRelay-Quad (/stateFull.xml) on runner
+  const relayCoils: [number, number, number, number] = [0, 0, 0, 0];
+  const recordedQueries: string[] = [];
+  const mockServer = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname !== "/stateFull.xml") {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    const rawQs = reqUrl.search.startsWith("?") ? reqUrl.search.slice(1) : "";
+    if (rawQs.length > 0) {
+      recordedQueries.push(rawQs);
+      for (const [k, v] of reqUrl.searchParams.entries()) {
+        if (k === "relay1State") relayCoils[0] = (v === "1" || v === "2") ? 1 : 0;
+        if (k === "relay2State") relayCoils[1] = (v === "1" || v === "2") ? 1 : 0;
+        if (k === "relay3State") relayCoils[2] = (v === "1" || v === "2") ? 1 : 0;
+        if (k === "relay4State") relayCoils[3] = (v === "1" || v === "2") ? 1 : 0;
+      }
+    }
+    const xml = `<?xml version='1.0' encoding='utf-8'?><datavalues>` +
+      `<relay1state>${relayCoils[0]}</relay1state>` +
+      `<relay2state>${relayCoils[1]}</relay2state>` +
+      `<relay3state>${relayCoils[2]}</relay3state>` +
+      `<relay4state>${relayCoils[3]}</relay4state>` +
+      `</datavalues>`;
+    res.writeHead(200, {"Content-Type": "text/xml; charset=utf-8"});
+    res.end(xml);
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    mockServer.once("error", rejectListen);
+    mockServer.listen(0, "0.0.0.0", () => resolveListen());
+  });
+  const mockAddr = mockServer.address();
+  const mockPort = typeof mockAddr === "object" && mockAddr ? mockAddr.port : 0;
+  const runnerIp = await this.resolveRunnerOutboundIp(this.config.targetHost);
+  const originalRpmQuieted = this.originalRpmConfig ? this.emulator.quietConfig(this.originalRpmConfig) : undefined;
+
+  try {
+    await this.check({
+      scenario: "lane-webrelay",
+      category: "admin-ui-and-manual-relays",
+      action: "configure WebRelay on reserved lane via Status of Health dialog, verify AUTO arming (R1=1,R2=1), and exercise manual Gamma/Neutron pulses & pass-through",
+      target: this.config.testLaneLabel,
+      expected: "test-connection succeeds on /stateFull.xml, save-config arms R1=1,R2=1, manual pulses emit relay3State=2 & relay4State=2, and Status of Health shows WebRelay (AUTO) · Online",
+    }, async () => {
+      const openBtn = page.getByTestId(`webrelay-open-lane-${this.config.testLaneLabel}`);
+      await openBtn.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      await openBtn.click();
+
+      const dlg = page.getByTestId("lane-webrelay-dialog");
+      await dlg.waitFor({state: "visible", timeout: 10_000});
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('[data-testid="webrelay-btn-test-primary"]') as HTMLButtonElement | null;
+        const opts = document.querySelectorAll('[data-testid="lane-webrelay-dialog"] select option');
+        return Boolean(btn && !btn.disabled && opts.length > 0);
+      }, {timeout: 10_000});
+
+      const hostInput = page.getByTestId("webrelay-input-primary-host");
+      await hostInput.fill(runnerIp);
+      const portInput = page.getByTestId("webrelay-input-primary-port");
+      await portInput.fill(String(mockPort));
+
+      await page.getByTestId("webrelay-btn-test-primary").click();
+      await page.getByTestId("webrelay-status-banner").waitFor({state: "visible", timeout: 10_000});
+      const testBannerText = await page.getByTestId("webrelay-status-banner").innerText();
+
+      const enabledChk = page.getByTestId("webrelay-input-enabled");
+      if (!(await enabledChk.isChecked())) {
+        await enabledChk.check();
+      }
+      await page.getByTestId("webrelay-mode-auto").check();
+      await page.getByTestId("webrelay-input-pulse-seconds").fill("3");
+      await page.getByTestId("webrelay-btn-save").click();
+
+      await page.getByTestId("webrelay-primary-unit-r1").waitFor({state: "visible", timeout: 10_000});
+      const r1ArmedText = await page.getByTestId("webrelay-primary-unit-r1").innerText();
+
+      await page.getByTestId("webrelay-btn-pulse-gamma").click();
+      await page.waitForTimeout(400);
+      await page.getByTestId("webrelay-btn-pulse-neutron").click();
+      await page.waitForTimeout(400);
+      await page.getByTestId("webrelay-btn-passthrough").click();
+      await page.waitForTimeout(400);
+      await page.getByTestId("webrelay-btn-silence").click();
+      await page.waitForTimeout(400);
+
+      await page.getByTestId("webrelay-btn-close").click();
+      const rowText = await this.healthRow(page).innerText();
+
+      // Also verify anytime Read-Only Guided Walkthrough Refresher + auto-shutdown orientation on live :443
+      const walkthroughBtn = page.getByTestId("navbar-walkthrough-button");
+      await walkthroughBtn.waitFor({state: "visible", timeout: 10_000});
+      await walkthroughBtn.click();
+      await page.getByTestId("coach-refresher-badge").waitFor({state: "visible", timeout: 10_000});
+      const orientationText = await page.getByTestId("coach-refresher-orientation").innerText();
+      const refresherOrientationOk = /120\s*min/i.test(orientationText);
+      await page.getByTestId("training-coach-minimize").click();
+
+      const sawGammaPulse = recordedQueries.some((q) => q.includes("relay3State=2&pulseTime3=3"));
+      const sawNeutronPulse = recordedQueries.some((q) => q.includes("relay4State=2&pulseTime4=3"));
+      const sawPassThrough = recordedQueries.some((q) => q.includes("relay1State=0&relay2State=0&relay3State=0&relay4State=0"));
+      const sawReArm = recordedQueries.some((q) => q.includes("relay1State=1&relay2State=1&relay3State=0&relay4State=0"));
+      const healthChipVisible = /WebRelay\s*\(AUTO\)\s*·\s*Online/i.test(rowText);
+
+      const passed =
+        testBannerText.includes("/stateFull.xml") &&
+        /ARMED/i.test(r1ArmedText) &&
+        sawGammaPulse &&
+        sawNeutronPulse &&
+        sawPassThrough &&
+        sawReArm &&
+        healthChipVisible &&
+        refresherOrientationOk;
+      const evidence = passed ? "" : await this.screenshotOnFailure(page, "lane-webrelay-manual-ui-failed");
+      return {
+        passed,
+        observed: `testBanner=${testBannerText.includes("/stateFull.xml")}; r1Armed=${/ARMED/i.test(r1ArmedText)}; gammaPulse=${sawGammaPulse}; neutronPulse=${sawNeutronPulse}; passThrough=${sawPassThrough}; reArm=${sawReArm}; healthChip=${healthChipVisible}; refresherOrientation=${refresherOrientationOk}`,
+        evidence,
+      };
+    });
+
+    if (this.originalRpmConfig) {
+      let webrelayTrigger: Awaited<ReturnType<typeof this.triggerAlarm>> | undefined;
+      try {
+        await this.check({
+          scenario: "lane-webrelay",
+          category: "auto-alarm-gatekeeper",
+          action: "trigger live RPM gamma alarm on reserved lane and verify AUTO hardware-timed WebRelay pulse",
+          target: this.config.testLaneLabel,
+          expected: "actionable RPM gamma alarm triggers relay1State=1&relay2State=1&relay3State=2&pulseTime3=3 and increments triggeredAlarmCount",
+        }, async () => {
+          const beforeLen = recordedQueries.length;
+          await this.emulator.replaceConfig(
+            this.config.testRpmId,
+            this.emulator.shortAlarmConfig(this.originalRpmConfig!),
+          );
+          await this.waitHealthRpmConnection(page, "online", 60_000);
+          webrelayTrigger = await this.triggerAlarm("gamma", "lane-webrelay");
+
+          let autoPulsed = false;
+          let triggeredCount = 0;
+          const deadline = Date.now() + 20_000;
+          while (Date.now() < deadline) {
+            const newQs = recordedQueries.slice(beforeLen);
+            if (newQs.some((q) => q.includes("relay1State=1&relay2State=1&relay3State=2&pulseTime3=3"))) {
+              autoPulsed = true;
+            }
+            const st = await page.context().request.get(
+              `${this.config.oscarBaseUrl}/sensorhub/oscar/webrelay/status`,
+              {headers: {Accept: "application/json"}},
+            );
+            if (st.ok()) {
+              const stJson = await st.json() as {lanes?: Array<Record<string, any>>};
+              const entry = (stJson.lanes ?? []).find((l) => l.laneName === this.config.testLaneLabel);
+              triggeredCount = Number(entry?.triggeredAlarmCount ?? 0);
+            }
+            await st.dispose();
+            if (autoPulsed && triggeredCount >= 1) {
+              break;
+            }
+            await page.waitForTimeout(500);
+          }
+
+          return {
+            passed: autoPulsed && triggeredCount >= 1,
+            observed: `autoPulsed=${autoPulsed}; triggeredAlarmCount=${triggeredCount}`,
+          };
+        });
+
+        if (webrelayTrigger) {
+          const alarmRow = await this.findAlarmRow(page, /Gamma/i, webrelayTrigger);
+          const eventId = await this.resolveAlarmEventUuid(
+            page,
+            alarmRow,
+            "gamma",
+            webrelayTrigger.occupancyCount,
+            "lane-webrelay",
+          );
+          if (eventId) {
+            await this.captureAlarmMedia(page, eventId, "gamma", webrelayTrigger.occupancyCount, "lane-webrelay");
+          }
+        }
+      } finally {
+        if (originalRpmQuieted) {
+          await this.emulator.replaceConfig(this.config.testRpmId, originalRpmQuieted);
+        }
+      }
+    }
+  } finally {
+    // Restore exact pre-test WebRelay settings on reserved lane
+    await page.context().request.post(
+      `${this.config.oscarBaseUrl}/sensorhub/oscar/webrelay/action`,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "OSCAR-Viewer",
+        },
+        data: {
+          action: "save-config",
+          laneUid: String(targetLaneEntry.laneUid),
+          enabled: Boolean(targetLaneEntry.enabled),
+          mode: String(targetLaneEntry.mode || "AUTO"),
+          primaryHost: String(targetLaneEntry.primaryHost ?? ""),
+          primaryPort: Number(targetLaneEntry.primaryPort ?? 80),
+          ancillaryEnabled: Boolean(targetLaneEntry.ancillaryEnabled),
+          ancillaryHost: String(targetLaneEntry.ancillaryHost ?? ""),
+          ancillaryPort: Number(targetLaneEntry.ancillaryPort ?? 80),
+          username: String(targetLaneEntry.username ?? ""),
+          clearPassword: !Boolean(targetLaneEntry.passwordConfigured),
+          alarmPulseSeconds: Number(targetLaneEntry.alarmPulseSeconds ?? 5),
+          suppressExtendedOccupancyGamma: targetLaneEntry.suppressExtendedOccupancyGamma !== false,
+          soundOnNeutronAlarm: Boolean(targetLaneEntry.soundOnNeutronAlarm),
+          pollIntervalSeconds: Number(targetLaneEntry.pollIntervalSeconds ?? 10),
+        },
+      },
+    ).then((r) => r.dispose()).catch((err) => this.reporter.error("lane-webrelay", "restore-config", err));
+
+    await new Promise<void>((resolveClose) => mockServer.close(() => resolveClose()));
+  }
+
+  await this.check({
+    scenario: "lane-webrelay",
+    category: "teardown",
+    action: "verify reserved lane WebRelay configuration restored after test",
+    target: this.config.testLaneLabel,
+    expected: `enabled=${String(Boolean(targetLaneEntry.enabled))} restored cleanly`,
+  }, async () => {
+    const checkRes = await page.context().request.get(
+      `${this.config.oscarBaseUrl}/sensorhub/oscar/webrelay/status`,
+      {headers: {Accept: "application/json"}},
+    );
+    const body = checkRes.ok()
+      ? (await checkRes.json() as {lanes?: Array<Record<string, any>>})
+      : {lanes: []};
+    await checkRes.dispose();
+    const restored = (body.lanes ?? []).find((l) => l.laneName === this.config.testLaneLabel);
+    const passed = Boolean(restored) && Boolean(restored?.enabled) === Boolean(targetLaneEntry.enabled);
+    return {
+      passed,
+      observed: `restoredEnabled=${String(restored?.enabled)}; expected=${String(Boolean(targetLaneEntry.enabled))}`,
+    };
+  });
+}
+
+
+
+export async function clickSpaNavItem(this: ScenarioRunnerHost, page: Page, testId: string, expectedPathname: string): Promise<void> {
+  const target = page.getByTestId(testId).first();
+  if (!(await target.isVisible().catch(() => false))) {
+    const toggle = page.getByTestId("navbar-drawer-toggle").first();
+    if (await toggle.isVisible().catch(() => false)) {
+      await toggle.click();
+      await target.waitFor({state: "visible", timeout: 10_000});
+    }
+  }
+  await Promise.all([
+    page.waitForURL(
+      (url) => normalizePathname(url.pathname) === normalizePathname(expectedPathname),
+      {timeout: this.config.uiTimeoutMs},
+    ),
+    target.click(),
+  ]);
+}
+
+
+
+export async function resolvePortalServerNodeName(this: ScenarioRunnerHost, reqCtx: APIRequestContext, baseUrl: string): Promise<string> {
+  const sysRes = await reqCtx.get(`${baseUrl}/sensorhub/api/systems?format=application%2Fjson&limit=200`);
+  try {
+    if (!sysRes.ok()) return "";
+    const payload = await sysRes.json() as {
+      items?: Array<{
+        uid?: string;
+        name?: string;
+        validTime?: string[];
+        properties?: {uid?: string; name?: string; validTime?: string[]};
+      }>;
+    };
+    const oscarSystems = (payload.items ?? []).filter((item) =>
+      String(item?.uid ?? item?.properties?.uid ?? "").includes("urn:ornl:oscar:system:"),
+    );
+    oscarSystems.sort((a, b) => {
+      const va = String(a?.validTime?.[0] ?? a?.properties?.validTime?.[0] ?? "");
+      const vb = String(b?.validTime?.[0] ?? b?.properties?.validTime?.[0] ?? "");
+      return vb.localeCompare(va);
+    });
+    const rawName = String(oscarSystems[0]?.name ?? oscarSystems[0]?.properties?.name ?? "").trim();
+    return rawName && rawName !== "OSCAR System" ? rawName : "";
+  } finally {
+    await sysRes.dispose();
+  }
+}
+
+
+
+export async function ensurePortalNationalStatisticsObservation(this: ScenarioRunnerHost, reqCtx: APIRequestContext, baseUrl: string): Promise<void> {
+  const obsRes = await reqCtx.get(
+    `${baseUrl}/sensorhub/api/observations?observedProperty=${encodeURIComponent(NATIONAL_STATISTICS_OBSERVED_PROPERTY)}&resultTime=latest&limit=1`,
+    {headers: {Accept: "application/om+json, application/json"}},
+  );
+  try {
+    if (obsRes.ok()) {
+      const obsJson = await obsRes.json() as {items?: unknown[]};
+      if (Array.isArray(obsJson.items) && obsJson.items.length > 0) {
+        return;
+      }
+    }
+  } finally {
+    await obsRes.dispose();
+  }
+
+  const csRes = await reqCtx.get(
+    `${baseUrl}/sensorhub/api/controlstreams?validTime=latest&limit=200`,
+    {headers: {Accept: "application/json"}},
+  );
+  let natCsId = "";
+  try {
+    if (csRes.ok()) {
+      const csJson = await csRes.json() as {items?: Array<Record<string, unknown>>};
+      for (const item of csJson.items ?? []) {
+        const text = JSON.stringify(item);
+        if (/startDateTime/i.test(text) && /endDateTime/i.test(text) && !/reportType/i.test(text)) {
+          natCsId = String(item.id ?? "");
+          if (natCsId) break;
+        }
+      }
+    }
+  } finally {
+    await csRes.dispose();
+  }
+  if (!natCsId) return;
+
+  const cmdRes = await reqCtx.post(
+    `${baseUrl}/sensorhub/api/controlstreams/${encodeURIComponent(natCsId)}/commands`,
+    {
+      headers: {"Content-Type": "application/json", Accept: "application/json"},
+      data: {parameters: {startDateTime: null, endDateTime: null, laneUID: null}},
+    },
+  );
+  try {
+    if (!cmdRes.ok()) return;
+    let progress = assessNationalStatisticsCommandSubmission(await cmdRes.json());
+    const deadline = Date.now() + 60_000;
+    while (progress.state !== "complete" && Date.now() < deadline) {
+      await sleep(1_000);
+      const stRes = await reqCtx.get(
+        `${baseUrl}/sensorhub/api/controlstreams/${encodeURIComponent(natCsId)}/commands/${encodeURIComponent(progress.commandId)}/status?format=application%2Fjson&offset=0&limit=100`,
+      );
+      try {
+        if (stRes.ok()) {
+          progress = assessNationalStatisticsCommandStatus(await stRes.json(), progress.commandId);
+        }
+      } finally {
+        await stRes.dispose();
+      }
+    }
+  } finally {
+    await cmdRes.dispose();
+  }
+}
+
+
+
+export async function adjudicateRecentOccupancyViaApi(this: ScenarioRunnerHost, options: {
+    reqCtx: APIRequestContext;
+    baseUrl: string;
+    vehicleId: string;
+    preferredLaneName?: string;
+    allowReservedRpmTrigger?: boolean;
+    windowStartIso: string;
+  }): Promise<{laneName: string; occupancyObsId: string}> {
+  const {reqCtx, baseUrl, vehicleId, preferredLaneName, allowReservedRpmTrigger, windowStartIso} = options;
+  const sysRes = await reqCtx.get(
+    `${baseUrl}/sensorhub/api/systems?searchMembers=true&validTime=latest&limit=500`,
+    {headers: {Accept: "application/json"}},
+  );
+  let laneSystemId = "";
+  let laneName = preferredLaneName ?? "";
+  try {
+    if (!sysRes.ok()) {
+      throw new Error(`Lane system lookup on ${baseUrl} returned HTTP ${sysRes.status()}`);
+    }
+    const sysJson = await sysRes.json() as {
+      items?: Array<{
+        id?: string;
+        uid?: string;
+        name?: string;
+        properties?: {id?: string; uid?: string; name?: string};
+      }>;
+    };
+    const laneSystems = (sysJson.items ?? []).filter((item) => {
+      const uid = String(item?.uid ?? item?.properties?.uid ?? "");
+      return uid.startsWith("urn:osh:system:lane:");
+    });
+    const chosen = (preferredLaneName
+      ? laneSystems.find((item) =>
+        String(item?.name ?? item?.properties?.name ?? "").toLowerCase() === preferredLaneName.toLowerCase())
+      : undefined) ?? laneSystems[0];
+    if (!chosen) {
+      throw new Error(`No urn:osh:system:lane:* system found on ${baseUrl}`);
+    }
+    laneSystemId = String(chosen.id ?? chosen.properties?.id ?? "");
+    laneName = String(chosen.name ?? chosen.properties?.name ?? (preferredLaneName || "Lane"));
+  } finally {
+    await sysRes.dispose();
+  }
+
+  const dsRes = await reqCtx.get(
+    `${baseUrl}/sensorhub/api/datastreams?system=${encodeURIComponent(laneSystemId)}&validTime=latest&limit=200`,
+    {headers: {Accept: "application/json"}},
+  );
+  let occDsId = "";
+  try {
+    if (dsRes.ok()) {
+      const dsJson = await dsRes.json() as {items?: Array<{id?: string; outputName?: string}>};
+      occDsId = String((dsJson.items ?? []).find((ds) => ds.outputName === "occupancy")?.id ?? "");
+    }
+  } finally {
+    await dsRes.dispose();
+  }
+  if (!occDsId) {
+    const fallbackDsRes = await reqCtx.get(
+      `${baseUrl}/sensorhub/api/datastreams?validTime=latest&limit=2500`,
+      {headers: {Accept: "application/json"}},
+    );
+    try {
+      if (fallbackDsRes.ok()) {
+        const dsJson = await fallbackDsRes.json() as {
+          items?: Array<{id?: string; outputName?: string; "system@link"?: {uid?: string; title?: string}}>;
+        };
+        const occItems = (dsJson.items ?? []).filter((ds) => ds.outputName === "occupancy");
+        const matched = (preferredLaneName
+          ? occItems.find((ds) =>
+            String(ds["system@link"]?.title ?? ds["system@link"]?.uid ?? "")
+              .toLowerCase()
+              .includes(preferredLaneName.toLowerCase()))
+          : undefined) ?? occItems[0];
+        occDsId = String(matched?.id ?? "");
+      }
+    } finally {
+      await fallbackDsRes.dispose();
+    }
+  }
+  if (!occDsId) {
+    throw new Error(`No occupancy datastream found on ${baseUrl} for lane ${laneName}`);
+  }
+
+  const findRecentObsId = async (): Promise<string> => {
+    const endIso = new Date(Date.now() + 60_000).toISOString();
+    const obsRes = await reqCtx.get(
+      `${baseUrl}/sensorhub/api/observations?dataStream=${encodeURIComponent(occDsId)}&phenomenonTime=${encodeURIComponent(windowStartIso)}/${encodeURIComponent(endIso)}&limit=5`,
+      {headers: {Accept: "application/om+json, application/json"}},
+    );
+    try {
+      if (!obsRes.ok()) return "";
+      const obsJson = await obsRes.json() as {items?: Array<{id?: string}>};
+      return String(obsJson.items?.[0]?.id ?? "");
+    } finally {
+      await obsRes.dispose();
+    }
+  };
+
+  let occupancyObsId = await findRecentObsId();
+  if (!occupancyObsId && allowReservedRpmTrigger) {
+    occupancyObsId = [...this.resolvedAlarmEventIds][0] ?? "";
+  }
+  if (!occupancyObsId && allowReservedRpmTrigger && this.originalRpmConfig) {
+    await this.emulator.replaceConfig(
+      this.config.testRpmId,
+      this.emulator.shortAlarmConfig(this.originalRpmConfig, 3),
+    );
+    try {
+      await this.triggerAlarm("gamma", "multi-node-federation");
+      occupancyObsId = await poll(
+        findRecentObsId,
+        (id) => id.length > 0,
+        {timeoutMs: 30_000, intervalMs: 500, description: "generated occupancy observation on reserved lane"},
+      );
+    } finally {
+      await this.emulator.replaceConfig(
+        this.config.testRpmId,
+        this.emulator.quietConfig(this.originalRpmConfig),
+      ).catch((err) => this.reporter.error("multi-node-federation", "restore-quiet-config", err));
+    }
+  }
+  if (!occupancyObsId) {
+    throw new Error(`No recent occupancy observation available on ${baseUrl} (${laneName}) within 30d window`);
+  }
+
+  const findAdjCsId = async (url: string, matchLane?: string): Promise<string> => {
+    const csRes = await reqCtx.get(url, {headers: {Accept: "application/json"}});
+    try {
+      if (!csRes.ok()) return "";
+      const csJson = await csRes.json() as {
+        items?: Array<{
+          id?: string;
+          inputName?: string;
+          "system@link"?: {uid?: string; title?: string};
+          schema?: unknown;
+        }>;
+      };
+      const adjStreams = (csJson.items ?? []).filter(
+        (cs) => cs.inputName === "adjudicationControl" || /Adjudication/i.test(JSON.stringify(cs.schema ?? "")),
+      );
+      const chosen = (matchLane
+        ? adjStreams.find((cs) =>
+          String(cs["system@link"]?.title ?? cs["system@link"]?.uid ?? "")
+            .toLowerCase()
+            .includes(matchLane.toLowerCase()))
+        : undefined) ?? adjStreams[0];
+      return String(chosen?.id ?? "");
+    } finally {
+      await csRes.dispose();
+    }
+  };
+
+  let adjCsId = await findAdjCsId(
+    `${baseUrl}/sensorhub/api/controlstreams?system=${encodeURIComponent(laneSystemId)}&validTime=latest&limit=200`,
+  );
+  if (!adjCsId) {
+    adjCsId = await findAdjCsId(
+      `${baseUrl}/sensorhub/api/controlstreams?validTime=latest&limit=1000`,
+      preferredLaneName,
+    );
+  }
+  if (!adjCsId) {
+    throw new Error(`No adjudicationControl stream found on ${baseUrl} for lane ${laneName}`);
+  }
+
+  const cmdRes = await reqCtx.post(
+    `${baseUrl}/sensorhub/api/controlstreams/${encodeURIComponent(adjCsId)}/commands`,
+    {
+      headers: {"Content-Type": "application/json", Accept: "application/json"},
+      data: {
+        parameters: {
+          feedback: `Cross-node federation regression ${this.reporter.runId.slice(-12)}`,
+          adjudicationCode: 9,
+          isotopesCount: 0,
+          isotopes: [],
+          secondaryInspectionStatus: "NONE",
+          filePathCount: 0,
+          filePaths: [],
+          occupancyObsId,
+          vehicleId,
+        },
+      },
+    },
+  );
+  try {
+    if (!cmdRes.ok()) {
+      throw new Error(`Adjudication command on ${baseUrl} returned HTTP ${cmdRes.status()}`);
+    }
+    const cmdJson = await cmdRes.json() as {statusCode?: string; "command@id"?: string; id?: string};
+    const cmdId = String(cmdJson["command@id"] ?? cmdJson.id ?? "");
+    if (cmdJson.statusCode === "PENDING" && cmdId) {
+      await poll(
+        async () => {
+          const stRes = await reqCtx.get(
+            `${baseUrl}/sensorhub/api/controlstreams/${encodeURIComponent(adjCsId)}/commands/${encodeURIComponent(cmdId)}/status?format=application%2Fjson`,
+          );
+          try {
+            if (!stRes.ok()) return "";
+            const stJson = await stRes.json() as {items?: Array<{statusCode?: string}>; statusCode?: string};
+            const items = Array.isArray(stJson.items) ? stJson.items : [stJson];
+            return items.map((it) => String(it?.statusCode ?? "")).find((s) => s === "COMPLETED" || s === "ACCEPTED") ?? "";
+          } finally {
+            await stRes.dispose();
+          }
+        },
+        (code) => code === "COMPLETED" || code === "ACCEPTED",
+        {timeoutMs: 30_000, intervalMs: 400, description: `adjudication command ${cmdId} completion`},
+      );
+    }
+  } finally {
+    await cmdRes.dispose();
+  }
+
+  await poll(
+    async () => {
+      const vsRes = await reqCtx.get(
+        `${baseUrl}/sensorhub/buckets/adjudication/vehicle-search?vehicleId=${encodeURIComponent(vehicleId)}&matchMode=equals&limit=20`,
+        {headers: {Accept: "application/json"}},
+      );
+      try {
+        if (!vsRes.ok()) return 0;
+        const vsJson = await vsRes.json() as {passes?: unknown[]};
+        return Array.isArray(vsJson.passes) ? vsJson.passes.length : 0;
+      } finally {
+        await vsRes.dispose();
+      }
+    },
+    (count) => count >= 1,
+    {timeoutMs: 30_000, intervalMs: 500, description: `vehicle-search indexing of ${vehicleId} on ${baseUrl}`},
+  );
+
+  return {laneName, occupancyObsId};
+}
+
+
+
+export async function multiNodeFederation(this: ScenarioRunnerHost): Promise<void> {
+  const capabilityMeta: CheckMetadata = {
+    scenario: "multi-node-federation",
+    category: "federation",
+    action: "authenticate federated peer portal and mint short-lived Federation Service Token",
+    target: this.config.oscarFederatedPeerBaseUrl ?? "OSCAR_FEDERATED_PEER_BASE_URL",
+    expected: "peer portal authenticates session, resolves authoritative node identity, and mints a revocable oscar_fed_ token",
+  };
+
+  if (this.config.federationWorkflow === "disabled") {
+    this.skip(capabilityMeta, "FEDERATION_WORKFLOW=disabled");
+    return;
+  }
+  const peerBaseUrl = this.config.oscarFederatedPeerBaseUrl;
+  if (!peerBaseUrl) {
+    if (this.config.federationWorkflow === "auto") {
+      this.skip(capabilityMeta, "OSCAR_FEDERATED_PEER_BASE_URL is not configured (auto)");
+    } else {
+      this.reporter.outcome(
+        capabilityMeta.scenario,
+        capabilityMeta.category,
+        capabilityMeta.action,
+        capabilityMeta.target,
+        capabilityMeta.expected,
+        "OSCAR_FEDERATED_PEER_BASE_URL is missing",
+        "incorrect",
+        0,
+      );
+    }
+    return;
+  }
+
+  const parsedPeerUrl = new URL(peerBaseUrl);
+  const peerHost = parsedPeerUrl.hostname;
+  const peerPort = parsedPeerUrl.port || "443";
+  const peerOrigin = parsedPeerUrl.origin;
+  const peerUsername = this.config.oscarFederatedPeerUsername ?? this.config.oscarUsername;
+  const peerPassword = this.config.oscarFederatedPeerPassword ?? this.config.oscarPassword;
+  const tokenLabel = `Regression Cross-Node Fed ${this.reporter.runId}`.slice(0, 76);
+
+  const peerContext = await playwrightRequest.newContext({
+    baseURL: peerBaseUrl,
+    ignoreHTTPSErrors: true,
+    httpCredentials: {
+      username: peerUsername,
+      password: peerPassword,
+    },
+  });
+  const page = await this.browser.oscarPage();
+  let createdTokenId = "";
+  let mintedRawToken = "";
+  let localNodeName = "Local Node";
+  let expectedPeerNodeName = peerHost;
+
+  const removePeerNodeFromViewer = async (targetPage: Page): Promise<void> => {
+    await this.goto(targetPage, "/servers");
+    await targetPage.getByRole("heading", {name: "Nodes", exact: true})
+      .waitFor({timeout: this.config.uiTimeoutMs})
+      .catch(() => undefined);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const peerItem = targetPage.locator("li").filter({hasText: `${peerHost}:${peerPort}`}).first();
+      if ((await peerItem.count()) === 0) break;
+      const delBtn = peerItem.getByRole("button", {name: /^Delete$/i}).first();
+      if (!(await delBtn.isVisible().catch(() => false))) break;
+      await delBtn.click();
+      await sleep(250);
+    }
+
+    await targetPage.evaluate((hostToPurge) => {
+      const rawNodes = window.localStorage.getItem("osh_nodes");
+      if (rawNodes) {
+        try {
+          const parsed = JSON.parse(rawNodes);
+          if (Array.isArray(parsed)) {
+            const filtered = parsed.filter(
+              (n: {address?: unknown; isDefaultNode?: unknown}) =>
+                n?.isDefaultNode === true || String(n?.address ?? "") !== hostToPurge,
+            );
+            window.localStorage.setItem("osh_nodes", JSON.stringify(filtered));
+          }
+        } catch {
+          // Ignore malformed storage
+        }
+      }
+      const rawCfg = window.localStorage.getItem("osh_config_node");
+      if (rawCfg && rawCfg.includes(hostToPurge)) {
+        window.localStorage.removeItem("osh_config_node");
+      }
+      const rawPersistNodes = window.localStorage.getItem("persist:nodes");
+      if (rawPersistNodes && rawPersistNodes.includes(hostToPurge)) {
+        window.localStorage.removeItem("persist:nodes");
+      }
+    }, peerHost);
+
+    await this.goto(targetPage, "/servers");
+    await targetPage.getByRole("heading", {name: "Nodes", exact: true})
+      .waitFor({timeout: this.config.uiTimeoutMs})
+      .catch(() => undefined);
+  };
+
+  const revokePeerToken = async (): Promise<void> => {
+    if (!createdTokenId) return;
+    const tokenToRevoke = createdTokenId;
+    createdTokenId = "";
+    const deleteUrl = `${peerBaseUrl}/sensorhub/session/admin/federation-tokens/${encodeURIComponent(tokenToRevoke)}`;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const delRes = await peerContext.delete(deleteUrl, {
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Origin: peerBaseUrl,
+            "X-Requested-With": "XMLHttpRequest",
+          },
+          data: {},
+          timeout: 60_000,
+        });
+        const delStatus = delRes.status();
+        await delRes.dispose();
+        if (delStatus >= 200 && delStatus < 300 || delStatus === 404) {
+          return;
+        }
+        throw new Error(`Peer token DELETE returned HTTP ${delStatus}`);
+      } catch (err) {
+        if (attempt === 2) throw err;
+      }
+    }
+  };
+
+  this.pendingFederationCleanup = async () => {
+    let cleanupPage: Page | undefined;
+    try {
+      cleanupPage = await this.browser.oscarPage();
+      await removePeerNodeFromViewer(cleanupPage);
+    } finally {
+      await cleanupPage?.close().catch(() => undefined);
+      await revokePeerToken().catch(() => undefined);
+      await peerContext.dispose().catch(() => undefined);
+    }
+  };
+
+  let revokedTokenIdForAudit = "";
+
+  try {
+    try {
+      const tokenReady = await this.check(capabilityMeta, async () => {
+        const loginRes = await peerContext.post(`${peerBaseUrl}/login`, {
+          form: {username: peerUsername, password: peerPassword},
+          maxRedirects: 0,
+        });
+        await loginRes.dispose();
+
+        let sessionRes = await peerContext.get(`${peerBaseUrl}/sensorhub/session`, {
+          headers: {Accept: "application/json"},
+        });
+        if (sessionRes.status() === 404) {
+          await sessionRes.dispose();
+          sessionRes = await peerContext.get(`${peerBaseUrl}/session`, {
+            headers: {Accept: "application/json"},
+          });
+        }
+        let sessionUser = "";
+        const sessionStatus = sessionRes.status();
+        try {
+          if (sessionRes.ok()) {
+            const sessionJson = await sessionRes.json() as {username?: string};
+            sessionUser = String(sessionJson.username ?? "");
+          }
+        } finally {
+          await sessionRes.dispose();
+        }
+
+        const [localDiscovered, peerDiscovered] = await Promise.all([
+          this.resolvePortalServerNodeName(page.context().request, this.config.oscarBaseUrl),
+          this.resolvePortalServerNodeName(peerContext, peerBaseUrl),
+        ]);
+        if (localDiscovered) {
+          localNodeName = localDiscovered;
+        }
+        if (peerDiscovered) {
+          expectedPeerNodeName = peerDiscovered;
+        }
+
+        await this.ensurePortalNationalStatisticsObservation(peerContext, peerBaseUrl);
+
+        const createRes = await peerContext.post(
+          `${peerBaseUrl}/sensorhub/session/admin/federation-tokens`,
+          {
+            headers: {"Content-Type": "application/json", Accept: "application/json"},
+            data: {label: tokenLabel, role: "operator", expiresInDays: 1},
+          },
+        );
+        const createStatus = createRes.status();
+        try {
+          if (createRes.ok()) {
+            const payload = await createRes.json() as {token?: string; record?: {id?: string}};
+            createdTokenId = String(payload?.record?.id ?? "");
+            revokedTokenIdForAudit = createdTokenId;
+            mintedRawToken = String(payload?.token ?? "");
+          }
+        } finally {
+          await createRes.dispose();
+        }
+
+        const passed = sessionStatus === 200 &&
+          sessionUser.toLowerCase() === peerUsername.toLowerCase() &&
+          (createStatus === 200 || createStatus === 201) &&
+          createdTokenId.length > 0 &&
+          mintedRawToken.startsWith("oscar_fed_");
+        return {
+          passed,
+          value: passed,
+          observed: `peerSessionHttp=${sessionStatus}; peerUser=${sessionUser}; peerNode=${expectedPeerNodeName}; ` +
+            `tokenCreateHttp=${createStatus}; tokenId=${createdTokenId || "none"}`,
+        };
+      });
+      if (!tokenReady) return;
+
+      const peerConnected = await this.check({
+        scenario: "multi-node-federation",
+        category: "federation",
+        action: "connect federated peer node on /servers?auth=bearer via Bearer Federation Token",
+        target: `${peerHost}:${peerPort}`,
+        expected: "Add Server form submits over HTTPS with Bearer token, peer ConSys API responds HTTP 200, and peer node renders with Federation Token badge",
+      }, async () => {
+        await this.goto(page, "/servers?auth=bearer");
+        await page.getByRole("heading", {name: "Nodes", exact: true}).waitFor({timeout: this.config.uiTimeoutMs});
+        await page.getByRole("heading", {name: "Add a New Server", exact: true}).waitFor({timeout: this.config.uiTimeoutMs});
+
+        const storedPrimaryName = await page.evaluate(() => {
+          try {
+            const parsed = JSON.parse(window.localStorage.getItem("osh_nodes") || "[]");
+            if (Array.isArray(parsed) && parsed[0]?.name) {
+              return String(parsed[0].name).trim();
+            }
+          } catch {
+            // Ignore
+          }
+          return "";
+        });
+        if (storedPrimaryName) {
+          localNodeName = storedPrimaryName;
+        }
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const staleItem = page.locator("li").filter({hasText: `${peerHost}:${peerPort}`}).first();
+          if ((await staleItem.count()) === 0) break;
+          const delBtn = staleItem.getByRole("button", {name: /^Delete$/i}).first();
+          if (!(await delBtn.isVisible().catch(() => false))) break;
+          await delBtn.click();
+          await sleep(250);
+        }
+
+        let customPeerName = "";
+        if (expectedPeerNodeName === localNodeName) {
+          customPeerName = `${expectedPeerNodeName} (${peerHost})`;
+          expectedPeerNodeName = customPeerName;
+        }
+
+        const tokenInput = page.getByTestId("node-federation-token-input");
+        await tokenInput.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+
+        if (customPeerName) {
+          await page.getByLabel(/^Name$/i).first().fill(customPeerName);
+        }
+        await page.getByLabel(/^Address$/i).first().fill(peerHost);
+        await page.getByLabel(/^Port$/i).first().fill(peerPort);
+        const httpsNoticeVisible = await page.getByTestId("https-enforcement-notice").first().isVisible().catch(() => false);
+        if (!httpsNoticeVisible) {
+          const secureCheckbox = page.getByLabel(/Use a secure connection/i).first();
+          if (!(await secureCheckbox.isChecked())) {
+            await secureCheckbox.check();
+          }
+        }
+        await tokenInput.fill(mintedRawToken);
+
+        let peerApiBearer200 = false;
+        let peerDatastreams200 = false;
+        const onPeerRes = (res: Response) => {
+          try {
+            const parsed = new URL(res.url());
+            if (parsed.origin !== peerOrigin) return;
+            const authHdr = res.request().headers()["authorization"] ?? "";
+            if (res.status() === 200 && /^Bearer\s+oscar_fed_/i.test(authHdr)) {
+              if (/\/sensorhub\/api\/?$/.test(parsed.pathname) || /\/sensorhub\/api\/systems/.test(parsed.pathname)) {
+                peerApiBearer200 = true;
+              }
+              if (/\/sensorhub\/api\/datastreams/.test(parsed.pathname)) {
+                peerDatastreams200 = true;
+              }
+            }
+          } catch {
+            // Ignore malformed URLs
+          }
+        };
+        page.on("response", onPeerRes);
+        try {
+          await page.getByRole("button", {name: /^Add Node$/i}).click();
+          const cardState = await poll(
+            async () => {
+              const item = page.locator("li").filter({hasText: `${peerHost}:${peerPort}`}).first();
+              const count = await item.count();
+              const text = count > 0 ? await item.innerText().catch(() => "") : "";
+              return {
+                visible: count > 0,
+                hasFederationBadge: /Federation Token/i.test(text),
+                hasExpectedName: text.includes(expectedPeerNodeName),
+                text: text.replace(/\s+/g, " ").trim(),
+              };
+            },
+            (state) => state.visible && state.hasFederationBadge && state.hasExpectedName,
+            {timeoutMs: this.config.eventTimeoutMs, intervalMs: 300, description: "federated peer card on /servers"},
+          );
+
+          await poll(
+            async () => peerDatastreams200,
+            (ready) => ready,
+            {timeoutMs: 25_000, intervalMs: 300, description: "initial federated peer datastream discovery"},
+          ).catch(() => false);
+
+          const passed = peerApiBearer200 && cardState.visible && cardState.hasFederationBadge && cardState.hasExpectedName;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "multi-node-servers-connect-failed");
+          return {
+            passed,
+            value: passed,
+            observed: `peerApiBearer200=${peerApiBearer200}; peerDatastreams200=${peerDatastreams200}; ` +
+              `localNode=${localNodeName}; peerNode=${expectedPeerNodeName}; card="${cardState.text}"`,
+            evidence,
+          };
+        } finally {
+          page.off("response", onPeerRes);
+        }
+      });
+      if (!peerConnected) return;
+
+      await this.check({
+        scenario: "multi-node-federation",
+        category: "national",
+        action: "render unified multi-node statistics on /national-view",
+        target: "/national-view",
+        expected: "both the local primary site row and the federated peer site row render in .MuiDataGrid-row with valid numeric statistics and Bearer token preserved across SPA navigation",
+      }, async () => {
+        let peerNationalBearerVerified = false;
+        const onNationalPeerRes = (res: Response) => {
+          try {
+            const parsed = new URL(res.url());
+            if (parsed.origin !== peerOrigin) return;
+            const checkHdr = (hdrs: Record<string, string>) => {
+              const authHdr = hdrs["authorization"] ?? hdrs["Authorization"] ?? "";
+              if (/^Bearer\s+oscar_fed_/i.test(authHdr) && res.status() === 200) {
+                peerNationalBearerVerified = true;
+              }
+            };
+            checkHdr(res.request().headers());
+            if (!peerNationalBearerVerified) {
+              void res.request().allHeaders().then(checkHdr).catch(() => undefined);
+            }
+          } catch {
+            // Ignore malformed URLs
+          }
+        };
+        page.on("response", onNationalPeerRes);
+        try {
+          await this.clickSpaNavItem(page, "nav-item-national", "/national-view");
+          await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.uiTimeoutMs});
+
+          const readSiteRowStats = async (siteName: string) => {
+            const row = page.locator(".MuiDataGrid-row").filter({
+              has: page.locator('[data-field="site"]', {hasText: siteName}),
+            }).first();
+            if ((await row.count()) === 0) return null;
+            const values = {} as Record<NationalStatisticsField, string>;
+            for (const field of NATIONAL_STATISTICS_FIELDS) {
+              values[field] = await row.locator(`[data-field="${field}"]`).innerText();
+            }
+            return parseRenderedNationalStatistics(values);
+          };
+
+          const rendered = await poll(
+            async () => {
+              const rowCount = await page.locator(".MuiDataGrid-row").count();
+              let localStats = null;
+              let peerStats = null;
+              try {
+                localStats = await readSiteRowStats(localNodeName);
+              } catch {
+                localStats = null;
+              }
+              try {
+                peerStats = await readSiteRowStats(expectedPeerNodeName);
+              } catch {
+                peerStats = null;
+              }
+              return {rowCount, localStats, peerStats, peerBearer: peerNationalBearerVerified};
+            },
+            (candidate) => candidate.rowCount >= 2 && candidate.localStats !== null && candidate.peerStats !== null && candidate.peerBearer,
+            {
+              timeoutMs: this.config.eventTimeoutMs,
+              intervalMs: 400,
+              description: `both ${localNodeName} and ${expectedPeerNodeName} rows on /national-view with Bearer auth`,
+            },
+          );
+
+          const passed = rendered.rowCount >= 2 && rendered.localStats !== null && rendered.peerStats !== null && rendered.peerBearer;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "multi-node-national-view-failed");
+          return {
+            passed,
+            observed: `rows=${rendered.rowCount}; peerBearer=${rendered.peerBearer}; local(${localNodeName})=${JSON.stringify(rendered.localStats)}; ` +
+              `peer(${expectedPeerNodeName})=${JSON.stringify(rendered.peerStats)}`,
+            evidence,
+          };
+        } finally {
+          page.off("response", onNationalPeerRes);
+        }
+      });
+
+      await this.check({
+        scenario: "multi-node-federation",
+        category: "vehicle-search",
+        action: "correlate cross-node vehicle passes on /event-log and compare both portals in VehiclePassComparisonDialog",
+        target: "/event-log and VehiclePassComparisonDialog",
+        expected: "cross-origin Bearer GET to peer /sensorhub/buckets/adjudication/vehicle-search returns HTTP 200, summary shows >=2 passes across >=2 sites, and VehiclePassComparisonDialog renders passes from both nodes",
+      }, async () => {
+        const recentStartIso = new Date(Date.now() - 24 * 60 * 60 * 1_000).toISOString();
+        const windowStartIso = new Date(Date.now() - 29 * 24 * 60 * 60 * 1_000).toISOString();
+        const isoContainerPattern = /^[A-Z]{3}[UJZR]\d{7}$/;
+        const collectVehicles = async (
+          reqCtx: APIRequestContext,
+          baseUrl: string,
+        ): Promise<Map<string, string>> => {
+          const map = new Map<string, string>();
+          for (const startIso of [windowStartIso, recentStartIso]) {
+            let res = await reqCtx.get(
+              `${baseUrl}/sensorhub/buckets/adjudication/vehicle-search?matchMode=isNotEmpty&limit=50&startTime=${encodeURIComponent(startIso)}`,
+              {headers: {Accept: "application/json"}, timeout: 90_000},
+            );
+            if (res.status() >= 500 && res.status() < 600) {
+              await res.dispose();
+              await new Promise((r) => setTimeout(r, 600));
+              res = await reqCtx.get(
+                `${baseUrl}/sensorhub/buckets/adjudication/vehicle-search?matchMode=isNotEmpty&limit=50&startTime=${encodeURIComponent(startIso)}`,
+                {headers: {Accept: "application/json"}, timeout: 90_000},
+              );
+            }
+            try {
+              if (res.ok()) {
+                const json = await res.json() as {
+                  passes?: Array<{normalizedVehicleId?: unknown; vehicleId?: unknown}>;
+                };
+                for (const p of json.passes ?? []) {
+                  const raw = String(p.vehicleId ?? p.normalizedVehicleId ?? "").trim();
+                  const norm = String(p.normalizedVehicleId ?? raw)
+                    .trim()
+                    .toUpperCase()
+                    .replace(/[^A-Z0-9]/g, "");
+                  if (norm.length >= 4 && !map.has(norm)) {
+                    map.set(norm, raw || norm);
+                  }
+                }
+              }
+            } finally {
+              await res.dispose();
+            }
+            if (map.size > 0) break;
+          }
+          return map;
+        };
+
+        const [peerVehicles, localVehicles] = await Promise.all([
+          collectVehicles(peerContext, peerBaseUrl),
+          collectVehicles(page.context().request, this.config.oscarBaseUrl),
+        ]);
+
+        let targetNorm = "";
+        let targetVehicleId = "";
+        let correlationSeedSource = "existing-both-portals";
+
+        const sharedIso = [...peerVehicles.keys()].find(
+          (norm) => isoContainerPattern.test(norm) && localVehicles.has(norm),
+        );
+        const sharedSevenChar = [...peerVehicles.keys()].find(
+          (norm) => norm.length >= 7 && localVehicles.has(norm),
+        );
+        if (sharedIso ?? sharedSevenChar) {
+          targetNorm = (sharedIso ?? sharedSevenChar)!;
+          targetVehicleId = targetNorm;
+        }
+
+        if (!targetNorm) {
+          const preferredPeer = [...peerVehicles.keys()].find((norm) => /^[A-Z]{3}[UJZR]\d{7}$/.test(norm))
+            ?? [...peerVehicles.keys()].find((norm) => norm.length >= 7);
+          if (preferredPeer) {
+            targetNorm = preferredPeer;
+            targetVehicleId = preferredPeer;
+            if (!localVehicles.has(targetNorm)) {
+              await this.adjudicateRecentOccupancyViaApi({
+                reqCtx: page.context().request,
+                baseUrl: this.config.oscarBaseUrl,
+                vehicleId: targetVehicleId,
+                preferredLaneName: this.config.testLaneLabel,
+                allowReservedRpmTrigger: true,
+                windowStartIso,
+              });
+            }
+            correlationSeedSource = `reused-peer-vehicle-adjudicated-${this.config.testLaneLabel}`;
+          } else {
+            const preferredLocalIso = [...localVehicles.keys()].find((norm) => /^[A-Z]{3}[UJZR]\d{7}$/.test(norm))
+              ?? [...localVehicles.keys()].find((norm) => norm.length >= 7);
+            targetNorm = preferredLocalIso ?? "EGHU3972694";
+            targetVehicleId = targetNorm;
+            await this.adjudicateRecentOccupancyViaApi({
+              reqCtx: peerContext,
+              baseUrl: peerBaseUrl,
+              vehicleId: targetVehicleId,
+              windowStartIso,
+            });
+            if (!localVehicles.has(targetNorm)) {
+              await this.adjudicateRecentOccupancyViaApi({
+                reqCtx: page.context().request,
+                baseUrl: this.config.oscarBaseUrl,
+                vehicleId: targetVehicleId,
+                preferredLaneName: this.config.testLaneLabel,
+                allowReservedRpmTrigger: true,
+                windowStartIso,
+              });
+            }
+            correlationSeedSource = "seeded-peer-and-local";
+          }
+        }
+
+        let peerVehicleSearchHttp200 = false;
+        let peerVehicleSearchBearerVerified = false;
+        const peerSearchStatuses: number[] = [];
+        const onVehicleSearchRes = (res: Response) => {
+          try {
+            const parsed = new URL(res.url());
+            if (parsed.origin !== peerOrigin) return;
+            if (res.request().method() !== "GET") return;
+            if (!parsed.pathname.endsWith("/sensorhub/buckets/adjudication/vehicle-search")) return;
+            const status = res.status();
+            peerSearchStatuses.push(status);
+            const checkAuthHeader = (hdrs: Record<string, string>) => {
+              const authHdr = hdrs["authorization"] ?? hdrs["Authorization"] ?? "";
+              if (/^Bearer\s+oscar_fed_/i.test(authHdr)) {
+                peerVehicleSearchBearerVerified = true;
+                if (status === 200) {
+                  peerVehicleSearchHttp200 = true;
+                }
+              }
+            };
+            checkAuthHeader(res.request().headers());
+            if (!peerVehicleSearchBearerVerified) {
+              void res.request().allHeaders().then(checkAuthHeader).catch(() => undefined);
+            }
+          } catch {
+            // Ignore malformed URLs
+          }
+        };
+
+        page.on("response", onVehicleSearchRes);
+        try {
+          await this.clickSpaNavItem(page, "nav-item-events", "/event-log");
+          await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.uiTimeoutMs});
+
+          const searchInput = page.getByTestId("vehicle-id-search-input");
+          await searchInput.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          await searchInput.fill(targetVehicleId);
+          await page.getByTestId("vehicle-id-search-submit").click();
+
+          const summaryObs = await poll(
+            async () => {
+              const compareBtn = page.getByTestId("vehicle-search-compare-btn").first();
+              const compareVisible = await compareBtn.isVisible().catch(() => false);
+              const compareText = compareVisible ? (await compareBtn.innerText().catch(() => "")).trim() : "";
+              const chip = page.getByTestId("vehicle-search-summary-chip").first();
+              const chipVisible = await chip.isVisible().catch(() => false);
+              const chipText = chipVisible ? (await chip.innerText().catch(() => "")).trim() : "";
+              const statusTexts = await page.locator('[role="status"]').allInnerTexts().catch(() => []);
+              const combinedStatus = [chipText, ...statusTexts].filter(Boolean).join(" | ").replace(/\s+/g, " ").trim();
+              const countMatch = /\((\d+)\)/.exec(compareText);
+              const passCount = countMatch?.[1] ? Number(countMatch[1]) : 0;
+              const multiSiteMentioned = /\b([2-9]|\d{2,})\s+(?:node\(s\)|nodes?|sites?)\b/i.test(combinedStatus);
+              return {
+                compareVisible,
+                compareText,
+                chipText,
+                combinedStatus,
+                passCount,
+                multiSiteMentioned,
+                peerHttp200: peerVehicleSearchHttp200,
+                peerBearer: peerVehicleSearchBearerVerified,
+              };
+            },
+            (obs) => obs.compareVisible && obs.passCount >= 2 && obs.multiSiteMentioned && obs.peerHttp200 && obs.peerBearer,
+            {timeoutMs: 90_000, intervalMs: 300, description: "cross-node Vehicle Search summary and Bearer GET 200"},
+          );
+
+          await page.getByTestId("vehicle-search-compare-btn").first().click();
+          const dialog = page.getByTestId("vehicle-pass-comparison-dialog");
+          await dialog.waitFor({state: "visible", timeout: 15_000});
+          await dialog.getByTestId("vehicle-pass-table-region").waitFor({state: "visible", timeout: 15_000});
+
+          const dialogObs = await poll(
+            async () => {
+              const rows = dialog.locator('[data-testid^="vehicle-pass-row-"]');
+              const rowCount = await rows.count();
+              const rowTexts = await rows.allInnerTexts().catch(() => []);
+              const hasLocalNodePass = rowTexts.some((txt) => txt.includes(localNodeName));
+              const hasPeerNodePass = rowTexts.some((txt) => txt.includes(expectedPeerNodeName));
+              const hasFederatedBadge = rowTexts.some((txt) => /Federated/i.test(txt));
+              return {rowCount, hasLocalNodePass, hasPeerNodePass, hasFederatedBadge};
+            },
+            (obs) => obs.rowCount >= 2 && obs.hasLocalNodePass && obs.hasPeerNodePass && obs.hasFederatedBadge,
+            {timeoutMs: 20_000, intervalMs: 300, description: "VehiclePassComparisonDialog rows from both nodes"},
+          );
+
+          await dialog.getByRole("button", {name: /^close$/i}).last().click();
+          await dialog.waitFor({state: "hidden", timeout: 10_000});
+          await page.getByTestId("vehicle-id-search-clear").click();
+
+          const passed = summaryObs.peerHttp200 &&
+            summaryObs.peerBearer &&
+            summaryObs.passCount >= 2 &&
+            summaryObs.multiSiteMentioned &&
+            dialogObs.rowCount >= 2 &&
+            dialogObs.hasLocalNodePass &&
+            dialogObs.hasPeerNodePass &&
+            dialogObs.hasFederatedBadge;
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, "multi-node-vehicle-comparison-failed");
+          return {
+            passed,
+            observed: `vehicleId=${targetVehicleId} (${correlationSeedSource}); peerSearchStatuses=${JSON.stringify(peerSearchStatuses)}; ` +
+              `bearerVerified=${summaryObs.peerBearer}; compare="${summaryObs.compareText}"; ` +
+              `dialogRows=${dialogObs.rowCount}; localPass=${dialogObs.hasLocalNodePass}; peerPass=${dialogObs.hasPeerNodePass}; federatedBadge=${dialogObs.hasFederatedBadge}`,
+            evidence,
+          };
+        } finally {
+          page.off("response", onVehicleSearchRes);
+        }
+      });
+    } finally {
+      await removePeerNodeFromViewer(page).catch((err) =>
+        this.reporter.error("multi-node-federation", "remove-peer-node", err));
+      await revokePeerToken().catch((err) =>
+        this.reporter.error("multi-node-federation", "revoke-peer-token", err));
+    }
+
+    await this.check({
+      scenario: "multi-node-federation",
+      category: "teardown",
+      action: "verify zero federated node or service-token residue after teardown",
+      target: `${this.config.targetHost} and ${peerHost}`,
+      expected: "primary Viewer /servers and localStorage contain zero peer host entries, and peer /sensorhub/session/admin/overview excludes the revoked Federation Service Token",
+    }, async () => {
+      const storageState = await page.evaluate((hostToCheck) => {
+        const keys = ["osh_nodes", "osh_config_node", "persist:nodes", "persist:root"];
+        const leakedKeys = keys.filter((k) => (window.localStorage.getItem(k) ?? "").includes(hostToCheck));
+        let nodeCount = 0;
+        try {
+          const parsed = JSON.parse(window.localStorage.getItem("osh_nodes") || "[]");
+          if (Array.isArray(parsed)) nodeCount = parsed.length;
+        } catch {
+          nodeCount = -1;
+        }
+        return {leakedKeys, nodeCount};
+      }, peerHost);
+      const peerCardRemaining = await page.locator("li").filter({hasText: `${peerHost}:${peerPort}`}).count();
+
+      const ovRes = await peerContext.get(`${peerBaseUrl}/sensorhub/session/admin/overview`, {
+        headers: {Accept: "application/json"},
+      });
+      const ovStatus = ovRes.status();
+      let tokenAbsentOnPeer = false;
+      try {
+        if (ovRes.ok()) {
+          const ovJson = await ovRes.json() as {
+            federationTokens?: Array<{id?: string; label?: string}>;
+          };
+          tokenAbsentOnPeer = !(ovJson.federationTokens ?? []).some(
+            (tok) =>
+              (revokedTokenIdForAudit && tok.id === revokedTokenIdForAudit) ||
+              tok.label === tokenLabel,
+          );
+        }
+      } finally {
+        await ovRes.dispose();
+      }
+
+      const passed = peerCardRemaining === 0 &&
+        storageState.leakedKeys.length === 0 &&
+        storageState.nodeCount === 1 &&
+        ovStatus === 200 &&
+        tokenAbsentOnPeer;
+      const evidence = passed ? "" : await this.screenshotOnFailure(page, "multi-node-federation-teardown-failed");
+      return {
+        passed,
+        observed: `peerCardRemaining=${peerCardRemaining}; leakedStorageKeys=${JSON.stringify(storageState.leakedKeys)}; ` +
+          `oshNodesCount=${storageState.nodeCount}; peerOverviewHttp=${ovStatus}; tokenAbsentOnPeer=${tokenAbsentOnPeer}`,
+        evidence,
+      };
+    });
+  } finally {
+    this.pendingFederationCleanup = undefined;
+    await page.close().catch(() => undefined);
+    await peerContext.dispose().catch(() => undefined);
+  }
+}

@@ -1,15 +1,39 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {resolve} from "node:path";
+import {join, resolve} from "node:path";
 import test from "node:test";
 
 const probePath = resolve("scripts/oscar-storage-regression-probe.sh");
 const probe = readFileSync(probePath, "utf8");
-const scenarios = readFileSync(resolve("src/scenarios.ts"), "utf8");
+const scenarios = [
+  readFileSync(resolve("src/scenarios.ts"), "utf8"),
+  ...readdirSync(resolve("src/scenarios"))
+    .filter((f) => f.endsWith(".ts"))
+    .sort()
+    .map((f) => readFileSync(join(resolve("src/scenarios"), f), "utf8")),
+].join("\n");
 const storageClient = readFileSync(resolve("src/storage-probe.ts"), "utf8");
+
+function scenarioBlock(name: string): string {
+  const patterns = [
+    new RegExp(`^export (?:async )?function ${name}\\b`, "m"),
+    new RegExp(`^  (?:async )?${name}\\(`, "m"),
+  ];
+  for (const re of patterns) {
+    const m = re.exec(scenarios);
+    if (m) {
+      const start = m.index;
+      const rest = scenarios.slice(start + m[0].length);
+      const next = /\n(?:export (?:async )?function |  (?:async )?[a-zA-Z0-9_]+\()/m.exec(rest);
+      return next ? scenarios.slice(start, start + m[0].length + next.index) : scenarios.slice(start);
+    }
+  }
+  return "";
+}
+
 
 function embeddedComposeShell(functionName: string, argumentZero: string): string {
   const functionStart = probe.indexOf(`${functionName}() {`);
@@ -237,10 +261,21 @@ test("alarm-media probe scopes a no-replace baseline and removes every temporary
 });
 
 test("generated alarm-media scenario binds public observations, MP4 metadata, manifests, and ledgers", () => {
-  const start = scenarios.indexOf("private async configuredAlarmCameraUids");
-  const end = scenarios.indexOf("private storageUnavailable", start);
-  const block = scenarios.slice(start, end);
-  assert.ok(start > 0 && end > start, "missing generated alarm-media scenario coverage");
+  const block = [
+    scenarioBlock("configuredAlarmCameraUids"),
+    scenarioBlock("configuredAlarmLaneUid"),
+    scenarioBlock("ensureAlarmMediaBaseline"),
+    scenarioBlock("resolveAlarmEventUuid"),
+    scenarioBlock("browserMp4Metadata"),
+    scenarioBlock("captureAlarmMedia"),
+    scenarioBlock("triggerAlarm"),
+    scenarioBlock("findAlarmRow"),
+    scenarioBlock("alarms"),
+    scenarioBlock("eventUuidWorkflow"),
+    scenarioBlock("adjudicationAndAlarmTransfer"),
+    scenarioBlock("verifyGeneratedAlarmRetention"),
+  ].join("\n");
+  assert.ok(block.length > 0, "missing generated alarm-media scenario coverage");
   for (const required of [
     "/sensorhub/api/observations/",
     "/sensorhub/api/systems?searchMembers=true",
@@ -260,8 +295,7 @@ test("generated alarm-media scenario binds public observations, MP4 metadata, ma
     "alarm-media-forensics",
     "alarmMediaForensicsPassed",
   ]) assert.ok(block.includes(required), `missing generated alarm-media assertion: ${required}`);
-  const metadataBlock = block.slice(block.indexOf("private async browserMp4Metadata"),
-    block.indexOf("private async captureAlarmMedia"));
+  const metadataBlock = scenarioBlock("browserMp4Metadata");
   assert.doesNotMatch(metadataBlock, /const finish\s*=/,
     "browser-evaluated callbacks must not capture the tsx __name helper");
   assert.match(block, /Buffer\.from\(item\.association\.eventId, "utf8"\)\.toString\("base64url"\)/);
@@ -543,9 +577,7 @@ test("archive health aggregates generations independently from archive objects",
 });
 
 test("storage gates require the shipped Parquet-primary policy and fresh index catalog", () => {
-  const storageStart = scenarios.indexOf("private async storageHealth");
-  const storageEnd = scenarios.indexOf("private async storageRestoreDrill", storageStart);
-  const block = scenarios.slice(storageStart, storageEnd);
+  const block = `${scenarioBlock("storageHealth")}\n${scenarioBlock("storageLifecycle")}`;
   for (const required of [
     'storageMode: "PARQUET_PRIMARY"',
     "parquetPrimaryArchiveDelayMinutes: 5",
@@ -573,9 +605,7 @@ test("storage gates require the shipped Parquet-primary policy and fresh index c
 });
 
 test("adjudication scenario exercises re-adjudication of already-adjudicated alarms and adjudication of old alarms", () => {
-  const adjStart = scenarios.indexOf("private async adjudicationAndAlarmTransfer");
-  const adjEnd = scenarios.indexOf("private async emlAutoAdjudication", adjStart);
-  const block = scenarios.slice(adjStart, adjEnd);
+  const block = scenarioBlock("adjudicationAndAlarmTransfer");
   for (const required of [
     'action: "re-adjudicate already-adjudicated alarm"',
     'action: "filter re-adjudicated alarm by updated Adjudication Code on Event Log"',
@@ -836,10 +866,8 @@ test("camera recording log probe uses one exact guarded window and count-only ou
 });
 
 test("alarm scenario queues back-to-back short occupancies before Viewer resolution", () => {
-  const start = scenarios.indexOf("  private async alarms()");
-  const end = scenarios.indexOf("  private async exportSelectedAlarm", start);
-  const block = scenarios.slice(start, end);
-  assert.ok(start >= 0 && end > start, "alarm scenario is missing");
+  const block = scenarioBlock("alarms");
+  assert.ok(block.length > 0, "alarm scenario is missing");
   assert.match(block, /shortAlarmConfig\(this\.originalRpmConfig\)/);
   const triggers = block.indexOf("for (const type of");
   const resolutions = block.indexOf("for (const {type, trigger} of generated)");
@@ -1193,11 +1221,11 @@ test("retained-media scenario browser-decodes every assessed frame", () => {
 });
 
 test("storage lifecycle refuses mutation when exact release/profile preflight fails", () => {
-  const start = scenarios.indexOf("private async storageLifecycle");
-  const stageSelect = scenarios.indexOf('"stage-lifecycle-select"', start);
-  const refusal = scenarios.indexOf("Storage lifecycle mutation refused", start);
-  assert.ok(start > 0 && refusal > start && stageSelect > refusal);
-  const block = scenarios.slice(start, stageSelect);
+  const lifecycleText = scenarioBlock("storageLifecycle");
+  const stageSelect = lifecycleText.indexOf('"stage-lifecycle-select"');
+  const refusal = lifecycleText.indexOf("Storage lifecycle mutation refused");
+  assert.ok(lifecycleText.length > 0 && refusal > 0 && stageSelect > refusal);
+  const block = lifecycleText.slice(0, stageSelect);
   assert.match(block, /if \(!profileAccepted\)/);
   assert.match(block, /media\.enabled === REGRESSION_MEDIA_RETENTION\.enabled/);
   assert.match(block, /media\.timeToRetentionDays === REGRESSION_MEDIA_RETENTION\.timeToRetentionDays/);
@@ -1217,9 +1245,7 @@ test("storage lifecycle refuses mutation when exact release/profile preflight fa
 });
 
 test("lifecycle-only required storage refuses zero-media certification before lane mutation", () => {
-  const start = scenarios.indexOf("private async storageLifecycle");
-  const end = scenarios.indexOf("private async storageRestoreDrill", start);
-  const block = scenarios.slice(start, end);
+  const block = scenarioBlock("storageLifecycle");
   const refusal = block.indexOf(
     "Storage lifecycle mutation refused without generated or explicitly configured retained-media proof",
   );
@@ -1231,9 +1257,7 @@ test("lifecycle-only required storage refuses zero-media certification before la
 });
 
 test("Parquet-primary lifecycle observes natural stage retirement without fixture DML", () => {
-  const start = scenarios.indexOf("private async storageLifecycle");
-  const end = scenarios.indexOf("private async storageRestoreDrill", start);
-  const block = scenarios.slice(start, end);
+  const block = scenarioBlock("storageLifecycle");
   for (const required of [
     "stage-lifecycle-select", "stage-lifecycle-witness", "stage-lifecycle-status",
     "stage-lifecycle-hot",
@@ -1254,9 +1278,7 @@ test("Parquet-primary lifecycle observes natural stage retirement without fixtur
 });
 
 test("storage lifecycle proves direct journal, whole-child retirement, retrieval, scratch, and backup", () => {
-  const start = scenarios.indexOf("private async storageLifecycle");
-  const end = scenarios.indexOf("private async storageRestoreDrill", start);
-  const block = scenarios.slice(start, end);
+  const block = scenarioBlock("storageLifecycle");
   for (const required of [
     "OSCAR_STORAGE_SCHEMA_CHECKSUM", "journal-lane-state", "prove direct journal append",
     "status.tamper_fault", "reserved lane journal bytes to advance", "verify compact media metadata",
@@ -1292,9 +1314,7 @@ test("storage lifecycle proves direct journal, whole-child retirement, retrieval
 });
 
 test("restore drill re-runs release identity and scopes metrics disruption to the supported restore", () => {
-  const start = scenarios.indexOf("private async storageRestoreDrill");
-  const end = scenarios.indexOf("private async extendedOccupancy", start);
-  const block = scenarios.slice(start, end);
+  const block = scenarioBlock("storageRestoreDrill");
   assert.equal(block.match(/storagePlatformHasExactReleaseIdentity/g)?.length, 2);
   assert.match(block, /const before = assessStoragePlatform/);
   assert.match(block, /const after = assessStoragePlatform/);
@@ -1306,9 +1326,7 @@ test("restore drill re-runs release identity and scopes metrics disruption to th
 });
 
 test("retained-media gallery measures concurrency and proves selected content loaded", () => {
-  const start = scenarios.indexOf("private async verifyRetainedMediaGallery");
-  const end = scenarios.indexOf("private async storageHealth", start);
-  const block = scenarios.slice(start, end);
+  const block = scenarioBlock("verifyRetainedMediaGallery");
   assert.match(block, /peakInFlightFrameRequests <= 3/);
   assert.match(block, /initialRequests === cameras/);
   assert.match(block, /selectedFrameRequested && selectedFrameLoaded/);
@@ -1317,18 +1335,14 @@ test("retained-media gallery measures concurrency and proves selected content lo
 });
 
 test("full retained-media proof self-seeds without weakening smoke fixture requirements", () => {
-  const policyStart = scenarios.indexOf("private fullRunCanSelfSeedRetainedMedia");
-  const policyEnd = scenarios.indexOf("private async check", policyStart);
-  const policy = scenarios.slice(policyStart, policyEnd);
+  const policy = scenarioBlock("fullRunCanSelfSeedRetainedMedia");
   assert.match(policy, /\["full", "3\.9\.2-release", "3\.11\.0-release"\]\.includes\(this\.config\.profile\)/);
   assert.match(policy, /this\.selected\("storage-lifecycle"\)/);
   for (const producer of ["rpm-alarms", "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr"]) {
     assert.ok(policy.includes(`"${producer}"`), `missing retained-media producer ${producer}`);
   }
 
-  const healthStart = scenarios.indexOf("private async storageHealth");
-  const lifecycleStart = scenarios.indexOf("private async storageLifecycle", healthStart);
-  const health = scenarios.slice(healthStart, lifecycleStart);
+  const health = scenarioBlock("storageHealth");
   assert.match(health, /if \(this\.fullRunCanSelfSeedRetainedMedia\(\)\)/);
   assert.match(health, /this\.retainedMediaProofDeferred = true/);
   assert.match(health, /full profile will self-seed an exact alarm UUID/);
@@ -1338,9 +1352,7 @@ test("full retained-media proof self-seeds without weakening smoke fixture requi
   assert.match(health, /retained-media metadata to reach an atomic clean boundary/);
   assert.match(health, /candidate => mediaMetadataHealthIsSafe\(candidate, requirePopulated\)/);
 
-  const generatedStart = scenarios.indexOf("private async verifyGeneratedAlarmRetention");
-  const generatedEnd = scenarios.indexOf("private storageUnavailable", generatedStart);
-  const generated = scenarios.slice(generatedStart, generatedEnd);
+  const generated = scenarioBlock("verifyGeneratedAlarmRetention");
   assert.match(generated, /"self-seed retained-media proof"/);
   assert.match(generated, /generated events=\$\{this\.generatedAlarmMedia\.size\}/);
   assert.match(generated, /const galleryEventId = generated\[0\]!\.association\.eventId/);
@@ -1349,11 +1361,8 @@ test("full retained-media proof self-seeds without weakening smoke fixture requi
 });
 
 test("storage-health and storage-lifecycle verify ConSys API query latency and datastream bloat in the moment and over time", () => {
-  const healthStart = scenarios.indexOf("private async storageHealth");
-  const lifecycleStart = scenarios.indexOf("private async storageLifecycle", healthStart);
-  const restoreStart = scenarios.indexOf("private async storageRestoreDrill", lifecycleStart);
-  const health = scenarios.slice(healthStart, lifecycleStart);
-  const lifecycle = scenarios.slice(lifecycleStart, restoreStart);
+  const health = scenarioBlock("storageHealth");
+  const lifecycle = scenarioBlock("storageLifecycle");
 
   assert.match(health, /verify ConSys API and browser observation query latency and database bloat/);
   assert.match(health, /this\.measureConSysQueryLatencies\(latencyPage\)/);
@@ -1379,9 +1388,8 @@ test("3.12 platform coverage gates 26-stream PARQUET_PRIMARY, /dashboards, Mobil
   assert.ok(scenarios.includes("nav-item-custom-dashboards"));
   assert.ok(scenarios.includes("Mobile Detector System"));
 
-  const fedStart = scenarios.indexOf("private async multiNodeFederation");
-  assert.ok(fedStart > 0, "missing multiNodeFederation scenario method");
-  const fedBlock = scenarios.slice(fedStart);
+  const fedBlock = scenarioBlock("multiNodeFederation");
+  assert.ok(fedBlock.length > 0, "missing multiNodeFederation scenario method");
   for (const required of [
     "/sensorhub/session/admin/federation-tokens",
     "/servers?auth=bearer",
@@ -1422,11 +1430,8 @@ test("OSCAR 4.0+ Pass 3 retires HOT_RETENTION in stage-health and routes dailyFi
   assert.ok(scenarios.includes("export function isReleaseAtLeast40("));
   assert.ok(scenarios.includes("export function expectedLiveOnlyOutputNames("));
 
-  const healthStart = scenarios.indexOf("private async storageHealth");
-  const lifecycleStart = scenarios.indexOf("private async storageLifecycle", healthStart);
-  const restoreStart = scenarios.indexOf("private async storageRestoreDrill", lifecycleStart);
-  const health = scenarios.slice(healthStart, lifecycleStart);
-  const lifecycle = scenarios.slice(lifecycleStart, restoreStart);
+  const health = scenarioBlock("storageHealth");
+  const lifecycle = scenarioBlock("storageLifecycle");
 
   assert.ok(health.includes("value.liveOnlyOutputNames"));
   assert.ok(health.includes("value.packagedDefaults.liveOnlyOutputNames"));

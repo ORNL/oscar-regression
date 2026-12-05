@@ -167,14 +167,22 @@ function pathsOverlap(left: string, right: string): boolean {
 interface ParsedArguments {
   profile?: string;
   scenario?: string;
+  failFastPhase?: boolean;
 }
 
 function parseArguments(args: string[]): ParsedArguments {
   const values = new Map<string, string>();
   const supported = new Set(["--profile", "--scenario"]);
+  const booleanFlags = new Set(["--fail-fast-phase"]);
+  let failFastPhase = false;
 
   for (let index = 0; index < args.length; index++) {
     const flag = args[index] ?? "";
+    if (booleanFlags.has(flag)) {
+      if (failFastPhase) throw new Error(`Duplicate argument ${flag}`);
+      failFastPhase = true;
+      continue;
+    }
     if (!supported.has(flag)) {
       if (flag.startsWith("-")) throw new Error(`Unknown argument ${flag}`);
       throw new Error(`Unexpected positional argument ${flag}`);
@@ -194,6 +202,7 @@ function parseArguments(args: string[]): ParsedArguments {
   return {
     ...(profile === undefined ? {} : {profile}),
     ...(scenario === undefined ? {} : {scenario}),
+    ...(failFastPhase ? {failFastPhase: true} : {}),
   };
 }
 
@@ -201,10 +210,11 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   loadDotEnv();
   const parsedArguments = parseArguments(args);
   const profileRaw = parsedArguments.profile ?? "smoke";
-  if (profileRaw !== "smoke" && profileRaw !== "full" &&
+  if (profileRaw !== "smoke" && profileRaw !== "candidate-fast" &&
+      profileRaw !== "windows-acceptance" && profileRaw !== "full" &&
       profileRaw !== "3.9.2-release" && profileRaw !== "3.11.0-release" &&
       profileRaw !== "restore-drill") {
-    throw new Error("--profile must be smoke, full, 3.9.2-release, 3.11.0-release, or restore-drill");
+    throw new Error("--profile must be smoke, candidate-fast, windows-acceptance, full, 3.9.2-release, 3.11.0-release, or restore-drill");
   }
   const profile: Profile = profileRaw;
   const {value: oscarBaseUrl, parsed} = serviceUrl("OSCAR_BASE_URL", true);
@@ -337,7 +347,9 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   if (federationWorkflow === "required" && !oscarFederatedPeerBaseUrl) {
     throw new Error("FEDERATION_WORKFLOW=required requires OSCAR_FEDERATED_PEER_BASE_URL");
   }
-  const storageWorkflow = capabilityMode("STORAGE_WORKFLOW", "required");
+  const defaultStorageWorkflow: CapabilityMode =
+    profile === "windows-acceptance" ? "disabled" : "required";
+  const storageWorkflow = capabilityMode("STORAGE_WORKFLOW", defaultStorageWorkflow);
   const storageExpectedReleaseRaw = process.env.STORAGE_EXPECTED_RELEASE?.trim() || "3.11.0";
   if (!/^(?:3\.(?:11|12)\.\d+|4\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/.test(storageExpectedReleaseRaw)) {
     throw new Error("STORAGE_EXPECTED_RELEASE must match 3.11.<patch>, 3.12.<patch>, or 4.<minor>.<patch>[-<prerelease>] (for example 3.11.15, 3.12.2, 4.0.0-dev.1, or 4.0.0)");
@@ -480,6 +492,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     tenYearRunMultiYearReports,
     resultsRoot,
     scenarioFilter: new Set(scenarioValues),
+    failFastPhase: Boolean(parsedArguments.failFastPhase || boolean("OSCAR_FAIL_FAST_PHASE", false)),
   };
 }
 
@@ -576,7 +589,7 @@ export function assertMutationAllowed(config: SuiteConfig): void {
     }
   }
 
-  if (config.profile !== "full" && config.profile !== "3.9.2-release" && config.profile !== "3.11.0-release") return;
+  if (config.profile !== "candidate-fast" && config.profile !== "full" && config.profile !== "3.9.2-release" && config.profile !== "3.11.0-release") return;
   if (["localhost", "127.0.0.1", "::1"].includes(config.targetHost)) {
     throw new Error("Full regression refused for a loopback target");
   }
@@ -598,7 +611,8 @@ export function assertMutationAllowed(config: SuiteConfig): void {
   }
 
   const lifecycleSelected = config.storageWorkflow !== "disabled" &&
-    (config.scenarioFilter.size === 0 || config.scenarioFilter.has("storage-lifecycle"));
+    ((config.profile !== "candidate-fast" && config.scenarioFilter.size === 0) ||
+      config.scenarioFilter.has("storage-lifecycle"));
   if (lifecycleSelected) {
     if (!config.oscarSshTarget || !config.oscarReleaseDirectory) {
       if (config.storageWorkflow === "auto") return;
@@ -618,7 +632,11 @@ export function assertMutationAllowed(config: SuiteConfig): void {
 
 /** Whether this invocation can mutate shared OSCAR or emulator state. */
 export function requiresRemoteSuiteLease(config: SuiteConfig): boolean {
-  if (["full", "3.9.2-release", "3.11.0-release", "restore-drill"].includes(config.profile)) return true;
+  if (["candidate-fast", "full", "3.9.2-release", "3.11.0-release", "restore-drill"].includes(config.profile)) return true;
+  if (config.profile === "windows-acceptance") {
+    return config.storageWorkflow !== "disabled" &&
+      (config.scenarioFilter.has("storage-health") || config.scenarioFilter.has("storage-lifecycle"));
+  }
   if (config.scenarioFilter.size === 0) return true;
   if (["map-national-servers", "lane-video", "reporting", "subsystem-diagnostics", "eml-auto-adjudication", "vehicle-ocr", "training-sandbox", "lane-webrelay", "multi-node-federation", "runtime-extensions"].some(
     name => config.scenarioFilter.has(name),

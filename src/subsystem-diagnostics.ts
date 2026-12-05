@@ -3523,12 +3523,26 @@ export function isDashboardQueueHref(href: string | null | undefined): boolean {
   }
 }
 
+function isRelativeEventDetailsHref(href: string | null | undefined): boolean {
+  if (!href || typeof href !== "string") return false;
+  try {
+    const u = new URL(href, "https://oscar.local");
+    return u.origin === "https://oscar.local" &&
+      (u.pathname === "/event-details" || u.pathname === "/event-details/");
+  } catch {
+    return false;
+  }
+}
+
 export interface GlobalActiveAlarmBannerObservation {
   bannerVisible: boolean;
   openLaneBtnVisible: boolean;
   openLaneHref?: string | null;
   openQueueBtnVisible: boolean;
   openQueueHref?: string | null;
+  openEventBtnVisible?: boolean;
+  openEventHref?: string | null;
+  requireEventDetailsMode?: boolean;
   newPageErrors?: number;
 }
 
@@ -3537,16 +3551,20 @@ export interface GlobalActiveAlarmBannerAssessment {
   bannerCaptured: boolean;
   openLaneOk: boolean;
   openQueueOk: boolean;
+  openEventOk?: boolean;
   failures: string[];
   summary: string;
 }
 
 /**
- * Assess OSCAR v4.1.2 `GlobalActiveAlarmBanner` dual-action routing:
- * when the live alarm banner is captured on screen, both `global-alarm-open-lane-btn`
- * (`Watch Live: ...` -> `/lane-view?...`) and `global-alarm-open-queue-btn`
- * (`Alarm Queue` -> `/` or `/?view=...`) MUST be visible. Non-blocking when a brief
- * live alarm banner already auto-cleared before DOM capture (provided 0 new JS errors).
+ * Assess `GlobalActiveAlarmBanner` routing:
+ * - On v4.1.3+ (two-phase mode): shows `global-alarm-open-lane-btn` (`Watch Live` -> `/lane-view?...`)
+ *   while the alarm is completing, then switches to `global-alarm-open-event-btn`
+ *   (`Inspect Alarm` -> `/event-details?...`) once the alarm event is available, with no redundant
+ *   `Alarm Queue` button.
+ * - On v4.1.2 (legacy dual-action mode): when `openEventBtnVisible` is absent/false and
+ *   `requireEventDetailsMode` is not enabled, validates `global-alarm-open-lane-btn` and
+ *   `global-alarm-open-queue-btn`.
  */
 export function assessGlobalActiveAlarmBanner(
   obs: GlobalActiveAlarmBannerObservation,
@@ -3562,9 +3580,55 @@ export function assessGlobalActiveAlarmBanner(
       bannerCaptured: false,
       openLaneOk: true,
       openQueueOk: true,
+      openEventOk: true,
       failures,
       summary: [
         "bannerVisible=false (brief live alarm already cleared before DOM capture; non-blocking)",
+        ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
+        ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
+      ].join("; "),
+    };
+  }
+
+  const eventMode = Boolean(obs.openEventBtnVisible) || Boolean(obs.requireEventDetailsMode);
+  if (eventMode) {
+    let openEventOk = true;
+    let openLaneOk = true;
+    if (obs.openEventBtnVisible) {
+      if (obs.openEventHref !== undefined && !isRelativeEventDetailsHref(obs.openEventHref)) {
+        failures.push(`global-alarm-open-event-btn href invalid: ${String(obs.openEventHref)}`);
+        openEventOk = false;
+      }
+      if (obs.openLaneBtnVisible) {
+        failures.push("global-alarm-open-lane-btn must be replaced once global-alarm-open-event-btn is available");
+        openLaneOk = false;
+      }
+    } else if (obs.openLaneBtnVisible) {
+      if (obs.openLaneHref !== undefined && !isRelativeLaneViewHref(obs.openLaneHref)) {
+        failures.push(`global-alarm-open-lane-btn href invalid: ${String(obs.openLaneHref)}`);
+        openLaneOk = false;
+      }
+    } else {
+      failures.push("neither global-alarm-open-event-btn nor global-alarm-open-lane-btn is visible on global-active-alarm-banner");
+      openEventOk = false;
+      openLaneOk = false;
+    }
+    const openQueueOk = !obs.openQueueBtnVisible;
+    if (!openQueueOk) {
+      failures.push("redundant global-alarm-open-queue-btn must not appear in two-phase Event Details banner mode");
+    }
+    return {
+      passed: failures.length === 0,
+      bannerCaptured: true,
+      openLaneOk,
+      openQueueOk,
+      openEventOk,
+      failures,
+      summary: [
+        "bannerVisible=true",
+        `openEvent(visible=${Boolean(obs.openEventBtnVisible)},href=${String(obs.openEventHref ?? "n/a")},ok=${openEventOk})`,
+        `openLane(visible=${obs.openLaneBtnVisible},href=${String(obs.openLaneHref ?? "n/a")},ok=${openLaneOk})`,
+        `openQueue(visible=${obs.openQueueBtnVisible},ok=${openQueueOk})`,
         ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
         ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
       ].join("; "),
@@ -3592,6 +3656,7 @@ export function assessGlobalActiveAlarmBanner(
     bannerCaptured: true,
     openLaneOk,
     openQueueOk,
+    openEventOk: true,
     failures,
     summary: [
       "bannerVisible=true",

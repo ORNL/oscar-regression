@@ -142,7 +142,7 @@ async function main(): Promise<number> {
   const metrics = new MetricsSampler(config, reporter);
   const scenarios = new RegressionScenarios(config, reporter, browser, emulator, metrics);
   let interrupted = false;
-  const mutationRunLock = config.profile === "full" || isReleaseCertification
+  const mutationRunLock = config.profile === "candidate-fast" || config.profile === "full" || isReleaseCertification
     ? acquireFullRunLock(config.rpmEmulatorUrl, config.testRpmId)
     : config.profile === "restore-drill"
       ? acquireRestoreRunLock(config.targetHost, config.oscarReleaseDirectory ?? "missing")
@@ -169,10 +169,15 @@ async function main(): Promise<number> {
     await metrics.start();
     if (config.profile === "restore-drill") {
       await scenarios.runRestoreDrill();
+    } else if (config.profile === "windows-acceptance") {
+      await browser.start();
+      await scenarios.runWindowsAcceptance();
     } else {
       await browser.start();
       await scenarios.runReadOnly();
-      if ((config.profile === "full" || isReleaseCertification) && !interrupted) {
+      if (config.profile === "candidate-fast" && !interrupted) {
+        await scenarios.runCandidateFast();
+      } else if ((config.profile === "full" || isReleaseCertification) && !interrupted) {
         await scenarios.runFull();
       }
     }
