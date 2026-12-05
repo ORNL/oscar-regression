@@ -162,6 +162,18 @@ import {
   type HostAdminLiveActionObservation,
   type HostAdminSecurityBoundaryProbeResult,
 } from "../v420-analytics-and-admin.js";
+import {isWindowsReleasePath} from "../config.js";
+import {
+  assessAirGapBrowserRequests,
+  assessDataGridAndChartIntegrity,
+  assessHostAdminExtendedRoundTrip,
+  CRITICAL_NATIONAL_TABLE_FIELDS,
+  extractArchiveHoldActiveIds,
+  extractCreatedHoldId,
+  type HostAdminActionRunObservation,
+  type OperationalAnalyticsChartGeometry,
+  type ViewportIntegritySample,
+} from "../hardening-oracles.js";
 import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
@@ -256,6 +268,11 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
   }
 
   const page = await this.browser.oscarPage();
+  const airGapObservedUrls: string[] = [];
+  const onAirGapRequest = (req: Request) => {
+    airGapObservedUrls.push(req.url());
+  };
+  page.on("request", onAirGapRequest);
   const csrfHeaders = {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -2865,8 +2882,434 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
           evidence,
         };
       });
+
+      // 18. Detached Host-Admin Extended Round-Trip & Zero-docker.sock Isolation Proof (v4.2.0+, ORNL/oscar#177)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "security",
+        action: "verify detached Host-Admin extended actions (host-health-refresh, archive-status, archive-hold-list, reversible hold round-trip), UI recent-tasks history, and zero-docker.sock container isolation",
+        target: `${V420_ENDPOINTS.hostAdminAction}, /health?tab=infrastructure, and oscar container mounts`,
+        expected:
+          "when host agent is active, host-health-refresh, archive-status, archive-hold-list (and reversible archive-hold-create/release when eligible generation exists) succeed with 0 unredacted secrets and appear in host-admin-recent-tasks UI; on Linux SSH targets, /var/run/docker.sock does not exist inside the oscar container",
+      }, async () => {
+        const sshOptsForLinux = (): string[] => [
+          "-o", "BatchMode=yes",
+          "-o", "StrictHostKeyChecking=yes",
+          "-o", "ConnectTimeout=10",
+          ...sshMuxOptions(this.config.oscarSshTarget ?? "", this.config.sshIdentityFile),
+          ...(this.config.sshIdentityFile
+            ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
+            : []),
+        ];
+        const isLinuxSshTarget = Boolean(
+          this.config.oscarSshTarget && !isWindowsReleasePath(this.config.oscarReleaseDirectory),
+        );
+
+        const waitHostAdminIdle = async (): Promise<{agentActive: boolean; hostAdminEnabled: boolean; busy: boolean}> => {
+          let last = {agentActive: false, hostAdminEnabled: false, busy: false};
+          await poll(
+            async () => {
+              const stRes = await page.context().request.get(this.viewerUrl(V420_ENDPOINTS.hostAdminStatus), {
+                headers: {Accept: "application/json"},
+              });
+              const body: unknown = stRes.status() === 200 ? await stRes.json().catch(() => null) : null;
+              await stRes.dispose();
+              const parsed = validateHostAdminStatusPayload(body);
+              last = {
+                agentActive: parsed.agentActive,
+                hostAdminEnabled: parsed.hostAdminEnabled,
+                busy: parsed.busy,
+              };
+              return !parsed.agentActive || !parsed.hostAdminEnabled || !parsed.busy;
+            },
+            Boolean,
+            {timeoutMs: 25_000, intervalMs: 1_000, description: "host-admin bridge idle before extended action"},
+          ).catch(() => false);
+          return last;
+        };
+
+        const runHostAdminAction = async (
+          action: string,
+          params: Record<string, unknown> = {},
+        ): Promise<HostAdminActionRunObservation> => {
+          await waitHostAdminIdle();
+          const submitRes = await page.context().request.post(this.viewerUrl(V420_ENDPOINTS.hostAdminAction), {
+            headers: csrfHeaders,
+            data: {action, params},
+          });
+          const submitStatus = submitRes.status();
+          const submitJson = (submitStatus === 200 || submitStatus === 202)
+            ? (await submitRes.json().catch(() => null)) as {requestId?: string} | null
+            : null;
+          await submitRes.dispose();
+
+          const requestId = typeof submitJson?.requestId === "string" ? submitJson.requestId.trim() : "";
+          let resultStatus = 0;
+          let resultBody: unknown = null;
+          if (requestId) {
+            const polled = await poll(
+              async () => {
+                const res = await page.context().request.get(
+                  this.viewerUrl(`${V420_ENDPOINTS.hostAdminResultsPrefix}/${encodeURIComponent(requestId)}`),
+                  {headers: {Accept: "application/json"}},
+                );
+                const st = res.status();
+                const body: unknown = st === 200 ? await res.json().catch(() => null) : null;
+                await res.dispose();
+                if (st === 404) return null;
+                if (st !== 200) return {status: st, body};
+                const taskState = body && typeof body === "object" && "state" in body
+                  ? String((body as {state?: unknown}).state ?? "")
+                  : "";
+                if (taskState === "SUCCEEDED" || taskState === "FAILED") {
+                  return {status: st, body};
+                }
+                return null;
+              },
+              (v): v is {status: number; body: unknown} => v !== null,
+              {timeoutMs: 60_000, intervalMs: 1_000, description: `host-admin ${action} completion`},
+            ).catch(() => null);
+            if (polled) {
+              resultStatus = polled.status;
+              resultBody = polled.body;
+            }
+          }
+          return {action, submitStatus, resultStatus, resultBody};
+        };
+
+        const bridgeState = await waitHostAdminIdle();
+        const actions: HostAdminActionRunObservation[] = [];
+        let holdRoundTripExecuted = false;
+        let createdHoldId: string | null = null;
+        let holdPresentAfterCreate = false;
+        let holdReleasedAfterRelease = false;
+        let uiRecentTasksVisible = false;
+        let uiObservedActions: string[] = [];
+
+        if (bridgeState.agentActive && bridgeState.hostAdminEnabled) {
+          actions.push(await runHostAdminAction("host-health-refresh", {}));
+          actions.push(await runHostAdminAction("archive-status", {}));
+          actions.push(await runHostAdminAction("archive-hold-list", {}));
+
+          // Attempt read-only discovery of a real sealed/active archive generation on Linux SSH targets
+          // so archive-hold-create + guaranteed archive-hold-release can be verified reversibly.
+          let eligibleGen: {storeKey: string; idScope: number; generation: string} | null = null;
+          if (isLinuxSshTarget) {
+            try {
+              const discoverCmd = [
+                "set -eu",
+                "pg_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --format '{{.ID}}' | head -n 1)",
+                "test -n \"$pg_cid\"",
+                "docker exec \"$pg_cid\" sh -ceu 'psql -U \"${POSTGRES_USER:-oscar}\" -d \"${POSTGRES_DB:-oscar}\" -t -A -F \"|\" -c \"SELECT store_key, id_scope, id FROM oscar_archive_generation WHERE state IN ('\"'\"'SEALED'\"'\"','\"'\"'ACTIVE'\"'\"') ORDER BY (state='\"'\"'SEALED'\"'\"') DESC, id LIMIT 1;\"'",
+              ].join("; ");
+              const {stdout} = await execFileAsync(
+                "ssh",
+                [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${discoverCmd.replaceAll("'", "'\"'\"'")}'`],
+                {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+              );
+              const line = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
+              const parts = line.split("|");
+              if (parts.length === 3) {
+                const storeKey = parts[0]!.trim();
+                const idScope = Number(parts[1]!.trim());
+                const generation = parts[2]!.trim();
+                if (storeKey && Number.isInteger(idScope) && idScope >= 0 && /^[0-9a-f-]{36}$/i.test(generation)) {
+                  eligibleGen = {storeKey, idScope, generation};
+                }
+              }
+            } catch {
+              eligibleGen = null;
+            }
+          }
+
+          if (eligibleGen) {
+            holdRoundTripExecuted = true;
+            const createRun = await runHostAdminAction("archive-hold-create", {
+              storeKey: eligibleGen.storeKey,
+              idScope: eligibleGen.idScope,
+              generation: eligibleGen.generation,
+              reason: "Regression reversible legal hold verification",
+            });
+            actions.push(createRun);
+            createdHoldId = extractCreatedHoldId(createRun.resultBody);
+            try {
+              if (createdHoldId) {
+                const listAfterCreate = await runHostAdminAction("archive-hold-list", {});
+                actions.push(listAfterCreate);
+                const parsedAfterCreate = extractArchiveHoldActiveIds(listAfterCreate.resultBody);
+                holdPresentAfterCreate = parsedAfterCreate.activeHoldIds.includes(createdHoldId);
+              }
+            } finally {
+              if (createdHoldId) {
+                const releaseRun = await runHostAdminAction("archive-hold-release", {holdId: createdHoldId});
+                actions.push(releaseRun);
+                const listAfterRelease = await runHostAdminAction("archive-hold-list", {});
+                actions.push(listAfterRelease);
+                const parsedAfterRelease = extractArchiveHoldActiveIds(listAfterRelease.resultBody);
+                holdReleasedAfterRelease = !parsedAfterRelease.activeHoldIds.includes(createdHoldId);
+              }
+            }
+          } else {
+            // Fallback when no sealed generation can be discovered (e.g. Windows without SSH or empty archive)
+            actions.push(await runHostAdminAction("ups-status", {}));
+          }
+
+          // Verify /health?tab=infrastructure renders the completed task history in UI
+          await this.goto(page, "/health?tab=infrastructure");
+          const consoleEl = page.getByTestId(V420_UI_TESTIDS.hostAdminConsole);
+          if (await consoleEl.waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).then(() => true, () => false)) {
+            const recentStrip = consoleEl.getByTestId("host-admin-recent-tasks");
+            uiRecentTasksVisible = await recentStrip.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false);
+            if (uiRecentTasksVisible) {
+              const toggle = recentStrip.getByTestId("host-admin-recent-tasks-toggle");
+              if ((await toggle.getAttribute("aria-expanded").catch(() => null)) !== "true") {
+                await toggle.click().catch(() => undefined);
+              }
+              await recentStrip.locator("tbody tr").first().waitFor({state: "visible", timeout: 10_000}).catch(() => undefined);
+              uiObservedActions = await recentStrip.locator("tbody tr td:first-child").evaluateAll((cells) =>
+                cells.map((c) => (c.textContent ?? "").trim()).filter(Boolean),
+              ).catch(() => []);
+            }
+          }
+        }
+
+        // Hard security invariant (#177): zero /var/run/docker.sock inside the running oscar container
+        let dockerSockCheckExecuted = false;
+        let dockerSockPresentInContainer = false;
+        let dockerSockMountPresent = false;
+        if (isLinuxSshTarget) {
+          dockerSockCheckExecuted = true;
+          const sockScript = [
+            "set -eu",
+            "oscar_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=oscar --format '{{.ID}}' | head -n 1)",
+            "test -n \"$oscar_cid\"",
+            "in_container=$(docker exec \"$oscar_cid\" sh -c 'if [ -e /var/run/docker.sock ] || [ -L /var/run/docker.sock ]; then echo PRESENT; else echo ABSENT; fi')",
+            "mounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}->{{.Destination}};{{end}}' \"$oscar_cid\")",
+            "printf 'IN_CONTAINER=%s\\nMOUNTS=%s\\n' \"$in_container\" \"$mounts\"",
+          ].join("; ");
+          const {stdout} = await execFileAsync(
+            "ssh",
+            [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${sockScript.replaceAll("'", "'\"'\"'")}'`],
+            {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+          );
+          const inContainerLine = stdout.split(/\r?\n/).find((l) => l.startsWith("IN_CONTAINER=")) ?? "";
+          const mountsLine = stdout.split(/\r?\n/).find((l) => l.startsWith("MOUNTS=")) ?? "";
+          dockerSockPresentInContainer = !inContainerLine.endsWith("=ABSENT");
+          dockerSockMountPresent = /docker\.sock/i.test(mountsLine);
+        }
+
+        const assessment = assessHostAdminExtendedRoundTrip({
+          agentActive: bridgeState.agentActive && bridgeState.hostAdminEnabled,
+          actions,
+          holdRoundTripExecuted,
+          createdHoldId,
+          holdPresentAfterCreate,
+          holdReleasedAfterRelease,
+          uiRecentTasksVisible,
+          uiObservedActions,
+          dockerSockCheckExecuted,
+          dockerSockPresentInContainer,
+          dockerSockMountPresent,
+        });
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "subsystem-diagnostics-host-admin-extended");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+
+      // 19. /national-view DataGrid & SVG Chart Visual Integrity at 1280x800 and 1920x1080 (v4.2.0+)
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "visual-integrity",
+        action: "verify /national-view DataGrid column visibility, zero horizontal page overflow at 1280x800 & 1920x1080, and OperationalAnalyticsPanel SVG chart non-emptiness",
+        target: "/national-view (NationalStatsTable, OperatorOversightPanel, OperationalAnalyticsPanel, FleetBenchmarkPanel)",
+        expected:
+          "critical NationalStatsTable data-field columns are visible with 0 horizontal page overflow at 1280x800 and 1920x1080 across all tabs, and OperationalAnalyticsPanel SVG renders >0 plotted geometries with 0 NaN attributes when totalOccupancies > 0",
+      }, async () => {
+        const originalViewport = page.viewportSize() ?? {width: 1600, height: 1000};
+        const oaRes = await page.context().request.get(
+          this.viewerUrl(`${V420_ENDPOINTS.operationalAnalytics}?windowDays=3650&granularity=monthly`),
+          {headers: {Accept: "application/json"}},
+        );
+        const oaJson = oaRes.status() === 200 ? (await oaRes.json().catch(() => null)) as {
+          siteSummary?: {totalOccupancies?: number};
+        } | null : null;
+        await oaRes.dispose();
+        const totalOccupancies = Number(oaJson?.siteSummary?.totalOccupancies ?? 0) || 0;
+
+        const viewportsToCheck: Array<{label: string; width: number; height: number}> = [
+          {label: "1280x800", width: 1280, height: 800},
+          {label: "1920x1080", width: 1920, height: 1080},
+        ];
+        const viewportSamples: ViewportIntegritySample[] = [];
+        let chartGeometry: OperationalAnalyticsChartGeometry = {
+          totalOccupancies,
+          trendSvgFound: false,
+          trendSvgWidth: 0,
+          trendSvgHeight: 0,
+          plottedElementCount: 0,
+          nanAttributeCount: 0,
+          nanAttributeSamples: [],
+        };
+
+        try {
+          for (const vp of viewportsToCheck) {
+            await page.setViewportSize({width: vp.width, height: vp.height});
+            await this.goto(page, "/national-view");
+            await page.locator(".MuiDataGrid-root").first().waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+            await sleep(300);
+
+            const gridAudit = await page.evaluate((criticalFields) => {
+              const scrollW = document.documentElement.scrollWidth;
+              const innerW = window.innerWidth;
+              const visibleFields: string[] = [];
+              const headers = document.querySelectorAll('.MuiDataGrid-columnHeader[data-field]');
+              for (let i = 0; i < headers.length; i++) {
+                const el = headers[i] as HTMLElement;
+                const field = el.getAttribute("data-field") ?? "";
+                const rect = el.getBoundingClientRect();
+                if (field && rect.width > 0 && rect.height > 0) {
+                  visibleFields.push(field);
+                }
+              }
+              const missing: string[] = [];
+              for (let i = 0; i < criticalFields.length; i++) {
+                if (!visibleFields.includes(criticalFields[i]!)) {
+                  missing.push(criticalFields[i]!);
+                }
+              }
+              return {scrollW, innerW, visibleFields, missing};
+            }, [...CRITICAL_NATIONAL_TABLE_FIELDS]);
+
+            const measureTabOverflow = async (tabTestId: string, panelTestId: string): Promise<number> => {
+              const tabEl = page.getByTestId(tabTestId);
+              if (!(await tabEl.isVisible().catch(() => false))) return 0;
+              await tabEl.click();
+              await page.getByTestId(panelTestId).waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+              await sleep(250);
+              return page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth));
+            };
+
+            const operatorOversightOverflowPx = await measureTabOverflow(
+              OPERATOR_ASSESSMENT_UI_TESTIDS.nationalTab,
+              "operator-oversight-panel",
+            );
+            const fleetBenchmarkOverflowPx = await measureTabOverflow(
+              V420_UI_TESTIDS.nationalTabFleetBenchmark,
+              V420_UI_TESTIDS.fleetBenchmarkPanel,
+            );
+            const operationalAnalyticsOverflowPx = await measureTabOverflow(
+              V420_UI_TESTIDS.nationalTabOperationalAnalytics,
+              V420_UI_TESTIDS.operationalAnalyticsPanel,
+            );
+
+            // Switch to 10y horizon and inspect trend SVG chart geometry
+            const btn10y = page.getByTestId(V420_UI_TESTIDS.analyticsWindow3650);
+            if (await btn10y.isVisible().catch(() => false)) {
+              await btn10y.click().catch(() => undefined);
+              await sleep(400);
+            }
+            const svgAudit = await page.evaluate(() => {
+              const svg = document.querySelector('[data-testid="analytics-trend-chart"] svg') as SVGSVGElement | null;
+              if (!svg) {
+                return {found: false, width: 0, height: 0, plottedCount: 0, nanCount: 0, nanSamples: [] as string[]};
+              }
+              const rect = svg.getBoundingClientRect();
+              const shapes = svg.querySelectorAll("rect, path, polyline, circle");
+              const attrsToCheck = ["x", "y", "width", "height", "cx", "cy", "r", "points", "d", "x1", "y1", "x2", "y2"];
+              let nanCount = 0;
+              const nanSamples: string[] = [];
+              const allNodes = svg.querySelectorAll("*");
+              for (let i = 0; i < allNodes.length; i++) {
+                const node = allNodes[i]!;
+                for (let j = 0; j < attrsToCheck.length; j++) {
+                  const attr = attrsToCheck[j]!;
+                  const val = node.getAttribute(attr);
+                  if (val && /\bNaN\b/i.test(val)) {
+                    nanCount++;
+                    if (nanSamples.length < 5) {
+                      nanSamples.push(`${node.tagName}.${attr}=${val.slice(0, 40)}`);
+                    }
+                  }
+                }
+              }
+              return {
+                found: true,
+                width: rect.width,
+                height: rect.height,
+                plottedCount: shapes.length,
+                nanCount,
+                nanSamples,
+              };
+            });
+
+            if (svgAudit.found || !chartGeometry.trendSvgFound) {
+              chartGeometry = {
+                totalOccupancies,
+                trendSvgFound: svgAudit.found,
+                trendSvgWidth: svgAudit.width,
+                trendSvgHeight: svgAudit.height,
+                plottedElementCount: svgAudit.plottedCount,
+                nanAttributeCount: svgAudit.nanCount,
+                nanAttributeSamples: svgAudit.nanSamples,
+              };
+            }
+
+            viewportSamples.push({
+              viewportLabel: vp.label,
+              viewportWidth: gridAudit.innerW,
+              documentScrollWidth: gridAudit.scrollW,
+              nationalTableFieldsVisible: gridAudit.visibleFields,
+              missingCriticalFields: gridAudit.missing,
+              operatorOversightOverflowPx,
+              fleetBenchmarkOverflowPx,
+              operationalAnalyticsOverflowPx,
+            });
+          }
+        } finally {
+          await page.setViewportSize(originalViewport).catch(() => undefined);
+        }
+
+        const assessment = assessDataGridAndChartIntegrity({
+          viewports: viewportSamples,
+          chartGeometry,
+        });
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "national-view-datagrid-chart-integrity");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
     }
+
+    // Air-Gap Zero-External-Request Guard across all subsystem-diagnostics browser visits
+    await this.check({
+      scenario: "subsystem-diagnostics",
+      category: "air-gap",
+      action: "verify zero external internet requests during subsystem-diagnostics UI navigation",
+      target: this.config.oscarBaseUrl,
+      expected: "all browser requests stay within OSCAR_BASE_URL, loopback, inline schemes, or configured federated peer",
+    }, async () => {
+      const airGap = assessAirGapBrowserRequests(airGapObservedUrls, {
+        baseUrl: this.config.oscarBaseUrl,
+        allowedOrigins: this.config.oscarFederatedPeerBaseUrl ? [this.config.oscarFederatedPeerBaseUrl] : [],
+        allowMapTileHosts: false,
+      });
+      return {passed: airGap.passed, observed: airGap.summary};
+    });
   } finally {
+    page.off("request", onAirGapRequest);
     for (const annotationId of createdAnnotationIds) {
       await page.context().request.delete(
         this.viewerUrl(`${DIAGNOSTICS_ENDPOINTS.serviceAnnotations}/${encodeURIComponent(annotationId)}`),

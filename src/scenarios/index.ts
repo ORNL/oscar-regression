@@ -293,6 +293,9 @@ import {
   adjudicateRecentOccupancyViaApi as _adjudicateRecentOccupancyViaApi,
   multiNodeFederation as _multiNodeFederation,
 } from "./sandbox-webrelay-federation.js";
+import {
+  concurrencyStress as _concurrencyStress,
+} from "./concurrency.js";
 
 export * from "./helpers.js";
 export * from "./phases.js";
@@ -378,6 +381,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
     windowStartIso: string;
   }): Promise<{laneName: string; occupancyObsId: string}> { return _adjudicateRecentOccupancyViaApi.call(this, options); }
   async multiNodeFederation(): Promise<void> { return _multiNodeFederation.call(this); }
+  async concurrencyStress(): Promise<void> { return _concurrencyStress.call(this); }
 
   private phaseFailedGate(phaseLabel: string, nextPhaseLabel: string, failureCountBeforePhase: number): boolean {
     if (!this.config.failFastPhase) return false;
@@ -425,9 +429,10 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await this.scenario("runtime-extensions", () => this.runtimeExtensions());
     await this.scenario("storage-health", () => this.storageHealth());
     await this.scenario("ten-year-scale", () => this.tenYearScale());
+    await this.scenario("concurrency-stress", () => this.concurrencyStress());
   }
 
-  /** Windows 11 + WSL 2 acceptance profile: cross-platform UI, API, diagnostics, extensions, Cargo UFF & 10-year scale. */
+  /** Windows 11 + WSL 2 acceptance profile: cross-platform UI, API, diagnostics, extensions, Cargo UFF, 10-year scale, concurrency & optional live adjudication parity. */
   async runWindowsAcceptance(): Promise<void> {
     const runIfWindowsSelected = async (name: string, operation: () => Promise<void>) => {
       if (this.config.scenarioFilter.size === 0 && !WINDOWS_ACCEPTANCE_SCENARIOS.has(name)) return;
@@ -454,6 +459,37 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await runIfWindowsSelected("runtime-extensions", () => this.runtimeExtensions());
     await runIfWindowsSelected("cargo-uff", () => this.cargoUffAdjudication());
     await runIfWindowsSelected("ten-year-scale", () => this.tenYearScale());
+    await runIfWindowsSelected("concurrency-stress", () => this.concurrencyStress());
+
+    const wantsWindowsAdjudication =
+      this.config.scenarioFilter.size === 0
+        ? WINDOWS_ACCEPTANCE_SCENARIOS.has("adjudication")
+        : this.config.scenarioFilter.has("adjudication");
+    if (wantsWindowsAdjudication) {
+      const emulatorAckReady =
+        Boolean(this.config.rpmEmulatorHost) &&
+        this.config.rpmEmulatorAcknowledgement === this.config.rpmEmulatorHost &&
+        this.config.rpmLaneMappingAcknowledgement ===
+          `${this.config.testRpmId}:${this.config.testLaneLabel}`;
+      if (emulatorAckReady || this.config.scenarioFilter.has("adjudication")) {
+        try {
+          await this.hardMutationPreflight();
+          await this.prepareReservedLane();
+          await runIfWindowsSelected("adjudication", () => this.adjudicationAndAlarmTransfer());
+        } finally {
+          try {
+            await this.restoreReservedLane();
+          } finally {
+            await this.alarmMediaProbe?.cleanup();
+            this.alarmMediaProbe = undefined;
+          }
+        }
+      } else {
+        process.stdout.write(
+          "[scenario] adjudication omitted in read-only windows-acceptance (set RPM_EMULATOR_TARGET_ACK and RPM_LANE_MAPPING_ACK to enable reserved-lane bulk adjudication on Windows)\n",
+        );
+      }
+    }
   }
 
   /** Phases 2 + 3 (Candidate-Fast pre-tag gate): all non-restarting mutations + ephemeral sandbox (no storage-lifecycle unless explicitly filtered). */

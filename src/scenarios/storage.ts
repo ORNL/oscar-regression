@@ -212,6 +212,15 @@ import {
   runTenYearScaleScenario,
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
+import {
+  ADVERSARIAL_STARTS_WITH_QUERY,
+  assessColdBootStorm,
+  COLD_BOOT_DIAGNOSTICS_MAX_MS,
+  COLD_BOOT_VEHICLE_SEARCH_MAX_MS,
+  type ColdBootProbeSample,
+} from "../hardening-oracles.js";
+import {OPERATOR_ASSESSMENT_ENDPOINTS} from "../operator-assessment.js";
+import {isV420Release, V420_ENDPOINTS} from "../v420-analytics-and-admin.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -1433,6 +1442,77 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
     } finally {
       this.metrics.setPhase("storage-lifecycle-post-restart");
     }
+
+    if (isV420Release(this.config.storageExpectedRelease)) {
+      await this.check({
+        scenario: "storage-lifecycle",
+        category: "cold-boot-storm",
+        action: "verify post-restart concurrent cold-boot contention storm across v4.2.0 diagnostics, vehicle-search, and host-admin APIs",
+        target: `${V420_ENDPOINTS.operationalAnalytics}, ${OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment}, ${V420_ENDPOINTS.subsystems}, /vehicle-search, and ${V420_ENDPOINTS.hostAdminStatus}`,
+        expected:
+          `all 5 concurrent cold-boot GETs return HTTP 200 with zero 5xx/timeouts, diagnostics/host-admin <= ${COLD_BOOT_DIAGNOSTICS_MAX_MS}ms, vehicle-search <= ${COLD_BOOT_VEHICLE_SEARCH_MAX_MS}ms, valid schemas, and backfill.processedMonths <= backfill.totalMonthsDiscovered`,
+      }, async () => {
+        const stormPage = await this.browser.oscarPage();
+        try {
+          const authHeader = `Basic ${Buffer.from(`${this.config.oscarUsername}:${this.config.oscarPassword}`).toString("base64")}`;
+          const timedStormGet = async (path: string, timeoutMs: number): Promise<ColdBootProbeSample> => {
+            const started = performance.now();
+            try {
+              const res = await stormPage.context().request.get(this.viewerUrl(path), {
+                headers: {Accept: "application/json", Authorization: authHeader},
+                timeout: timeoutMs,
+              });
+              const status = res.status();
+              const body: unknown = status === 200 ? await res.json().catch(() => null) : null;
+              await res.dispose();
+              return {status, durationMs: Math.round(performance.now() - started), body};
+            } catch (error) {
+              return {
+                status: 0,
+                durationMs: Math.round(performance.now() - started),
+                body: null,
+                error: describeError(error),
+              };
+            }
+          };
+
+          const [operationalAnalytics, operatorAssessment, subsystems, vehicleSearch, hostAdminStatus] =
+            await Promise.all([
+              timedStormGet(
+                `${V420_ENDPOINTS.operationalAnalytics}?windowDays=3650&granularity=monthly`,
+                COLD_BOOT_DIAGNOSTICS_MAX_MS + 10_000,
+              ),
+              timedStormGet(
+                `${OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment}?windowDays=30`,
+                COLD_BOOT_DIAGNOSTICS_MAX_MS + 10_000,
+              ),
+              timedStormGet(V420_ENDPOINTS.subsystems, COLD_BOOT_DIAGNOSTICS_MAX_MS + 10_000),
+              timedStormGet(
+                `/sensorhub/buckets/adjudication/vehicle-search?vehicleId=${ADVERSARIAL_STARTS_WITH_QUERY}&matchMode=startsWith&limit=50`,
+                COLD_BOOT_VEHICLE_SEARCH_MAX_MS + 10_000,
+              ),
+              timedStormGet(V420_ENDPOINTS.hostAdminStatus, COLD_BOOT_DIAGNOSTICS_MAX_MS + 10_000),
+            ]);
+
+          const assessment = assessColdBootStorm({
+            operationalAnalytics,
+            operatorAssessment,
+            subsystems,
+            vehicleSearch,
+            hostAdminStatus,
+          });
+          return {
+            passed: assessment.passed,
+            observed: assessment.failures.length > 0
+              ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+              : assessment.summary,
+          };
+        } finally {
+          await stormPage.close();
+        }
+      });
+    }
+
     if (this.config.storageBackupWorkflow !== "disabled" &&
         this.config.storageBackupMode === "single") {
       await this.check({scenario: "storage-lifecycle", category: "backup", action: "create and automatically verify backup",

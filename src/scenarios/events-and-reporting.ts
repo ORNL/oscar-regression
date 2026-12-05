@@ -514,6 +514,109 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         };
       });
     }
+    const extraOnlineLanes = this.config.expectedOnlineLanes.filter(
+      (laneName) => laneName !== this.config.testLaneLabel,
+    );
+    if (extraOnlineLanes.length > 0) {
+      await this.check({
+        scenario: "lane-video",
+        category: "video",
+        action: "verify live telemetry and HLS playback across all EXPECTED_ONLINE_LANES",
+        target: extraOnlineLanes.join(", "),
+        expected: "every additional active lane in EXPECTED_ONLINE_LANES paints live Gamma/Neutron waveforms and decodes advancing live HLS video",
+      }, async () => {
+        const summaries: string[] = [];
+        const failures: string[] = [];
+        let evidence = "";
+        for (const laneName of extraOnlineLanes) {
+          await this.goto(page, "/");
+          await this.ensureDashboardLaneStatusExpanded(page);
+          const laneCard = page.getByTestId(`lane-health-card-${laneName}`);
+          const hasCard = await laneCard.count() > 0;
+          if (hasCard) {
+            await laneCard.getByRole("link").first().click();
+          } else {
+            const laneSection = page.getByTestId("dashboard-widget-laneStatus");
+            const laneText = laneSection.getByText(laneName, {exact: true});
+            if (await laneText.count() === 0) {
+              failures.push(`${laneName}: Dashboard card not found`);
+              summaries.push(`${laneName}=missing`);
+              continue;
+            }
+            await laneText.first().click();
+          }
+          await page.waitForURL(/\/lane-view/);
+          const gammaCanvas = page.locator("#chart-view-gamma canvas").first();
+          const neutronCanvas = page.locator("#chart-view-neutron canvas").first();
+          await Promise.all([
+            gammaCanvas.waitFor({state: "visible", timeout: this.config.uiTimeoutMs}),
+            neutronCanvas.waitFor({state: "visible", timeout: this.config.uiTimeoutMs}),
+          ]);
+          const snapshots = await poll(
+            async () => ({
+              gamma: await this.chartCanvasSnapshot(gammaCanvas),
+              neutron: await this.chartCanvasSnapshot(neutronCanvas),
+            }),
+            ({gamma, neutron}) => liveLaneTelemetryChartsRendered(gamma, neutron),
+            {
+              timeoutMs: 30_000,
+              intervalMs: 500,
+              description: `${laneName} live Gamma and Neutron telemetry charts`,
+            },
+          ).catch(async () => ({
+            gamma: await this.chartCanvasSnapshot(gammaCanvas),
+            neutron: await this.chartCanvasSnapshot(neutronCanvas),
+          }));
+          const chartsOk = liveLaneTelemetryChartsRendered(snapshots.gamma, snapshots.neutron);
+          let videoOk = false;
+          let videoDesc = "not-ready";
+          try {
+            const video = page.locator("video").first();
+            const startedAt = Date.now();
+            await this.waitForLiveVideoReady(page, `${laneName} live camera video`, LIVE_VIDEO_MAX_STARTUP_MS);
+            const startupMs = Date.now() - startedAt;
+            const state = await video.evaluate((el: HTMLVideoElement) => ({
+              readyState: el.readyState,
+              width: el.videoWidth,
+              height: el.videoHeight,
+              paused: el.paused,
+              currentTime: el.currentTime,
+            }));
+            await page.waitForTimeout(1_500);
+            const later = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
+            const advanced = later > state.currentTime;
+            videoOk = assessLiveVideoStartupAndAdvance({
+              readyState: state.readyState,
+              width: state.width,
+              height: state.height,
+              paused: state.paused,
+              advanced,
+              startupMs,
+            });
+            videoDesc = `${state.width}x${state.height}(rs=${state.readyState},adv=${advanced},${startupMs}ms)`;
+          } catch (err) {
+            videoDesc = `err(${describeError(err)})`;
+          }
+          if (!chartsOk) {
+            failures.push(
+              `${laneName}: charts(gamma=${snapshots.gamma.gammaPlotPixels}px,neutron=${snapshots.neutron.neutronPlotPixels}px)`,
+            );
+          }
+          if (!videoOk) {
+            failures.push(`${laneName}: video=${videoDesc}`);
+          }
+          if ((!chartsOk || !videoOk) && !evidence) {
+            evidence = await this.screenshotOnFailure(page, `lane-video-expected-online-${safeName(laneName)}`);
+          }
+          summaries.push(`${laneName}(charts=${chartsOk},video=${videoDesc})`);
+        }
+        return {
+          passed: failures.length === 0,
+          observed: `${summaries.join("; ")}${failures.length ? ` | failures: ${failures.join("; ")}` : ""}`,
+          evidence,
+        };
+      });
+    }
   } finally {
     page.off("response", captureM3u8);
     await page.close();

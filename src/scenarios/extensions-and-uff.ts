@@ -93,9 +93,14 @@ import {
 import {
   assessVisualRuleEditorUi,
   isV420Release,
+  V420_ENDPOINTS,
   V420_UI_TESTIDS,
   VISUAL_RULE_EDITOR_MIN_BUILTIN_RULES,
 } from "../v420-analytics-and-admin.js";
+import {
+  assessVisualRuleEditorRoundTrip,
+  computeSafeNumericParameterEdit,
+} from "../hardening-oracles.js";
 import {assessKnownClearTamperBaseline, RpmEmulatorClient} from "../emulator.js";
 import {REQUIRED_OPERATIONAL_VIEW_KEYS} from "../lane-config.js";
 import {MetricsSampler} from "../metrics.js";
@@ -960,6 +965,247 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         const evidence = assessment.passed
           ? ""
           : await this.screenshotOnFailure(page, "runtime-extensions-visual-rule-editor-failed");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+
+      await this.check({
+        scenario: "runtime-extensions",
+        category: "diagnostics",
+        action: "verify OSCAR v4.2.0+ Visual 20-Rule Threshold Editor live edit persists across reload, keeps /diagnostics/subsystems healthy, and restores exact pre-test config",
+        target: "/extensions?tab=diagnostics (visual-editor-save-btn -> reload -> restore)",
+        expected: "editing an active built-in numeric threshold via Visual Rule Editor saves with HTTP 200, persists across page reload, /diagnostics/subsystems returns HTTP 200, and exact pre-test diagnostics config is restored cleanly",
+      }, async () => {
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const fetchExportPack = async (): Promise<{status: number; rawText: string; json: unknown}> => {
+          const res = await page.context().request.get(
+            this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.exportPack),
+            {headers: {Accept: "application/json"}},
+          );
+          const status = res.status();
+          const rawText = status === 200 ? await res.text() : "";
+          await res.dispose();
+          let json: unknown = null;
+          if (rawText) {
+            try {
+              json = JSON.parse(rawText);
+            } catch {
+              json = null;
+            }
+          }
+          return {status, rawText, json};
+        };
+
+        const extractCatalogParam = (
+          packJson: unknown,
+          ruleId: string,
+          paramName: string,
+        ): {
+          ruleId: string;
+          paramName: string;
+          effectiveValue: number;
+          minValue: number | null;
+          maxValue: number | null;
+          type: "INT" | "DOUBLE" | "FLOAT";
+        } | null => {
+          if (!packJson || typeof packJson !== "object") return null;
+          const catalog = (packJson as {activeRuleCatalog?: unknown}).activeRuleCatalog;
+          if (!Array.isArray(catalog)) return null;
+          const findInRule = (rule: unknown, wantedParam?: string) => {
+            if (!rule || typeof rule !== "object") return null;
+            const rec = rule as {ruleId?: unknown; enabled?: unknown; parameters?: unknown};
+            if (typeof rec.ruleId !== "string" || !Array.isArray(rec.parameters)) return null;
+            for (const p of rec.parameters) {
+              if (!p || typeof p !== "object") continue;
+              const pr = p as {
+                name?: unknown;
+                type?: unknown;
+                effectiveValue?: unknown;
+                defaultValue?: unknown;
+                minValue?: unknown;
+                maxValue?: unknown;
+              };
+              if (typeof pr.name !== "string") continue;
+              if (wantedParam && pr.name !== wantedParam) continue;
+              const pType = String(pr.type ?? "DOUBLE").toUpperCase();
+              if (pType === "BOOLEAN") continue;
+              const numVal = Number(pr.effectiveValue ?? pr.defaultValue);
+              if (!Number.isFinite(numVal)) continue;
+              const minVal = typeof pr.minValue === "number" && Number.isFinite(pr.minValue) ? pr.minValue : null;
+              const maxVal = typeof pr.maxValue === "number" && Number.isFinite(pr.maxValue) ? pr.maxValue : null;
+              return {
+                ruleId: rec.ruleId,
+                paramName: pr.name,
+                effectiveValue: numVal,
+                minValue: minVal,
+                maxValue: maxVal,
+                type: (pType === "INT" ? "INT" : pType === "FLOAT" ? "FLOAT" : "DOUBLE") as "INT" | "DOUBLE" | "FLOAT",
+              };
+            }
+            return null;
+          };
+          const preferredRule = catalog.find(
+            (item) => item && typeof item === "object" && (item as {ruleId?: unknown}).ruleId === ruleId,
+          );
+          const preferred = findInRule(preferredRule, paramName);
+          if (preferred) return preferred;
+          for (const rule of catalog) {
+            const fallback = findInRule(rule);
+            if (fallback) return fallback;
+          }
+          return null;
+        };
+
+        const preStatusRes = await page.context().request.get(
+          this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.status),
+          {headers: {Accept: "application/json"}},
+        );
+        const preStatusJson: unknown = preStatusRes.status() === 200 ? await preStatusRes.json().catch(() => null) : null;
+        await preStatusRes.dispose();
+        const preCustomDiagnostics =
+          String(extractDiagnosticsStatus(preStatusJson)?.source ?? "").toLowerCase() === "custom";
+
+        const preExport = await fetchExportPack();
+        const targetParam = extractCatalogParam(
+          preExport.json,
+          DIAGNOSTICS_CANARY_RULE_ID,
+          DIAGNOSTICS_CANARY_PARAM_NAME,
+        );
+        if (preExport.status !== 200 || !targetParam) {
+          return {
+            passed: false,
+            observed: `unable to snapshot active diagnostics rule parameter (export HTTP ${preExport.status})`,
+          };
+        }
+
+        const editedValue = computeSafeNumericParameterEdit(
+          targetParam.effectiveValue,
+          targetParam.minValue,
+          targetParam.maxValue,
+          targetParam.type,
+        );
+
+        let saveStatus = 0;
+        let reloadedUiValue: number | null = null;
+        let exportedValueAfterReload: number | null = null;
+        let subsystemsStatusAfterEdit = 0;
+        let restoreStatus = 0;
+        let restoredValueAfterCleanup: number | null = null;
+
+        try {
+          await this.goto(page, "/extensions?tab=diagnostics");
+          const editor = page.getByTestId(V420_UI_TESTIDS.diagnosticsVisualRuleEditor);
+          await editor.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+
+          const paramInput = editor
+            .getByTestId(`rule-param-${targetParam.ruleId}-${targetParam.paramName}`)
+            .locator("input")
+            .first();
+          await paramInput.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          await paramInput.scrollIntoViewIfNeeded();
+          await paramInput.fill(String(editedValue));
+
+          const saveBtn = editor.getByTestId("visual-editor-save-btn");
+          await poll(
+            async () => !(await saveBtn.isDisabled()),
+            Boolean,
+            {timeoutMs: 8_000, intervalMs: 100, description: "visual-editor-save-btn enabled after numeric edit"},
+          );
+
+          const uploadResponsePromise = page.waitForResponse(
+            (res) =>
+              res.request().method() === "POST" &&
+              res.url().includes(DIAGNOSTICS_EXTENSION_ENDPOINTS.upload),
+            {timeout: 20_000},
+          );
+          await saveBtn.click();
+          const uploadRes = await uploadResponsePromise;
+          saveStatus = uploadRes.status();
+          await editor.getByTestId("visual-editor-action-success")
+            .waitFor({state: "visible", timeout: 15_000})
+            .catch(() => undefined);
+
+          // Reload /extensions?tab=diagnostics and verify edited value persisted
+          await page.reload({waitUntil: "domcontentloaded"});
+          const reloadedEditor = page.getByTestId(V420_UI_TESTIDS.diagnosticsVisualRuleEditor);
+          await reloadedEditor.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          const reloadedInput = reloadedEditor
+            .getByTestId(`rule-param-${targetParam.ruleId}-${targetParam.paramName}`)
+            .locator("input")
+            .first();
+          await reloadedInput.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          const rawReloaded = (await reloadedInput.inputValue().catch(() => "")).trim();
+          const parsedReloaded = Number(rawReloaded);
+          reloadedUiValue = Number.isFinite(parsedReloaded) ? parsedReloaded : null;
+
+          const postExport = await fetchExportPack();
+          const postParam = extractCatalogParam(postExport.json, targetParam.ruleId, targetParam.paramName);
+          exportedValueAfterReload = postParam ? postParam.effectiveValue : null;
+
+          const subRes = await page.context().request.get(this.viewerUrl(V420_ENDPOINTS.subsystems), {
+            headers: {Accept: "application/json"},
+          });
+          subsystemsStatusAfterEdit = subRes.status();
+          await subRes.dispose();
+        } finally {
+          try {
+            if (preCustomDiagnostics && preExport.rawText) {
+              const restoreRes = await page.context().request.post(
+                this.viewerUrl(
+                  `${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=oscar-site-diagnostics-pack.json`,
+                ),
+                {
+                  headers: {...extHeaders, "Content-Type": "application/json"},
+                  data: preExport.rawText,
+                },
+              );
+              restoreStatus = restoreRes.status();
+              await restoreRes.dispose();
+            } else {
+              const resetRes = await page.context().request.post(
+                this.viewerUrl(DIAGNOSTICS_EXTENSION_ENDPOINTS.action),
+                {
+                  headers: {...extHeaders, "Content-Type": "application/json"},
+                  data: {action: "reset"},
+                },
+              );
+              restoreStatus = resetRes.status();
+              await resetRes.dispose();
+            }
+            const verifiedExport = await fetchExportPack();
+            const restoredParam = extractCatalogParam(
+              verifiedExport.json,
+              targetParam.ruleId,
+              targetParam.paramName,
+            );
+            restoredValueAfterCleanup = restoredParam ? restoredParam.effectiveValue : null;
+          } catch {
+            // Preserve restoreStatus=0 so oracle fails closed if restore threw
+          }
+        }
+
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const assessment = assessVisualRuleEditorRoundTrip({
+          ruleId: targetParam.ruleId,
+          paramName: targetParam.paramName,
+          initialValue: targetParam.effectiveValue,
+          editedValue,
+          saveStatus,
+          reloadedUiValue,
+          exportedValueAfterReload,
+          subsystemsStatusAfterEdit,
+          restoreStatus,
+          restoredValueAfterCleanup,
+          newPageErrors: afterPageErrors - beforePageErrors,
+        });
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "runtime-extensions-visual-rule-editor-roundtrip-failed");
         return {
           passed: assessment.passed,
           observed: assessment.failures.length > 0

@@ -30,7 +30,7 @@ profile=${1:-smoke}
 shift || true
 case "$profile" in
   smoke|candidate-fast|windows-acceptance|full|3.9.2-release|3.11.0-release|restore-drill) ;;
-  *) echo "Usage: $0 [smoke|candidate-fast|windows-acceptance|full|3.9.2-release|3.11.0-release|restore-drill] [--scenario name[,name...]] [--fail-fast-phase]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [smoke|candidate-fast|windows-acceptance|full|3.9.2-release|3.11.0-release|restore-drill] [--scenario name[,name...]] [--fail-fast-phase] [--fail-on-skip]" >&2; exit 2 ;;
 esac
 
 endurance_units_to_restore=()

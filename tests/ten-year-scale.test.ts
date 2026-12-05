@@ -426,6 +426,7 @@ function createMockConfig(overrides: Partial<SuiteConfig> = {}): SuiteConfig {
     testLaneLabel: "Lane50",
     expectedLaneCount: 50,
     expectedCameraCount: 50,
+    expectedOnlineLanes: [],
     operationalViewWorkflow: "auto",
     oscarLaneConfigPath: "fixtures/oscar-50-lane-config.csv",
     headless: true,
@@ -649,6 +650,20 @@ test("runTenYearScaleScenario executes all 10-year scale API pathways and multi-
       if (parsed.pathname === "/sensorhub/buckets/adjudication/vehicle-search") {
         const limit = Number(parsed.searchParams.get("limit") || "25");
         const vid = parsed.searchParams.get("vehicleId");
+        const matchMode = parsed.searchParams.get("matchMode") || "contains";
+        if (vid === "OOLU" || vid === "OLU0") {
+          const totalMatched = vid === "OOLU" ? 420 : 210;
+          const count = Math.min(limit, totalMatched);
+          return makeResp(200, JSON.stringify({
+            totalMatched,
+            truncated: totalMatched > limit,
+            passes: Array.from({length: count}, (_, i) => ({
+              occupancyObsId: `${matchMode}-${i}`,
+              vehicleId: `OOLU0${String(100000 + i)}`,
+              normalizedVehicleId: `OOLU0${String(100000 + i)}`,
+            })),
+          }));
+        }
         if (vid) {
           return makeResp(200, JSON.stringify({
             totalMatched: 9,
@@ -791,8 +806,8 @@ test("runTenYearScaleScenario executes all 10-year scale API pathways and multi-
   const failed = outcomes.filter((o) => o.status === "incorrect");
   assert.deepEqual(failed, [], `Expected zero failed outcomes, got: ${JSON.stringify(failed)}`);
   const passedCount = outcomes.filter((o) => o.status === "correct").length;
-  // 1 activation + 2 vehicle-search + 1 eml + 1 lane42 + 4 decade bands + 1 alarm count + 1 spatial + 8 reports + 1 uff + 1 support bundle + 1 security = 22 correct checks (+ 1 cleanly skipped UI check)
-  assert.equal(passedCount, 22);
+  // 1 activation + 3 vehicle-search (exact/wildcard + adversarial OOLU/OLU0/burst) + 1 eml + 1 lane42 + 4 decade bands + 1 alarm count + 1 spatial + 8 reports + 1 uff + 1 support bundle + 1 security = 23 correct checks (+ 1 cleanly skipped UI check)
+  assert.equal(passedCount, 23);
   assert.equal(outcomes.filter((o) => o.status === "skipped").length, 1);
   assert.equal(reportCounter, 8);
 });
