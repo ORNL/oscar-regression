@@ -222,6 +222,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
   const extHeaders = {"X-Requested-With": "OSCAR-Viewer"};
   const diagCsrfHeaders = {"X-Requested-With": "XMLHttpRequest"};
   const requireDiagnosticsExtension = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2);
+  const requireDiagnosticsActiveCatalog = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 3);
   const mapFileName = "regression-region.pmtiles";
   const certFileName = "regression-ephemeral-ca.pem";
   let preOcrCustom = false;
@@ -302,13 +303,29 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     await this.check({
       scenario: "runtime-extensions",
       category: "ocr",
-      action: "upload regional OCR plate-rules pack and verify live OcrRuntimeRegistry activation",
+      action: "round-trip OCR starter template ZIP and upload regional plate-rules pack",
       target: "/sensorhub/oscar/extensions/ocr/upload",
-      expected: "HTTP 200 with ocr.customActive=true and plateRuleSetId=regression-gcc-rules-v1",
+      expected: "HTTP 200 on verbatim ocr-pack.zip template re-upload, HTTP 200 on plate-rules.json with ocr.customActive=true and plateRuleSetId=regression-gcc-rules-v1",
     }, async () => {
       if (preOcrCustom) {
         return {passed: true, observed: "preserved pre-existing custom OCR override"};
       }
+      const ocrTplRes = await page.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/extensions/templates/ocr-pack.zip"),
+      );
+      const ocrTplStatus = ocrTplRes.status();
+      const ocrTplBytes = ocrTplRes.ok() ? await ocrTplRes.body() : Buffer.alloc(0);
+      await ocrTplRes.dispose();
+      const ocrTplUpRes = await page.context().request.post(
+        this.viewerUrl("/sensorhub/oscar/extensions/ocr/upload?filename=oscar-ocr-pack-template.zip"),
+        {
+          headers: {...extHeaders, "Content-Type": "application/octet-stream"},
+          data: ocrTplBytes,
+        },
+      );
+      const ocrTplUpStatus = ocrTplUpRes.status();
+      await ocrTplUpRes.dispose();
+
       const payload = Buffer.from(JSON.stringify({
         ruleSetId: "regression-gcc-rules-v1",
         description: "Regression Numeric & Multilingual Plate Rules",
@@ -328,11 +345,12 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       const body = upRes.ok() ? (await upRes.json()) as {ocr?: {customActive?: boolean; plateRuleSetId?: string}} : {};
       const status = upRes.status();
       await upRes.dispose();
-      const passed = status === 200 && body.ocr?.customActive === true &&
+      const passed = ocrTplStatus === 200 && ocrTplUpStatus === 200 &&
+        status === 200 && body.ocr?.customActive === true &&
         body.ocr?.plateRuleSetId === "regression-gcc-rules-v1";
       return {
         passed,
-        observed: `HTTP ${status}; customActive=${String(body.ocr?.customActive)}; ruleSetId=${String(body.ocr?.plateRuleSetId)}`,
+        observed: `tplDownload=${ocrTplStatus} (${ocrTplBytes.length}B); tplReupload=${ocrTplUpStatus}; customUpload=${status}; customActive=${String(body.ocr?.customActive)}; ruleSetId=${String(body.ocr?.plateRuleSetId)}`,
       };
     });
 
@@ -407,13 +425,29 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     await this.check({
       scenario: "runtime-extensions",
       category: "spectroscopy",
-      action: "upload custom photopeak isotope library and toggle fallback/override mode",
+      action: "round-trip isotope library template, upload custom photopeak library, and toggle fallback/override mode",
       target: "/sensorhub/oscar/extensions/spectroscopy/upload",
-      expected: "HTTP 200 with spectroscopy.customActive=true and mode switch to override",
+      expected: "HTTP 200 on verbatim isotope-library.json template re-upload, HTTP 200 on custom upload with spectroscopy.customActive=true and mode switch to override",
     }, async () => {
       if (preSpecCustom) {
         return {passed: true, observed: "preserved pre-existing custom spectroscopy override"};
       }
+      const isoTplRes = await page.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/extensions/templates/isotope-library.json"),
+      );
+      const isoTplStatus = isoTplRes.status();
+      const isoTplBytes = isoTplRes.ok() ? await isoTplRes.body() : Buffer.alloc(0);
+      await isoTplRes.dispose();
+      const isoTplUpRes = await page.context().request.post(
+        this.viewerUrl("/sensorhub/oscar/extensions/spectroscopy/upload?filename=oscar-isotope-library-template.json&executionMode=fallback"),
+        {
+          headers: {...extHeaders, "Content-Type": "application/octet-stream"},
+          data: isoTplBytes,
+        },
+      );
+      const isoTplUpStatus = isoTplUpRes.status();
+      await isoTplUpRes.dispose();
+
       const libBuf = Buffer.from(JSON.stringify({
         schemaVersion: 1,
         libraryId: "regression-riid-v1",
@@ -445,12 +479,13 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         ? (await modeRes.json()) as {spectroscopy?: {customActive?: boolean; executionMode?: string}}
         : {};
       await modeRes.dispose();
-      const passed = upStatus === 200 && modeStatus === 200 &&
+      const passed = isoTplStatus === 200 && isoTplUpStatus === 200 &&
+        upStatus === 200 && modeStatus === 200 &&
         modeJson.spectroscopy?.customActive === true &&
         modeJson.spectroscopy?.executionMode === "override";
       return {
         passed,
-        observed: `upload=${upStatus}; mode=${modeStatus}; executionMode=${String(modeJson.spectroscopy?.executionMode)}`,
+        observed: `tplDownload=${isoTplStatus}; tplReupload=${isoTplUpStatus}; upload=${upStatus}; mode=${modeStatus}; executionMode=${String(modeJson.spectroscopy?.executionMode)}`,
       };
     });
 
@@ -507,13 +542,29 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     await this.check({
       scenario: "runtime-extensions",
       category: "policy-packs",
-      action: "reject reserved disposition code override and activate/export valid policy pack",
+      action: "reject reserved disposition code override, round-trip policy template & export, and activate valid policy pack",
       target: "/sensorhub/oscar/extensions/policy-packs/upload",
-      expected: "HTTP 400 on reserved Code 1 override, HTTP 200 on Code 741 policy pack, and matching JSON export",
+      expected: "HTTP 400 on reserved Code 1 override, HTTP 200 on verbatim template re-upload, HTTP 200 on Code 741 policy pack, matching JSON export, and HTTP 200 on verbatim export re-upload",
     }, async () => {
       if (prePolicyCustom) {
         return {passed: true, observed: "preserved pre-existing custom policy pack override"};
       }
+      const polTplRes = await page.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/extensions/templates/policy-pack.json"),
+      );
+      const polTplStatus = polTplRes.status();
+      const polTplBytes = polTplRes.ok() ? await polTplRes.body() : Buffer.alloc(0);
+      await polTplRes.dispose();
+      const polTplUpRes = await page.context().request.post(
+        this.viewerUrl("/sensorhub/oscar/extensions/policy-packs/upload?filename=oscar-policy-pack-template.json"),
+        {
+          headers: {...extHeaders, "Content-Type": "application/octet-stream"},
+          data: polTplBytes,
+        },
+      );
+      const polTplUpStatus = polTplUpRes.status();
+      await polTplUpRes.dispose();
+
       const badPolicy = Buffer.from(JSON.stringify({
         schemaVersion: 1,
         packId: "bad-reserved",
@@ -554,12 +605,25 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       const expStatus = expRes.status();
       const expText = expRes.ok() ? await expRes.text() : "";
       await expRes.dispose();
-      const passed = badStatus === 400 && upStatus === 200 &&
+
+      const expReupRes = await page.context().request.post(
+        this.viewerUrl("/sensorhub/oscar/extensions/policy-packs/upload?filename=oscar-policy-pack-export.json"),
+        {
+          headers: {...extHeaders, "Content-Type": "application/octet-stream"},
+          data: Buffer.from(expText, "utf8"),
+        },
+      );
+      const expReupStatus = expReupRes.status();
+      await expReupRes.dispose();
+
+      const passed = polTplStatus === 200 && polTplUpStatus === 200 &&
+        badStatus === 400 && upStatus === 200 &&
         upJson.policyPacks?.customActive === true &&
-        expStatus === 200 && expText.includes("Regression Verified Medical Permit");
+        expStatus === 200 && expText.includes("Regression Verified Medical Permit") &&
+        expReupStatus === 200;
       return {
         passed,
-        observed: `reservedRejected=${badStatus}; upload=${upStatus}; export=${expStatus}`,
+        observed: `tplDownload=${polTplStatus}; tplReupload=${polTplUpStatus}; reservedRejected=${badStatus}; upload=${upStatus}; export=${expStatus}; exportReupload=${expReupStatus}`,
       };
     });
 
@@ -690,6 +754,8 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         await badUploadRes.dispose();
         const postInvalidStatus = await fetchJsonObs(DIAGNOSTICS_EXTENSION_ENDPOINTS.status);
 
+        let templateRoundTripUploadStatus: number | undefined;
+        let exportRoundTripUploadStatus: number | undefined;
         let validUpload: DiagnosticsExtHttpObservation | undefined;
         let rulesAfterUpload: DiagnosticsExtHttpObservation | undefined;
         let resetAction: DiagnosticsExtHttpObservation | undefined;
@@ -700,6 +766,29 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           let resetCompleted = false;
           try {
             uploadedCustomDiagnostics = true;
+            if (templatePack.status === 200 && templatePack.body !== null) {
+              const tplUpRes = await page.context().request.post(
+                this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=oscar-diagnostics-pack-template.json`),
+                {
+                  headers: {...diagCsrfHeaders, "Content-Type": "application/octet-stream"},
+                  data: Buffer.from(JSON.stringify(templatePack.body), "utf8"),
+                },
+              );
+              templateRoundTripUploadStatus = tplUpRes.status();
+              await tplUpRes.dispose();
+            }
+            if (exportPack.status === 200 && exportPack.body !== null) {
+              const expUpRes = await page.context().request.post(
+                this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=oscar-diagnostics-pack-export.json`),
+                {
+                  headers: {...diagCsrfHeaders, "Content-Type": "application/octet-stream"},
+                  data: Buffer.from(JSON.stringify(exportPack.body), "utf8"),
+                },
+              );
+              exportRoundTripUploadStatus = expUpRes.status();
+              await expUpRes.dispose();
+            }
+
             const upRes = await page.context().request.post(
               this.viewerUrl(`${DIAGNOSTICS_EXTENSION_ENDPOINTS.upload}?filename=reg-diag-tuning.json`),
               {
@@ -762,6 +851,9 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           baselineRules,
           templatePack,
           exportPack,
+          ...(requireDiagnosticsActiveCatalog ? {requireActiveRuleCatalog: true} : {}),
+          ...(templateRoundTripUploadStatus !== undefined ? {templateRoundTripUploadStatus} : {}),
+          ...(exportRoundTripUploadStatus !== undefined ? {exportRoundTripUploadStatus} : {}),
           unauthGetExportStatus: unauthExport.status,
           unauthPostUploadStatus: unauthUpload.status,
           unauthPostActionStatus: unauthAction.status,

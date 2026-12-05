@@ -483,3 +483,52 @@ test("diagnostics pack builders, schema validator, parameter extractor, and v4.1
   assert.equal(isReleaseAtLeast("4.1.2", 4, 1, 2), true);
   assert.equal(isReleaseAtLeast("4.2.0", 4, 1, 2), true);
 });
+
+test("diagnostics-extension: enforces 20-rule activeRuleCatalog and verbatim round-trip uploads on >= 4.1.3", () => {
+  const catalog20 = Array.from({length: 20}, (_, idx) => ({
+    ruleId: idx === 19 ? "oscar.builtin.gamma.seasonal-and-yoy" : `oscar.builtin.rule.${idx + 1}`,
+    targetDtc: idx === 19 ? "DIAG-GAMMA-SEASONAL" : `DIAG-RULE-${idx + 1}`,
+    displayName: `Rule ${idx + 1}`,
+    enabled: true,
+    parameters: [
+      {name: "threshold", type: "DOUBLE", defaultValue: 10, effectiveValue: 10, minValue: 1, maxValue: 100},
+    ],
+  }));
+
+  const happyObs = makeHappyObservation({
+    initialStatus: {status: 200, body: {diagnostics: makeBuiltinDiagnosticsStatus({builtinRuleCount: 20, totalRuleCount: 20})}},
+    templatePack: {status: 200, body: {...buildValidDiagnosticsTuningPack(20.0), activeRuleCatalog: catalog20}},
+    exportPack: {
+      status: 200,
+      body: {
+        schema: DIAGNOSTICS_PACK_SCHEMA,
+        version: DIAGNOSTICS_PACK_VERSION,
+        packId: "oscar-site-diagnostics-pack",
+        packVersion: "1.0.0",
+        disabledRuleIds: [],
+        ruleParameterOverrides: {},
+        activeRuleCatalog: catalog20,
+      },
+    },
+    requireActiveRuleCatalog: true,
+    templateRoundTripUploadStatus: 200,
+    exportRoundTripUploadStatus: 200,
+  });
+  const happyRes = assessDiagnosticsRuntimeExtension(happyObs);
+  assert.equal(happyRes.passed, true, happyRes.failures.join("; "));
+
+  const missingCatRes = assessDiagnosticsRuntimeExtension(makeHappyObservation({
+    initialStatus: {status: 200, body: {diagnostics: makeBuiltinDiagnosticsStatus({builtinRuleCount: 20, totalRuleCount: 20})}},
+    requireActiveRuleCatalog: true,
+  }));
+  assert.equal(missingCatRes.passed, false);
+  assert.ok(missingCatRes.failures.some((f) => f.includes("template.activeRuleCatalog must be an array")));
+  assert.ok(missingCatRes.failures.some((f) => f.includes("export.activeRuleCatalog must be an array")));
+
+  const badRoundTripRes = assessDiagnosticsRuntimeExtension({
+    ...happyObs,
+    exportRoundTripUploadStatus: 400,
+  });
+  assert.equal(badRoundTripRes.passed, false);
+  assert.ok(badRoundTripRes.failures.some((f) => f.includes("verbatim round-trip POST export")));
+});
