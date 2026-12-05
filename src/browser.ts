@@ -78,6 +78,7 @@ export class BrowserHarness {
   private scenario = "browser";
   private readonly expectedMissingObservationIds = new Set<string>();
   private readonly expectedHistoricalClipDates = new Set<string>();
+  private readonly expectedHttpStatuses = new Map<number, number>();
   private alarmTransferCameraFixtureValue: AlarmTransferCameraFixture | undefined;
 
   constructor(private readonly config: SuiteConfig, private readonly reporter: RunReporter) {}
@@ -318,16 +319,18 @@ export class BrowserHarness {
     if (!this.oscarContext) throw new Error("OSCAR browser context is unavailable");
     const page = await this.oscarContext.newPage();
     try {
-      await page.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
-      const username = page.getByLabel("Username");
-      if (await username.isVisible().catch(() => false)) {
-        await username.fill(this.config.oscarUsername);
-        await page.getByLabel("Password").fill(this.config.oscarPassword);
-        await Promise.all([
-          page.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
-          page.getByRole("button", {name: "Sign in", exact: true}).click(),
-        ]);
-      }
+      await this.withExpectedHttpStatuses([401], async () => {
+        await page.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
+        const username = page.getByLabel("Username");
+        if (await username.isVisible().catch(() => false)) {
+          await username.fill(this.config.oscarUsername);
+          await page.getByLabel("Password").fill(this.config.oscarPassword);
+          await Promise.all([
+            page.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
+            page.getByRole("button", {name: "Sign in", exact: true}).click(),
+          ]);
+        }
+      });
       const response = await this.oscarContext.request.get(`${this.config.oscarBaseUrl}/session`);
       if (!response.ok()) throw new Error(`OSCAR session verification returned ${response.status()}`);
       const session = await response.json() as {username?: string};
@@ -361,10 +364,14 @@ export class BrowserHarness {
         "Service Worker registration failed: SecurityError",
         "Failed to load resource: the server responded with a status of 404",
         "MUI X: useResizeContainer",
+        "[PWA] Notification permissions not granted",
       ].some((fragment) => text.includes(fragment));
+      const expectedStatusNoise = [...this.expectedHttpStatuses.keys()].some((status) =>
+        text.includes(`Failed to load resource: the server responded with a status of ${status}`),
+      );
       const expectedMissingObservation = this.expectedMissingObservationIds.size > 0 &&
         text.includes("Unable to resolve event by occupancy observation ID");
-      if (!expectedHeadlessNoise && !expectedMissingObservation)
+      if (!expectedHeadlessNoise && !expectedStatusNoise && !expectedMissingObservation)
         this.reporter.error(this.scenario, `${source}-console`, text, "", "warning");
     });
     page.on("response", (response) => {
@@ -621,6 +628,21 @@ export class BrowserHarness {
       if (!state?.renderQrFrame) throw new Error("Deterministic camera preview has not started");
       state.renderQrFrame();
     });
+  }
+
+  async withExpectedHttpStatuses<T>(statuses: readonly number[], operation: () => Promise<T>): Promise<T> {
+    for (const status of statuses) {
+      this.expectedHttpStatuses.set(status, (this.expectedHttpStatuses.get(status) ?? 0) + 1);
+    }
+    try {
+      return await operation();
+    } finally {
+      for (const status of statuses) {
+        const next = (this.expectedHttpStatuses.get(status) ?? 1) - 1;
+        if (next <= 0) this.expectedHttpStatuses.delete(status);
+        else this.expectedHttpStatuses.set(status, next);
+      }
+    }
   }
 
   async withExpectedMissingObservation<T>(observationId: string, operation: () => Promise<T>): Promise<T> {

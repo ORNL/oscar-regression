@@ -1,5 +1,6 @@
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {randomBytes} from "node:crypto";
+import {sshNoMuxOptions} from "./ssh-mux.js";
 
 const TARGET_PATTERN = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\])$/;
 const RELEASE_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
@@ -68,6 +69,7 @@ function sshOptions(identityFile?: string): string[] {
     "-o", "ConnectTimeout=10",
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=2",
+    ...sshNoMuxOptions(),
     ...(identityFile ? ["-o", "IdentitiesOnly=yes", "-i", identityFile] : []),
   ];
 }

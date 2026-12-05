@@ -37,16 +37,50 @@ endurance_units_to_restore=()
 hub_maintenance_target=""
 hub_maintenance_slug=""
 hub_maintenance_active=0
+backup_timer_ssh_target=""
+backup_timer_ssh_identity=""
+backup_timer_paused=0
+ssh_control_dir=""
+ssh_mux_targets=()
 
 read_dotenv_var() {
   local key=$1
   awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' .env 2>/dev/null | tr -d '\r'
 }
 
+if [[ "${OSCAR_SSH_MUX:-1}" != "0" ]] && command -v ssh >/dev/null 2>&1; then
+  ssh_control_dir=$(mktemp -d /tmp/oscar-mux.XXXXXX)
+  chmod 0700 "$ssh_control_dir"
+  export OSCAR_SSH_CONTROL_DIR="$ssh_control_dir"
+fi
+
+ssh_mux_flags() {
+  local target=$1
+  local identity=${2:-}
+  local -a flags=(-o BatchMode=yes -o ConnectTimeout=8)
+  if [[ -n "$ssh_control_dir" ]]; then
+    flags+=(-o ControlMaster=auto -o "ControlPath=$ssh_control_dir/s-%C" -o ControlPersist=180 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+  fi
+  if [[ -n "$identity" ]]; then
+    flags+=(-o IdentitiesOnly=yes -i "$identity")
+  fi
+  printf '%s\0' "${flags[@]}"
+}
+
 cleanup_regression_session() {
   local rc=$?
+  if [[ "$backup_timer_paused" == "1" && -n "$backup_timer_ssh_target" ]]; then
+    local -a tflags=(-o BatchMode=yes -o ConnectTimeout=8)
+    [[ -n "$ssh_control_dir" ]] && tflags+=(-o "ControlPath=$ssh_control_dir/s-%C")
+    [[ -n "$backup_timer_ssh_identity" ]] && tflags+=(-o IdentitiesOnly=yes -i "$backup_timer_ssh_identity")
+    ssh "${tflags[@]}" "$backup_timer_ssh_target" \
+      "sudo -n systemctl start oscar-continual-backup.timer" >/dev/null 2>&1 || true
+    backup_timer_paused=0
+  fi
   if [[ "$hub_maintenance_active" == "1" && -n "$hub_maintenance_target" && -n "$hub_maintenance_slug" ]]; then
-    ssh -o ConnectTimeout=5 -o BatchMode=yes "$hub_maintenance_target" \
+    local -a hflags=(-o ConnectTimeout=5 -o BatchMode=yes)
+    [[ -n "$ssh_control_dir" ]] && hflags+=(-o "ControlPath=$ssh_control_dir/s-%C")
+    ssh "${hflags[@]}" "$hub_maintenance_target" \
       "sudo /opt/oscar-federation-hub/oscar-hub.sh maintenance off '$hub_maintenance_slug'" >/dev/null 2>&1 || true
     hub_maintenance_active=0
   fi
@@ -54,6 +88,13 @@ cleanup_regression_session() {
     for unit in "${endurance_units_to_restore[@]}"; do
       systemctl --user start "$unit" >/dev/null 2>&1 || true
     done
+  fi
+  if [[ -n "$ssh_control_dir" ]]; then
+    for target in "${ssh_mux_targets[@]}"; do
+      ssh -o BatchMode=yes -o "ControlPath=$ssh_control_dir/s-%C" -O exit "$target" >/dev/null 2>&1 || true
+    done
+    rm -rf -- "$ssh_control_dir" 2>/dev/null || true
+    ssh_control_dir=""
   fi
   return "$rc"
 }
@@ -77,6 +118,33 @@ if [[ "${OSCAR_SKIP_ENDURANCE_HANDOFF:-0}" != "1" ]] \
   fi
 fi
 
+# Host Isolation Envelope: pause scheduled continual-backup timer on Linux targets during mutating runs
+# so timer ticks never race storage-lifecycle locks; unconditionally restored in cleanup_regression_session.
+if [[ "${OSCAR_SKIP_BACKUP_TIMER_QUIESCE:-0}" != "1" ]] \
+  && [[ "$profile" == "full" || "$profile" == "3.9.2-release" || "$profile" == "3.11.0-release" || "$profile" == "restore-drill" ]]; then
+  oscar_target="${OSCAR_SSH_TARGET:-$(read_dotenv_var OSCAR_SSH_TARGET)}"
+  oscar_release_dir="${OSCAR_RELEASE_DIR:-$(read_dotenv_var OSCAR_RELEASE_DIR)}"
+  oscar_identity="${SSH_IDENTITY_FILE:-$(read_dotenv_var SSH_IDENTITY_FILE)}"
+  if [[ -n "$oscar_target" && "$oscar_release_dir" == /* ]]; then
+    ssh_mux_targets+=("$oscar_target")
+    mapfile -d '' -t bflags < <(ssh_mux_flags "$oscar_target" "$oscar_identity")
+    if ssh "${bflags[@]}" "$oscar_target" \
+      "if sudo -n systemctl is-active --quiet oscar-continual-backup.timer 2>/dev/null; then
+         sudo -n systemctl stop oscar-continual-backup.timer
+         for _ in \$(seq 1 60); do
+           sudo -n systemctl is-active --quiet oscar-continual-backup.service 2>/dev/null || break
+           sleep 1
+         done
+         printf PAUSED
+       fi" 2>/dev/null | grep -Fq 'PAUSED'; then
+      backup_timer_ssh_target="$oscar_target"
+      backup_timer_ssh_identity="$oscar_identity"
+      backup_timer_paused=1
+      echo "[isolation] Paused remote oscar-continual-backup.timer for $profile (will restore on exit)."
+    fi
+  fi
+fi
+
 # Optional automatic Federation Hub Maintenance / Testing Mode banner during non-smoke regression runs
 if [[ "${OSCAR_SKIP_HUB_MAINTENANCE:-0}" != "1" ]] && [[ "$profile" != "smoke" ]]; then
   hub_maintenance_target="${HUB_MAINTENANCE_SSH_TARGET:-$(read_dotenv_var HUB_MAINTENANCE_SSH_TARGET)}"
@@ -95,9 +163,11 @@ if [[ "${OSCAR_SKIP_HUB_MAINTENANCE:-0}" != "1" ]] && [[ "$profile" != "smoke" ]
     done
   fi
   if [[ -n "$hub_maintenance_target" && -n "$hub_maintenance_slug" && "$hub_maintenance_slug" =~ ^[a-z0-9-]+$ ]]; then
+    ssh_mux_targets+=("$hub_maintenance_target")
     maint_reason="${HUB_MAINTENANCE_REASON:-Down for automated OSCAR regression testing ($profile)}"
     printf -v maint_reason_q '%q' "$maint_reason"
-    if ssh -o ConnectTimeout=5 -o BatchMode=yes "$hub_maintenance_target" \
+    mapfile -d '' -t hflags < <(ssh_mux_flags "$hub_maintenance_target")
+    if ssh "${hflags[@]}" "$hub_maintenance_target" \
       "sudo /opt/oscar-federation-hub/oscar-hub.sh maintenance on '$hub_maintenance_slug' --reason $maint_reason_q" >/dev/null 2>&1; then
       hub_maintenance_active=1
       echo "[maintenance] Enabled Federation Hub Testing/Maintenance Mode for '$hub_maintenance_slug' (Hub Admins bypass)."

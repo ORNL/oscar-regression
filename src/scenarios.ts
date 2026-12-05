@@ -11,6 +11,7 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "./browser.js";
 import {boundedFetch, type BoundedFetchResult} from "./bounded-fetch.js";
+import {sshMuxOptions} from "./ssh-mux.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -4028,6 +4029,7 @@ export class RegressionScenarios {
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=yes",
         "-o", "ConnectTimeout=10",
+        ...sshMuxOptions(this.config.oscarSshTarget, this.config.sshIdentityFile),
         ...(this.config.sshIdentityFile
           ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
           : []),
@@ -5041,12 +5043,16 @@ export class RegressionScenarios {
             checkEngineBannerTop,
             checkEngineBannerVisible: checkEngineBannerTop !== null,
           };
-        }).catch(() => ({
-          eventsTop: null as number | null,
-          healthSectionTop: null as number | null,
-          checkEngineBannerTop: null as number | null,
-          checkEngineBannerVisible: false,
-        }));
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/ReferenceError|TypeError|SyntaxError|__name/i.test(msg)) throw err;
+          return {
+            eventsTop: null as number | null,
+            healthSectionTop: null as number | null,
+            checkEngineBannerTop: null as number | null,
+            checkEngineBannerVisible: false,
+          };
+        });
 
         const parseAriaExpanded = (val: string | null): boolean | null =>
           val === "true" ? true : val === "false" ? false : null;
@@ -8320,13 +8326,17 @@ export class RegressionScenarios {
                 openQueueBtnVisible,
                 openQueueHref: queueEl?.getAttribute("href") ?? null,
               };
-            }).catch(() => ({
-              bannerVisible: false,
-              openLaneBtnVisible: false,
-              openLaneHref: null as string | null,
-              openQueueBtnVisible: false,
-              openQueueHref: null as string | null,
-            }))
+            }).catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/ReferenceError|TypeError|SyntaxError|__name/i.test(msg)) throw err;
+              return {
+                bannerVisible: false,
+                openLaneBtnVisible: false,
+                openLaneHref: null as string | null,
+                openQueueBtnVisible: false,
+                openQueueHref: null as string | null,
+              };
+            })
             : {
               bannerVisible: false,
               openLaneBtnVisible: false,
@@ -10764,6 +10774,7 @@ export class RegressionScenarios {
           "-o", "BatchMode=yes",
           "-o", "StrictHostKeyChecking=yes",
           "-o", "ConnectTimeout=10",
+          ...sshMuxOptions(sshTarget, this.config.sshIdentityFile),
           ...(this.config.sshIdentityFile
             ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
             : []),

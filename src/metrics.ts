@@ -8,6 +8,7 @@ import {
 } from "./types.js";
 import {isWindowsReleasePath} from "./config.js";
 import {RunReporter} from "./reporter.js";
+import {sshMuxOptions} from "./ssh-mux.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -467,6 +468,7 @@ export class MetricsSampler {
       "-o", "BatchMode=yes",
       "-o", "StrictHostKeyChecking=yes",
       "-o", "ConnectTimeout=8",
+      ...sshMuxOptions(this.config.oscarSshTarget, this.config.sshIdentityFile),
       ...(this.config.sshIdentityFile
         ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
         : []),

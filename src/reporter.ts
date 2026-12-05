@@ -5,6 +5,7 @@ import {OSCAR_COMPOSE_SERVICES} from "./types.js";
 import type {
   AggregateRow,
   ErrorRecord,
+  FailureClass,
   FunctionalResult,
   MetricSample,
   RunMetadata,
@@ -14,8 +15,76 @@ import type {
 
 const FUNCTIONAL_COLUMNS: readonly (keyof FunctionalResult)[] = [
   "runId", "timestamp", "scenario", "category", "action", "target", "expected",
-  "observed", "status", "durationMs", "evidence", "error",
+  "observed", "status", "failureClass", "durationMs", "evidence", "error",
 ];
+
+/**
+ * Classifies an incorrect regression check into a coarse diagnostic bucket so
+ * harness evaluation crashes, SSH/network transport errors, and fixture drift
+ * stand out immediately without masking real product defects.
+ */
+export function classifyFailure(
+  item: Pick<FunctionalResult, "status" | "observed" | "error" | "scenario"> & {failureClass?: FailureClass | undefined},
+): FailureClass {
+  if (item.status !== "incorrect") return "";
+  if (item.failureClass) return item.failureClass;
+  const text = `${item.error || ""} ${item.observed || ""}`;
+  if (/(?:ReferenceError:\s*__name is not defined|page\.evaluate|locator\.evaluate|Evaluation failed|__name is not defined)/i.test(text)) {
+    return "HARNESS_EVAL_ERROR";
+  }
+  if (/(?:Command failed:\s*ssh\b|kex_exchange_identification|mux_client|Connection timed out|Connection refused|ECONNRESET|ECONNREFUSED|Broken pipe|ssh: connect to host)/i.test(text)) {
+    return "INFRA_TRANSPORT";
+  }
+  if (/(?:fixture|precondition|unadjudicated historical row|is missing and this run cannot self-seed|OSCAR_STORAGE_TARGET_ACK|not configured)/i.test(text)) {
+    return "FIXTURE_PRECONDITION";
+  }
+  return "PRODUCT_DEFECT";
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function renderJunitXml(
+  runId: string,
+  results: readonly FunctionalResult[],
+  durationSeconds: number,
+): string {
+  const failures = results.filter((item) => item.status === "incorrect").length;
+  const skipped = results.filter((item) => item.status === "skipped").length;
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<testsuite name="${xmlEscape(`oscar-regression:${runId}`)}" tests="${results.length}" failures="${failures}" skipped="${skipped}" time="${durationSeconds.toFixed(3)}">`,
+  ];
+  for (const item of results) {
+    const timeSec = ((item.durationMs || 0) / 1_000).toFixed(3);
+    const cls = xmlEscape(`${item.scenario}.${item.category}`);
+    const name = xmlEscape(`${item.action} [${item.target}]`);
+    if (item.status === "correct") {
+      lines.push(`  <testcase classname="${cls}" name="${name}" time="${timeSec}" />`);
+    } else if (item.status === "skipped") {
+      lines.push(
+        `  <testcase classname="${cls}" name="${name}" time="${timeSec}">` +
+        `<skipped message="${xmlEscape(item.observed || "skipped")}" /></testcase>`,
+      );
+    } else {
+      const fClass = classifyFailure(item) || "PRODUCT_DEFECT";
+      const msg = xmlEscape(`[${fClass}] expected ${item.expected}; observed ${item.observed || item.error || "no result"}`);
+      const detail = xmlEscape([item.observed, item.error, item.evidence ? `evidence=${item.evidence}` : ""].filter(Boolean).join("\n"));
+      lines.push(
+        `  <testcase classname="${cls}" name="${name}" time="${timeSec}">` +
+        `<failure type="${xmlEscape(fClass)}" message="${msg}">${detail}</failure></testcase>`,
+      );
+    }
+  }
+  lines.push("</testsuite>", "");
+  return lines.join("\n");
+}
 const ERROR_COLUMNS: readonly (keyof ErrorRecord)[] = [
   "runId", "timestamp", "scenario", "source", "severity", "message", "evidence",
 ];
@@ -157,12 +226,22 @@ export class RunReporter {
   }
 
   record(input: Omit<FunctionalResult, "runId" | "timestamp">): void {
+    const redactedObserved = this.redact(input.observed);
+    const redactedError = this.redact(input.error);
+    const failureClass = classifyFailure({
+      status: input.status,
+      failureClass: input.failureClass,
+      observed: redactedObserved,
+      error: redactedError,
+      scenario: input.scenario,
+    });
     this.functional.push({
       runId: this.runId,
       timestamp: new Date().toISOString(),
       ...input,
-      observed: this.redact(input.observed),
-      error: this.redact(input.error),
+      observed: redactedObserved,
+      error: redactedError,
+      failureClass,
     });
   }
 
@@ -469,15 +548,47 @@ export class RunReporter {
       .sort((a, b) => (b.peakMemoryBytes ?? 0) - (a.peakMemoryBytes ?? 0))[0];
     const status = failures.length === 0 && fatalErrors.length === 0 && nonPerformanceCheckCount > 0 ? "PASS" : "FAIL";
     const durationSeconds = (finishedAt.getTime() - startedAt.getTime()) / 1_000;
-    const failureLines = failures.slice(0, 10).map((item) =>
-      `- ${item.scenario} / ${item.action}: expected ${item.expected}; observed ${item.observed || item.error || "no result"}`,
-    );
+    const failureLines = failures.slice(0, 10).map((item) => {
+      const fClass = classifyFailure(item) || "PRODUCT_DEFECT";
+      return `- [${fClass}] ${item.scenario} / ${item.action}: expected ${item.expected}; observed ${item.observed || item.error || "no result"}`;
+    });
+    const failureClassCounts = new Map<string, number>();
+    for (const item of failures) {
+      const fClass = classifyFailure(item) || "PRODUCT_DEFECT";
+      failureClassCounts.set(fClass, (failureClassCounts.get(fClass) ?? 0) + 1);
+    }
+    const scenarioStats = new Map<string, {correct: number; incorrect: number; skipped: number; durationMs: number}>();
+    for (const item of this.functional) {
+      const entry = scenarioStats.get(item.scenario) ?? {correct: 0, incorrect: 0, skipped: 0, durationMs: 0};
+      if (item.status === "correct") entry.correct++;
+      else if (item.status === "incorrect") entry.incorrect++;
+      else entry.skipped++;
+      entry.durationMs += item.durationMs || 0;
+      scenarioStats.set(item.scenario, entry);
+    }
+    const totalCheckMs = [...scenarioStats.values()].reduce((acc, item) => acc + item.durationMs, 0);
+    const waterfallRows = [...scenarioStats.entries()]
+      .sort((a, b) => b[1].durationMs - a[1].durationMs)
+      .map(([scenario, stats]) => {
+        const secs = (stats.durationMs / 1_000).toFixed(1);
+        const share = totalCheckMs > 0 ? `${((stats.durationMs / totalCheckMs) * 100).toFixed(1)}%` : "0.0%";
+        return `| \`${scenario}\` | ${stats.correct} | ${stats.incorrect} | ${stats.skipped} | ${secs}s | ${share} |`;
+      });
+    const slowestChecks = [...this.functional]
+      .filter((item) => (item.durationMs || 0) > 0)
+      .sort((a, b) => (b.durationMs || 0) - (a.durationMs || 0))
+      .slice(0, 10)
+      .map((item) => `- ${((item.durationMs || 0) / 1_000).toFixed(1)}s [${item.status}] \`${item.scenario}\` / ${item.action}`);
+
     const narrative = [
       `# OSCAR regression report — ${status}`,
       "",
       `Run \`${this.runId}\` started ${startedAt.toISOString()} and completed ${finishedAt.toISOString()} in ${durationSeconds.toFixed(1)} seconds.`,
       "",
       `OSCAR produced ${overall?.correct ?? 0} correct, ${overall?.incorrect ?? 0} incorrect, and ${overall?.skipped ?? 0} skipped checks (${overall?.accuracyPercent ?? "n/a"}% accuracy over evaluated checks).`,
+      ...(failureClassCounts.size
+        ? [`Failure classification: ${[...failureClassCounts.entries()].map(([k, v]) => `${k}=${v}`).join(", ")}.`]
+        : []),
       this.errors.length
         ? `${this.errors.length} runtime issue(s) were captured (${warnings.length} warning(s)); see \`errors.csv\` and evidence files.`
         : "No browser, API, or sampler errors were captured.",
@@ -492,9 +603,24 @@ export class RunReporter {
           ? ["No non-performance functional checks were evaluated; an empty run is invalid."]
           : ["None."]),
       "",
+      ...(waterfallRows.length ? [
+        "## Scenario Timing Waterfall",
+        "",
+        "| Scenario | Correct | Incorrect | Skipped | Duration | Share |",
+        "|---|---:|---:|---:|---:|---:|",
+        ...waterfallRows,
+        "",
+      ] : []),
+      ...(slowestChecks.length ? [
+        "## Top 10 Slowest Checks",
+        "",
+        ...slowestChecks,
+        "",
+      ] : []),
       "## Report files",
       "",
-      "- `functional-results.csv`: one row per expected OSCAR behavior.",
+      "- `functional-results.csv`: one row per expected OSCAR behavior (with `failureClass`).",
+      "- `junit.xml`: JUnit XML test report with per-check durations and failure classes.",
       "- `performance.csv`: timestamped runner, host, and container CPU/memory samples.",
       "- `storage-performance.csv`: PostgreSQL, archive, journal, media, backup, and batch counters.",
       "- `summary.csv`: correctness counts and aggregate resource measurements.",
@@ -504,6 +630,7 @@ export class RunReporter {
       "",
     ].join("\n");
     writeFileSync(join(this.outputDir, "summary.md"), narrative);
+    writeFileSync(join(this.outputDir, "junit.xml"), renderJunitXml(this.runId, this.functional, durationSeconds));
     writeFileSync(join(this.outputDir, "run.json"), `${JSON.stringify({
       schemaVersion: 2,
       runId: this.runId,
@@ -513,8 +640,10 @@ export class RunReporter {
       durationSeconds,
       environment: this.metadata,
       counts: overall,
+      failureClassCounts: Object.fromEntries(failureClassCounts),
       files: {
         functional: "functional-results.csv",
+        junit: "junit.xml",
         performance: "performance.csv",
         storagePerformance: "storage-performance.csv",
         summary: "summary.csv",

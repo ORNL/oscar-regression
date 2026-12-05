@@ -17,6 +17,7 @@ import type {AlarmTransferCameraState} from "./alarm-transfer-camera-fixture.js"
 import {isExpectedRetainedMediaMiss} from "./browser.js";
 import {loadConfig} from "./config.js";
 import {csvCell} from "./csv.js";
+import {sshMuxOptions} from "./ssh-mux.js";
 import {REQUIRED_OPERATIONAL_VIEW_KEYS, type LaneConfigOracle} from "./lane-config.js";
 import {
   discoverSpectroscopicCatalog,
@@ -199,6 +200,7 @@ async function isRemoteSuiteLeaseBusy(config: SuiteConfig): Promise<boolean> {
     "-o", "BatchMode=yes",
     "-o", "StrictHostKeyChecking=yes",
     "-o", "ConnectTimeout=6",
+    ...sshMuxOptions(config.oscarSshTarget, config.sshIdentityFile),
     ...(config.sshIdentityFile ? ["-o", "IdentitiesOnly=yes", "-i", config.sshIdentityFile] : []),
     config.oscarSshTarget,
     "sudo -n bash -ceu 'lock=/run/lock/oscar-regression-suite/suite.lock; " +

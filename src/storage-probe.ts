@@ -1,6 +1,7 @@
 import {execFile} from "node:child_process";
 import {resolve} from "node:path";
 import {promisify} from "node:util";
+import {sshMuxOptions} from "./ssh-mux.js";
 import type {SandboxIsolationSnapshot, SandboxRuntimeLayout, SuiteConfig} from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -55,6 +56,7 @@ export class StorageProbeClient {
       "-o", "BatchMode=yes",
       "-o", "StrictHostKeyChecking=yes",
       "-o", "ConnectTimeout=10",
+      ...sshMuxOptions(this.target, this.config.sshIdentityFile),
       ...(this.config.sshIdentityFile
         ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
         : []),
