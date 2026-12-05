@@ -2,6 +2,7 @@ import {inflateRawSync} from "node:zlib";
 import type {APIRequestContext, Locator, Page, Route} from "playwright";
 import type {BrowserHarness} from "./browser.js";
 import {validateUpsStatusPayload} from "./storage-oracles.js";
+import {prepareBulkAdjudicationDialogForSubmit} from "./operator-assessment.js";
 import type {ResultStatus, SuiteConfig} from "./types.js";
 import {describeError, poll, sleep} from "./util.js";
 
@@ -1787,6 +1788,10 @@ async function runOfflineLaneBulkDialogResilienceCheck(
     const cancelEnabledBeforeSubmit = await cancelBtn.isEnabled();
 
     await ctx.selectMui(dialog, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
+    await prepareBulkAdjudicationDialogForSubmit(dialog, {
+      notes: "10-year offline bulk dialog resilience probe (intercepted & cancelled)",
+      submitButton: submitBtn,
+    });
     await submitBtn.click();
 
     const progressEl = dialog.getByTestId("bulk-adjudication-progress");
