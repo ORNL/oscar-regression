@@ -1,8 +1,21 @@
 import {existsSync, mkdirSync, readFileSync, statSync} from "node:fs";
 import {isAbsolute, posix, resolve} from "node:path";
+import {parseExpectedOnlineLanes} from "./hardening-oracles.js";
 import {assertCanonicalOperationalViewOracle, loadLaneConfigOracle} from "./lane-config.js";
 import {publicObservationId} from "./public-observation-id.js";
 import type {BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
+
+export const ALL_SCENARIOS = [
+  "preflight", "viewer-navigation", "map-national-servers", "sensorhub-admin",
+  "status-of-health", "dashboard-health", "subsystem-diagnostics", "lane-video", "event-filtering", "operational-views",
+  "reporting", "alarm-transfer", "alarm-transfer-camera", "rpm-connection", "rpm-faults", "rpm-alarms",
+  "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
+  "runtime-extensions",
+  "storage-health", "storage-lifecycle",
+  "ten-year-scale",
+  "concurrency-stress",
+  "storage-restore-drill",
+] as const;
 
 // A newly restarted emulator can enter OCCUPIED before OSCAR's prior socket
 // reaches its heartbeat timeout and reconnects.  The Viewer deliberately uses
@@ -168,19 +181,26 @@ interface ParsedArguments {
   profile?: string;
   scenario?: string;
   failFastPhase?: boolean;
+  failOnSkip?: boolean;
 }
 
 function parseArguments(args: string[]): ParsedArguments {
   const values = new Map<string, string>();
   const supported = new Set(["--profile", "--scenario"]);
-  const booleanFlags = new Set(["--fail-fast-phase"]);
+  const booleanFlags = new Set(["--fail-fast-phase", "--fail-on-skip"]);
   let failFastPhase = false;
+  let failOnSkip = false;
 
   for (let index = 0; index < args.length; index++) {
     const flag = args[index] ?? "";
     if (booleanFlags.has(flag)) {
-      if (failFastPhase) throw new Error(`Duplicate argument ${flag}`);
-      failFastPhase = true;
+      if (flag === "--fail-fast-phase") {
+        if (failFastPhase) throw new Error(`Duplicate argument ${flag}`);
+        failFastPhase = true;
+      } else if (flag === "--fail-on-skip") {
+        if (failOnSkip) throw new Error(`Duplicate argument ${flag}`);
+        failOnSkip = true;
+      }
       continue;
     }
     if (!supported.has(flag)) {
@@ -203,6 +223,7 @@ function parseArguments(args: string[]): ParsedArguments {
     ...(profile === undefined ? {} : {profile}),
     ...(scenario === undefined ? {} : {scenario}),
     ...(failFastPhase ? {failFastPhase: true} : {}),
+    ...(failOnSkip ? {failOnSkip: true} : {}),
   };
 }
 
@@ -239,16 +260,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   if (scenarioValues.some((value) => !value)) {
     throw new Error("--scenario requires non-empty comma-separated scenario names");
   }
-  const knownScenarios = new Set([
-    "preflight", "viewer-navigation", "map-national-servers", "sensorhub-admin",
-    "status-of-health", "dashboard-health", "subsystem-diagnostics", "lane-video", "event-filtering", "operational-views",
-    "reporting", "alarm-transfer", "alarm-transfer-camera", "rpm-connection", "rpm-faults", "rpm-alarms",
-    "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
-    "runtime-extensions",
-    "storage-health", "storage-lifecycle",
-    "ten-year-scale",
-    "storage-restore-drill",
-  ]);
+  const knownScenarios = new Set<string>(ALL_SCENARIOS);
   const unknownScenarios = scenarioValues.filter((value) => !knownScenarios.has(value));
   if (unknownScenarios.length) {
     throw new Error(`Unknown --scenario value(s): ${unknownScenarios.join(", ")}`);
@@ -385,6 +397,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   if (retainedEventId) publicObservationId(retainedEventId, "STORAGE_RETAINED_EVENT_ID");
   if (legacyEventId) publicObservationId(legacyEventId, "STORAGE_LEGACY_EVENT_ID");
 
+  const expectedOnlineLanes = parseExpectedOnlineLanes(process.env.EXPECTED_ONLINE_LANES);
   const tenYearScaleWorkflow = capabilityMode("TEN_YEAR_SCALE_WORKFLOW", "auto");
   const tenYearVehicleSearchMaxMs = integer("TEN_YEAR_VEHICLE_SEARCH_MAX_MS", 25_000, 1_000);
   const tenYearReportPollTimeoutMs = integer("TEN_YEAR_REPORT_POLL_TIMEOUT_MS", 320_000, 10_000);
@@ -414,6 +427,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
       laneConfigOracle?.configuredCameraCount ?? expectedLaneCount,
       0,
     ),
+    expectedOnlineLanes,
     operationalViewWorkflow,
     oscarLaneConfigPath,
     ...(laneConfigOracle ? {laneConfigOracle} : {}),
@@ -493,6 +507,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     resultsRoot,
     scenarioFilter: new Set(scenarioValues),
     failFastPhase: Boolean(parsedArguments.failFastPhase || boolean("OSCAR_FAIL_FAST_PHASE", false)),
+    failOnSkip: Boolean(parsedArguments.failOnSkip || boolean("OSCAR_FAIL_ON_SKIP", false)),
   };
 }
 

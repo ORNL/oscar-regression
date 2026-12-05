@@ -2,6 +2,15 @@ import {inflateRawSync} from "node:zlib";
 import type {APIRequestContext, Locator, Page, Route} from "playwright";
 import type {BrowserHarness} from "./browser.js";
 import {validateUpsStatusPayload} from "./storage-oracles.js";
+import {
+  ADVERSARIAL_CONTAINS_QUERY,
+  ADVERSARIAL_SEARCH_LIMIT,
+  ADVERSARIAL_STARTS_WITH_QUERY,
+  ADVERSARIAL_VEHICLE_SEARCH_BURST_MAX_MS,
+  ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+  assessAdversarialVehicleSearchResponse,
+  assessConcurrentVehicleSearchBurst,
+} from "./hardening-oracles.js";
 import {prepareBulkAdjudicationDialogForSubmit} from "./operator-assessment.js";
 import type {ResultStatus, SuiteConfig} from "./types.js";
 import {describeError, poll, sleep} from "./util.js";
@@ -1160,6 +1169,102 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
         maxMs: ctx.config.tenYearVehicleSearchMaxMs,
       });
       return {passed: assessed.passed, observed: assessed.reason};
+    });
+
+    // 2b. Deterministic Adversarial 10-Year Vehicle Search Gate (prefix startsWith, JSON-key-colliding contains, & 3-way concurrent burst)
+    await ctx.check({
+      scenario,
+      category: "vehicle-search",
+      action: "verify deterministic adversarial 10-year vehicle-search (OOLU startsWith, OLU0 contains, and 3-way concurrent burst)",
+      target: "/sensorhub/buckets/adjudication/vehicle-search?vehicleId=OOLU|OLU0|isNotEmpty",
+      expected:
+        `OOLU startsWith&limit=${ADVERSARIAL_SEARCH_LIMIT} and OLU0 contains&limit=${ADVERSARIAL_SEARCH_LIMIT} return HTTP 200 <= ${ADVERSARIAL_VEHICLE_SEARCH_MAX_MS}ms with 0 false positives and exact truncation semantics; concurrent 3-way burst completes <= ${ADVERSARIAL_VEHICLE_SEARCH_BURST_MAX_MS}ms with 0 5xx/503/timeouts`,
+    }, async () => {
+      const startsWithUrl = ctx.viewerUrl(
+        `/sensorhub/buckets/adjudication/vehicle-search?vehicleId=${ADVERSARIAL_STARTS_WITH_QUERY}&matchMode=startsWith&limit=${ADVERSARIAL_SEARCH_LIMIT}`,
+      );
+      const containsUrl = ctx.viewerUrl(
+        `/sensorhub/buckets/adjudication/vehicle-search?vehicleId=${ADVERSARIAL_CONTAINS_QUERY}&matchMode=contains&limit=${ADVERSARIAL_SEARCH_LIMIT}`,
+      );
+      const isNotEmptyUrl = ctx.viewerUrl(
+        "/sensorhub/buckets/adjudication/vehicle-search?matchMode=isNotEmpty&limit=50",
+      );
+
+      const rStartsWith = await timedJsonGet(request, startsWithUrl, searchTimeoutMs);
+      const aStartsWith = assessAdversarialVehicleSearchResponse(rStartsWith.status, rStartsWith.json, {
+        label: "startsWith:OOLU",
+        query: ADVERSARIAL_STARTS_WITH_QUERY,
+        matchMode: "startsWith",
+        expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
+        durationMs: rStartsWith.durationMs,
+        maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+        requireNonEmpty: eligibility.eligible,
+      });
+
+      const rContains = await timedJsonGet(request, containsUrl, searchTimeoutMs);
+      const aContains = assessAdversarialVehicleSearchResponse(rContains.status, rContains.json, {
+        label: "contains:OLU0",
+        query: ADVERSARIAL_CONTAINS_QUERY,
+        matchMode: "contains",
+        expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
+        durationMs: rContains.durationMs,
+        maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+        requireNonEmpty: eligibility.eligible,
+      });
+
+      const burstStart = Date.now();
+      const [bStartsWith, bContains, bNotEmpty] = await Promise.all([
+        timedJsonGet(request, startsWithUrl, searchTimeoutMs),
+        timedJsonGet(request, containsUrl, searchTimeoutMs),
+        timedJsonGet(request, isNotEmptyUrl, searchTimeoutMs),
+      ]);
+      const burstWallMs = Date.now() - burstStart;
+      const burstAssessment = assessConcurrentVehicleSearchBurst(
+        [
+          assessAdversarialVehicleSearchResponse(bStartsWith.status, bStartsWith.json, {
+            label: "burst:startsWith:OOLU",
+            query: ADVERSARIAL_STARTS_WITH_QUERY,
+            matchMode: "startsWith",
+            expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
+            durationMs: bStartsWith.durationMs,
+            maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+            requireNonEmpty: eligibility.eligible,
+          }),
+          assessAdversarialVehicleSearchResponse(bContains.status, bContains.json, {
+            label: "burst:contains:OLU0",
+            query: ADVERSARIAL_CONTAINS_QUERY,
+            matchMode: "contains",
+            expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
+            durationMs: bContains.durationMs,
+            maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+            requireNonEmpty: eligibility.eligible,
+          }),
+          assessAdversarialVehicleSearchResponse(bNotEmpty.status, bNotEmpty.json, {
+            label: "burst:isNotEmpty:50",
+            query: "",
+            matchMode: "isNotEmpty",
+            expectedLimit: 50,
+            durationMs: bNotEmpty.durationMs,
+            maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+            requireNonEmpty: eligibility.eligible,
+          }),
+        ],
+        burstWallMs,
+        ADVERSARIAL_VEHICLE_SEARCH_BURST_MAX_MS,
+      );
+
+      const passed = aStartsWith.passed && aContains.passed && burstAssessment.passed;
+      const allFailures = [
+        ...aStartsWith.failures.map((f) => `startsWith:${f}`),
+        ...aContains.failures.map((f) => `contains:${f}`),
+        ...burstAssessment.failures.map((f) => `burst:${f}`),
+      ];
+      return {
+        passed,
+        observed:
+          `${aStartsWith.summary} | ${aContains.summary} | burst=[${burstAssessment.summary}]` +
+          (allFailures.length > 0 ? ` | failures=${allFailures.join(" ; ")}` : ""),
+      };
     });
 
     // 3. Archived emlAnalysis Schema-Evolution Deserialization (ORNL/osh-addons#38)

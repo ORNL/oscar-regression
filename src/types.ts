@@ -47,6 +47,7 @@ export interface SuiteConfig {
   testLaneLabel: string;
   expectedLaneCount: number;
   expectedCameraCount: number;
+  expectedOnlineLanes: string[];
   operationalViewWorkflow: CapabilityMode;
   oscarLaneConfigPath: string;
   laneConfigOracle?: LaneConfigOracle;
@@ -112,6 +113,7 @@ export interface SuiteConfig {
   resultsRoot: string;
   scenarioFilter: Set<string>;
   failFastPhase?: boolean;
+  failOnSkip?: boolean;
 }
 
 export interface FunctionalResult {
@@ -250,6 +252,8 @@ export interface RunMetadata {
   testLaneLabel: string;
   expectedLaneCount: number;
   expectedCameraCount: number;
+  expectedOnlineLanes?: string[];
+  failOnSkip?: boolean;
   operationalViewWorkflow: CapabilityMode;
   oscarLaneConfigPath: string;
   oscarLaneConfigSha256?: string;

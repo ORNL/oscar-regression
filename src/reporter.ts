@@ -1,6 +1,7 @@
 import {appendFileSync, mkdirSync, renameSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {toCsv} from "./csv.js";
+import {findUnexpectedSkips} from "./hardening-oracles.js";
 import {OSCAR_COMPOSE_SERVICES} from "./types.js";
 import type {
   AggregateRow,
@@ -760,6 +761,26 @@ export class RunReporter {
   finalize(startedAt: Date, finishedAt = new Date()): {exitCode: number; outputDir: string} {
     const nonPerformanceCheckCount = this.functional.filter((item) => item.scenario !== "performance").length;
     this.addPerformanceHealthChecks();
+    if (this.metadata.failOnSkip) {
+      const skipReport = findUnexpectedSkips(this.functional, {
+        profile: this.metadata.profile,
+        scenarioFilter: new Set(this.metadata.scenarioFilter),
+      });
+      if (!skipReport.passed) {
+        this.outcome(
+          "harness",
+          "skip-gate",
+          "reject unexpected skipped checks (--fail-on-skip)",
+          this.metadata.oscarBaseUrl,
+          "zero unexpected skipped checks outside the explicit pre-lifecycle deferral allowlist",
+          skipReport.summary,
+          "incorrect",
+          0,
+          "",
+          skipReport.summary,
+        );
+      }
+    }
     const aggregate = this.aggregate();
     writeFileSync(join(this.outputDir, "functional-results.csv"), toCsv(this.functional, FUNCTIONAL_COLUMNS));
     writeFileSync(join(this.outputDir, "errors.csv"), toCsv(this.errors, ERROR_COLUMNS));

@@ -138,7 +138,16 @@ import {
   type MaintenancePopoverItem,
   type TextHttpObservation,
 } from "../subsystem-diagnostics.js";
-import {prepareBulkAdjudicationDialogForSubmit} from "../operator-assessment.js";
+import {
+  OPERATOR_ASSESSMENT_ENDPOINTS,
+  prepareBulkAdjudicationDialogForSubmit,
+} from "../operator-assessment.js";
+import {
+  assessBulkProvenanceDelta,
+  BULK_PROVENANCE_NOTE,
+  extractBulkProvenanceSnapshot,
+} from "../hardening-oracles.js";
+import {isV420Release} from "../v420-analytics-and-admin.js";
 import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
@@ -2481,6 +2490,9 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     }
 
     await this.verifyBoundedBulkAdjudicationOnDashboard(page, readObservationAdjudicatedIds);
+    if (isV420Release(this.config.storageExpectedRelease)) {
+      await verifyLiveBulkProvenanceAndNeutronGuardrail.call(this, page, readObservationAdjudicatedIds);
+    }
   } finally { await page.close(); }
 }
 
@@ -2873,6 +2885,256 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
       page.off("requestfinished", onDone);
       page.off("requestfailed", onDone);
     }
+  });
+}
+
+async function verifyLiveBulkProvenanceAndNeutronGuardrail(
+  this: ScenarioRunnerHost,
+  page: Page,
+  readObservationAdjudicatedIds: (obsId: string) => Promise<{count: number; ids: string[]}>,
+): Promise<void> {
+  const fetchAssessment = async (): Promise<{status: number; json: unknown}> => {
+    const res = await page.context().request.get(
+      this.viewerUrl(`${OPERATOR_ASSESSMENT_ENDPOINTS.operatorAssessment}?windowDays=1&includeBatches=true`),
+      {headers: {Accept: "application/json"}},
+    );
+    const status = res.status();
+    const json: unknown = status === 200 ? await res.json().catch(() => null) : null;
+    await res.dispose();
+    return {status, json};
+  };
+
+  const preAssessment = await fetchAssessment();
+  const beforeSnapshot = extractBulkProvenanceSnapshot(preAssessment.json, this.config.oscarUsername);
+
+  // Trigger 2 deterministic alarms strictly on reserved Lane50 (1 Gamma + 1 Neutron).
+  const targets: Array<{kind: "gamma" | "neutron"; occupancyCount: number; obsId: string}> = [];
+  let gammaFallbackUsed = false;
+
+  const gammaTrigger = await this.triggerAlarm("gamma", "adjudication");
+  if (gammaTrigger === undefined) {
+    throw new Error("live BULK_UI provenance gamma trigger returned no occupancy identity");
+  }
+  const gammaRow = await this.findAlarmRow(page, /Gamma/i, gammaTrigger);
+  const gammaObsId = await this.resolveAlarmEventUuid(
+    page,
+    gammaRow,
+    "gamma",
+    gammaTrigger.occupancyCount,
+    "adjudication",
+  );
+  if (!gammaObsId) {
+    throw new Error(`live BULK_UI provenance gamma trigger (${gammaTrigger.occupancyCount}) failed UUID resolution`);
+  }
+  await this.captureAlarmMedia(page, gammaObsId, "gamma", gammaTrigger.occupancyCount, "adjudication");
+  const gammaAdjState = await readObservationAdjudicatedIds(gammaObsId);
+  if (gammaAdjState.count === 0) {
+    targets.push({kind: "gamma", occupancyCount: gammaTrigger.occupancyCount, obsId: gammaObsId});
+  } else {
+    // If EML auto-adjudication was pre-installed on this host and auto-released the gamma alarm,
+    // trigger a deterministic second neutron alarm on reserved Lane50 so both selected rows remain unadjudicated.
+    gammaFallbackUsed = true;
+    const fallbackTrigger = await this.triggerAlarm("neutron", "adjudication");
+    if (fallbackTrigger === undefined) {
+      throw new Error("live BULK_UI provenance fallback neutron trigger returned no occupancy identity");
+    }
+    const fallbackRow = await this.findAlarmRow(page, /Neutron/i, fallbackTrigger);
+    const fallbackObsId = await this.resolveAlarmEventUuid(
+      page,
+      fallbackRow,
+      "neutron",
+      fallbackTrigger.occupancyCount,
+      "adjudication",
+    );
+    if (!fallbackObsId) {
+      throw new Error(`live BULK_UI provenance fallback trigger (${fallbackTrigger.occupancyCount}) failed UUID resolution`);
+    }
+    await this.captureAlarmMedia(page, fallbackObsId, "neutron", fallbackTrigger.occupancyCount, "adjudication");
+    targets.push({kind: "neutron", occupancyCount: fallbackTrigger.occupancyCount, obsId: fallbackObsId});
+  }
+
+  const neutronTrigger = await this.triggerAlarm("neutron", "adjudication");
+  if (neutronTrigger === undefined) {
+    throw new Error("live BULK_UI provenance neutron trigger returned no occupancy identity");
+  }
+  const neutronRow = await this.findAlarmRow(page, /Neutron/i, neutronTrigger);
+  const neutronObsId = await this.resolveAlarmEventUuid(
+    page,
+    neutronRow,
+    "neutron",
+    neutronTrigger.occupancyCount,
+    "adjudication",
+  );
+  if (!neutronObsId) {
+    throw new Error(`live BULK_UI provenance neutron trigger (${neutronTrigger.occupancyCount}) failed UUID resolution`);
+  }
+  await this.captureAlarmMedia(page, neutronObsId, "neutron", neutronTrigger.occupancyCount, "adjudication");
+  targets.push({kind: "neutron", occupancyCount: neutronTrigger.occupancyCount, obsId: neutronObsId});
+
+  const first = targets[0]!;
+  const second = targets[1]!;
+
+  await this.check({
+    scenario: "adjudication",
+    category: "operator-assessment",
+    action: "verify live BULK_UI provenance pipeline, Neutron guardrail block, rollup deltas, and OSCAR_ADJ_META sentinel non-leak",
+    target: `${this.config.testLaneLabel}:${first.obsId}+${second.obsId}`,
+    expected:
+      "Bulk Adjudicate on /event-log blocks submit until Neutron confirmation is checked; Code 9 submission updates /operator-assessment BULK_UI (+>=2), totalBulkBatches (+>=1), totalNeutronBulkCount (+>=1), NEUTRON_BULK_CLEARANCE flag, observedDwellSamples (+>=2), and Event Details shows clean notes without OSCAR_ADJ_META:",
+  }, async () => {
+    if (preAssessment.status !== 200 || !beforeSnapshot.valid) {
+      return {
+        passed: false,
+        observed: `pre-test /operator-assessment failed (HTTP ${preAssessment.status})`,
+      };
+    }
+
+    await this.goto(page, "/event-log");
+    await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.eventTimeoutMs});
+    await this.applyLaneEventFilter(page);
+
+    const newestSortBtn = page.getByTestId("toolbar-sort-time-only").first();
+    if (await newestSortBtn.isVisible().catch(() => false)) {
+      if ((await newestSortBtn.getAttribute("aria-pressed")) !== "true") {
+        await newestSortBtn.click();
+      }
+    }
+
+    const locateTargetRow = (obsId: string): Locator => {
+      const escapedObsId = obsId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+      return page.locator(`.MuiDataGrid-row[data-id$="\u001f${escapedObsId}"]`).first();
+    };
+
+    const bothVisible = await poll(
+      async () => {
+        const loadingCount = await page
+          .locator('.MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role="progressbar"]')
+          .count()
+          .catch(() => 0);
+        if (loadingCount > 0) return false;
+        const v1 = await locateTargetRow(first.obsId).isVisible().catch(() => false);
+        const v2 = await locateTargetRow(second.obsId).isVisible().catch(() => false);
+        return v1 && v2;
+      },
+      Boolean,
+      {
+        timeoutMs: 30_000,
+        intervalMs: 400,
+        description: `exact /event-log rows (${first.obsId}, ${second.obsId}) visible for reserved lane`,
+      },
+    ).catch(() => false);
+
+    if (!bothVisible) {
+      const evidence = await this.screenshotOnFailure(page, "bulk-provenance-rows-missing");
+      return {
+        passed: false,
+        observed: `fail-closed: exact reserved-lane rows (${first.obsId}, ${second.obsId}) were not visible on filtered /event-log`,
+        evidence,
+      };
+    }
+
+    // Select ONLY those exact 2 newly-generated Lane50 observation rows
+    for (const target of [first, second]) {
+      const checkbox = locateTargetRow(target.obsId)
+        .locator('[data-field="__check__"] input[type="checkbox"]')
+        .first();
+      await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
+      await checkbox.check({timeout: 10_000});
+    }
+
+    const bulkOpenBtn = page.getByRole("button", {name: "Adjudicate 2 selected", exact: true});
+    await bulkOpenBtn.waitFor({timeout: 10_000});
+    await bulkOpenBtn.click();
+
+    const dialog = page.getByRole("dialog", {name: /Bulk adjudication/i});
+    await dialog.waitFor({timeout: 10_000});
+
+    await this.selectMui(dialog, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
+    await dialog.getByTestId("bulk-adjudication-notes-input").fill(BULK_PROVENANCE_NOTE);
+
+    // Explicitly verify the Neutron secondary-confirmation guardrail blocks submission BEFORE confirming
+    const neutronAlertVisible = await dialog
+      .getByTestId("bulk-neutron-warning-alert")
+      .waitFor({state: "visible", timeout: 5_000})
+      .then(() => true, () => false);
+    const submitBtn = dialog.getByTestId("bulk-adjudication-submit-btn");
+    const guardrailBlockedBeforeConfirm = neutronAlertVisible && (await submitBtn.isDisabled());
+
+    // Keep dialog open briefly so dwellSec is cleanly recorded (>= 1s)
+    await sleep(1_100);
+
+    const neutronCheckbox = dialog.getByTestId("bulk-neutron-confirm-checkbox").locator('input[type="checkbox"]').first();
+    await neutronCheckbox.check({timeout: 5_000});
+    const neutronConfirmChecked = await neutronCheckbox.isChecked();
+
+    await poll(
+      async () => !(await submitBtn.isDisabled()),
+      Boolean,
+      {timeoutMs: 5_000, intervalMs: 100, description: "bulk submit button enabled after Neutron confirmation"},
+    );
+
+    await submitBtn.click();
+    await dialog.getByText("2 succeeded; 0 failed.", {exact: true}).waitFor({timeout: 30_000});
+    await dialog.getByRole("button", {name: "Close", exact: true}).click();
+    await dialog.waitFor({state: "hidden", timeout: 10_000});
+
+    // Poll /operator-assessment?windowDays=1&includeBatches=true (bounded <= 10s) for rollup write
+    let latestAssessmentPayload: unknown = null;
+    await poll(
+      async () => {
+        const latest = await fetchAssessment();
+        if (latest.status !== 200) return false;
+        latestAssessmentPayload = latest.json;
+        const snap = extractBulkProvenanceSnapshot(latest.json, this.config.oscarUsername);
+        return (
+          snap.valid &&
+          snap.bulkUiCount - beforeSnapshot.bulkUiCount >= 2 &&
+          snap.totalBulkBatches - beforeSnapshot.totalBulkBatches >= 1 &&
+          snap.totalNeutronBulkCount - beforeSnapshot.totalNeutronBulkCount >= 1 &&
+          snap.observedDwellSamples - beforeSnapshot.observedDwellSamples >= 2
+        );
+      },
+      Boolean,
+      {
+        timeoutMs: 10_000,
+        intervalMs: 500,
+        description: "live BULK_UI rollup persistence in /operator-assessment",
+      },
+    ).catch(() => false);
+
+    // Sentinel Non-Leak Proof on /event-details for the neutron event
+    await this.goto(page, `/event-details?eventId=${encodeURIComponent(second.obsId)}`);
+    await page.getByRole("heading", {name: "Event Details"}).waitFor({timeout: this.config.uiTimeoutMs});
+    await page.getByText("Logged Adjudications", {exact: true}).waitFor({timeout: this.config.uiTimeoutMs});
+    const eventDetailsVisibleText = await poll(
+      () => page.locator("body").innerText(),
+      (text) => text.includes(BULK_PROVENANCE_NOTE),
+      {timeoutMs: 15_000, intervalMs: 400, description: "bulk provenance clean note rendered on Event Details"},
+    ).catch(() => page.locator("body").innerText());
+
+    const assessment = assessBulkProvenanceDelta({
+      before: beforeSnapshot,
+      afterPayload: latestAssessmentPayload,
+      username: this.config.oscarUsername,
+      expectedMinActions: 2,
+      expectedMinNeutron: 1,
+      guardrailBlockedBeforeConfirm,
+      neutronConfirmChecked,
+      eventDetailsVisibleText,
+      expectedNote: BULK_PROVENANCE_NOTE,
+    });
+
+    const evidence = assessment.passed
+      ? ""
+      : await this.screenshotOnFailure(page, "live-bulk-provenance-failed");
+    return {
+      passed: assessment.passed,
+      observed:
+        `targets=${first.kind}:${first.obsId}+${second.kind}:${second.obsId}` +
+        `${gammaFallbackUsed ? "(eml-gamma-fallback)" : ""}; ${assessment.summary}` +
+        (assessment.failures.length > 0 ? `; failures=${assessment.failures.join(" | ")}` : ""),
+      evidence,
+    };
   });
 }
 

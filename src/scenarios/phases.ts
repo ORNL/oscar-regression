@@ -40,6 +40,7 @@ export const EXECUTION_PHASES: readonly ExecutionPhaseDefinition[] = [
       "runtime-extensions",
       "storage-health",
       "ten-year-scale",
+      "concurrency-stress",
     ],
   },
   {
@@ -94,6 +95,8 @@ export const WINDOWS_ACCEPTANCE_SCENARIOS: ReadonlySet<string> = new Set([
   "runtime-extensions",
   "cargo-uff",
   "ten-year-scale",
+  "concurrency-stress",
+  "adjudication",
 ]);
 
 /** Every scenario belonging to a standard non-restore profile. */

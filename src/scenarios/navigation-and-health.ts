@@ -212,6 +212,10 @@ import {
   runTenYearScaleScenario,
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
+import {
+  assessAirGapBrowserRequests,
+  assessScopedLaneOnlineHealth,
+} from "../hardening-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -289,7 +293,10 @@ export async function preflight(this: ScenarioRunnerHost): Promise<void> {
 
   await this.check({
     scenario: "preflight", category: "availability", action: "discover RPM emulator",
-    target: this.config.rpmEmulatorUrl, expected: `${this.config.expectedLaneCount} RPMs and ${this.config.testRpmId} running`,
+    target: this.config.rpmEmulatorUrl,
+    expected: this.config.expectedOnlineLanes.length > 0
+      ? `>= ${this.config.expectedOnlineLanes.length} active RPMs (EXPECTED_ONLINE_LANES) and ${this.config.testRpmId} running`
+      : `${this.config.expectedLaneCount} RPMs and ${this.config.testRpmId} running`,
   }, async () => {
     const allRpms = await this.emulator.list();
     const configuredIds = configuredEmulatorRpmIds();
@@ -297,9 +304,12 @@ export async function preflight(this: ScenarioRunnerHost): Promise<void> {
       ? allRpms.filter((rpm) => configuredIds.has(rpm.id))
       : allRpms;
     const reserved = rpms.find((rpm) => rpm.id === this.config.testRpmId);
+    const countMatches = this.config.expectedOnlineLanes.length > 0
+      ? (rpms.length === this.config.expectedLaneCount || rpms.length >= this.config.expectedOnlineLanes.length)
+      : rpms.length === this.config.expectedLaneCount;
     return {
-      passed: rpms.length === this.config.expectedLaneCount && reserved?.running === true,
-      observed: `${rpms.length} RPMs (total emulator=${allRpms.length}); reserved lane running=${String(reserved?.running)}`,
+      passed: countMatches && reserved?.running === true,
+      observed: `${rpms.length} RPMs (total emulator=${allRpms.length}; scopedOnline=${this.config.expectedOnlineLanes.length}); reserved lane running=${String(reserved?.running)}`,
     };
   });
 }
@@ -321,24 +331,51 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
     ["/servers", "Nodes"],
   ] as const;
   const page = await this.browser.oscarPage();
+  const nonMapAirGapUrls: string[] = [];
+  const mapAirGapUrls: string[] = [];
+  let airGapOnMapRoute = false;
+  const onNavAirGapRequest = (req: Request) => {
+    if (airGapOnMapRoute) mapAirGapUrls.push(req.url());
+    else nonMapAirGapUrls.push(req.url());
+  };
+  page.on("request", onNavAirGapRequest);
+  let offlinePmTilesDefault = false;
   try {
+    try {
+      const mapInfoRes = await page.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/extensions/maps/active"),
+        {headers: {Accept: "application/json"}},
+      );
+      if (mapInfoRes.status() === 200) {
+        const info = (await mapInfoRes.json().catch(() => null)) as {active?: boolean; defaultBasemap?: boolean} | null;
+        offlinePmTilesDefault = Boolean(info?.active && info?.defaultBasemap);
+      }
+      await mapInfoRes.dispose();
+    } catch {
+      offlinePmTilesDefault = false;
+    }
     for (const [path, marker] of routes) {
       await this.check({
         scenario: "viewer-navigation", category: "viewer", action: `open ${path}`,
         target: path, expected: `HTTP success and visible ${marker} content`,
       }, async () => {
-        const status = await this.goto(page, path);
-        const markerLocator = path === "/"
-          ? page.getByRole("heading", {name: marker, exact: true}).first()
-            .or(page.getByTestId("collapsed-lane-exception-strip"))
-            .first()
-          : page.getByRole("heading", {name: marker, exact: true}).first();
-        const markerVisible = await markerLocator.waitFor({timeout: this.config.uiTimeoutMs})
-          .then(() => true).catch(() => false);
-        const body = await page.locator("body").innerText();
-        const passed = status >= 200 && status < 400 && markerVisible && !/application error|internal server error/i.test(body);
-        const evidence = passed ? "" : await this.screenshotOnFailure(page, `viewer-${safeName(path)}-failed`);
-        return {passed, observed: `HTTP ${status}; marker visible=${markerVisible}`, evidence};
+        airGapOnMapRoute = path === "/map";
+        try {
+          const status = await this.goto(page, path);
+          const markerLocator = path === "/"
+            ? page.getByRole("heading", {name: marker, exact: true}).first()
+              .or(page.getByTestId("collapsed-lane-exception-strip"))
+              .first()
+            : page.getByRole("heading", {name: marker, exact: true}).first();
+          const markerVisible = await markerLocator.waitFor({timeout: this.config.uiTimeoutMs})
+            .then(() => true).catch(() => false);
+          const body = await page.locator("body").innerText();
+          const passed = status >= 200 && status < 400 && markerVisible && !/application error|internal server error/i.test(body);
+          const evidence = passed ? "" : await this.screenshotOnFailure(page, `viewer-${safeName(path)}-failed`);
+          return {passed, observed: `HTTP ${status}; marker visible=${markerVisible}`, evidence};
+        } finally {
+          airGapOnMapRoute = false;
+        }
       });
     }
 
@@ -1624,14 +1661,64 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
         evidence,
       };
     });
-  } finally { await page.close(); }
+
+    await this.check({
+      scenario: "viewer-navigation",
+      category: "air-gap",
+      action: "verify zero external internet requests across Viewer navigation routes",
+      target: this.config.oscarBaseUrl,
+      expected:
+        "zero external internet requests on all Viewer routes (explicitly allowlisting online OSM/Esri tiles on /map only when no offline PMTiles default basemap is active)",
+    }, async () => {
+      const allowedOrigins = this.config.oscarFederatedPeerBaseUrl ? [this.config.oscarFederatedPeerBaseUrl] : [];
+      const nonMapAssessment = assessAirGapBrowserRequests(nonMapAirGapUrls, {
+        baseUrl: this.config.oscarBaseUrl,
+        allowedOrigins,
+        allowMapTileHosts: false,
+      });
+      const mapAssessment = assessAirGapBrowserRequests(mapAirGapUrls, {
+        baseUrl: this.config.oscarBaseUrl,
+        allowedOrigins,
+        allowMapTileHosts: !offlinePmTilesDefault,
+      });
+      return {
+        passed: nonMapAssessment.passed && mapAssessment.passed,
+        observed: `nonMap=[${nonMapAssessment.summary}]; map(pmtilesDefault=${offlinePmTilesDefault})=[${mapAssessment.summary}]`,
+      };
+    });
+  } finally {
+    page.off("request", onNavAirGapRequest);
+    await page.close();
+  }
 }
 
 
 
 export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void> {
   const page = await this.browser.oscarPage();
+  const mapRouteAirGapUrls: string[] = [];
+  const otherRouteAirGapUrls: string[] = [];
+  let onMapSubRoute = false;
+  const onMapAirGapRequest = (req: Request) => {
+    if (onMapSubRoute) mapRouteAirGapUrls.push(req.url());
+    else otherRouteAirGapUrls.push(req.url());
+  };
+  page.on("request", onMapAirGapRequest);
+  let offlinePmTilesDefault = false;
   try {
+    try {
+      const mapInfoRes = await page.context().request.get(
+        this.viewerUrl("/sensorhub/oscar/extensions/maps/active"),
+        {headers: {Accept: "application/json"}},
+      );
+      if (mapInfoRes.status() === 200) {
+        const info = (await mapInfoRes.json().catch(() => null)) as {active?: boolean; defaultBasemap?: boolean} | null;
+        offlinePmTilesDefault = Boolean(info?.active && info?.defaultBasemap);
+      }
+      await mapInfoRes.dispose();
+    } catch {
+      offlinePmTilesDefault = false;
+    }
     let expectedNodeName = "Local Node";
     try {
       const sysRes = await page.context().request.get(
@@ -1667,14 +1754,19 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
       scenario: "map-national-servers", category: "map", action: "render site map",
       target: "/map", expected: "interactive map container renders at non-zero size",
     }, async () => {
-      await this.goto(page, "/map");
-      const map = page.locator("#mapcontainer");
-      await map.waitFor();
-      const box = await map.boundingBox();
-      return {
-        passed: Boolean(box && box.width > 100 && box.height > 100),
-        observed: box ? `${Math.round(box.width)}x${Math.round(box.height)}` : "no rendered map box",
-      };
+      onMapSubRoute = true;
+      try {
+        await this.goto(page, "/map");
+        const map = page.locator("#mapcontainer");
+        await map.waitFor();
+        const box = await map.boundingBox();
+        return {
+          passed: Boolean(box && box.width > 100 && box.height > 100),
+          observed: box ? `${Math.round(box.width)}x${Math.round(box.height)}` : "no rendered map box",
+        };
+      } finally {
+        onMapSubRoute = false;
+      }
     });
 
     await this.check({
@@ -2174,7 +2266,35 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
         evidence: passed ? "" : await this.screenshotOnFailure(page, "tls-certificate-download-check-failed"),
       };
     });
-  } finally { await page.close(); }
+
+    await this.check({
+      scenario: "map-national-servers",
+      category: "air-gap",
+      action: "verify zero external internet requests during map, national-view, and servers flows",
+      target: "/map, /national-view, /servers",
+      expected:
+        "zero external internet requests outside OSCAR_BASE_URL, loopback, inline schemes, configured federated peer, and online basemap tiles on /map when PMTiles is not active",
+    }, async () => {
+      const allowedOrigins = this.config.oscarFederatedPeerBaseUrl ? [this.config.oscarFederatedPeerBaseUrl] : [];
+      const nonMapAssessment = assessAirGapBrowserRequests(otherRouteAirGapUrls, {
+        baseUrl: this.config.oscarBaseUrl,
+        allowedOrigins,
+        allowMapTileHosts: false,
+      });
+      const mapAssessment = assessAirGapBrowserRequests(mapRouteAirGapUrls, {
+        baseUrl: this.config.oscarBaseUrl,
+        allowedOrigins,
+        allowMapTileHosts: !offlinePmTilesDefault,
+      });
+      return {
+        passed: nonMapAssessment.passed && mapAssessment.passed,
+        observed: `nonMap=[${nonMapAssessment.summary}]; map(pmtilesDefault=${offlinePmTilesDefault})=[${mapAssessment.summary}]`,
+      };
+    });
+  } finally {
+    page.off("request", onMapAirGapRequest);
+    await page.close();
+  }
 }
 
 
@@ -2432,7 +2552,12 @@ export async function statusOfHealthBaseline(this: ScenarioRunnerHost): Promise<
     });
     await this.check({
       scenario: "status-of-health", category: "health", action: "resolve all connection states",
-      target: "Status of Health table", expected: "every RPM and configured camera resolves to Online rather than Waiting",
+      target: this.config.expectedOnlineLanes.length > 0
+        ? `Status of Health active lanes (${this.config.expectedOnlineLanes.join(",")})`
+        : "Status of Health table",
+      expected: this.config.expectedOnlineLanes.length > 0
+        ? `every RPM and configured camera on EXPECTED_ONLINE_LANES (${this.config.expectedOnlineLanes.join(",")}) resolves to Online rather than Waiting`
+        : "every RPM and configured camera resolves to Online rather than Waiting",
     }, async () => {
       const connectionState = async () => healthLaneRows.evaluateAll((rows) => rows.map((row) => ({
         laneId: (row.getAttribute("data-testid") ?? "").replace(/^health-lane-/, ""),
@@ -2440,32 +2565,34 @@ export async function statusOfHealthBaseline(this: ScenarioRunnerHost): Promise<
           .map((chip) => (chip.textContent ?? "").replace(/\s+/g, " ").trim())
           .filter((text) => /RPM|Camera/i.test(text)),
       })));
+      const scopedSet = new Set(this.config.expectedOnlineLanes);
       const states = await poll(
         connectionState,
-        (value) => value.every((lane) => lane.chips.every((chip) => /·\s*Online/i.test(chip))),
+        (value) => {
+          const relevant = scopedSet.size > 0
+            ? value.filter((lane) => scopedSet.has(lane.laneId))
+            : value;
+          return relevant.length > 0 &&
+            (scopedSet.size === 0 || relevant.length === scopedSet.size) &&
+            relevant.every((lane) => lane.chips.every((chip) => /·\s*Online/i.test(chip)));
+        },
         {
           timeoutMs: Math.max(60_000, this.config.uiTimeoutMs),
           intervalMs: 1_000,
-          description: "all RPM and camera connection telemetry to resolve online",
+          description: scopedSet.size > 0
+            ? `active lane connection telemetry (${this.config.expectedOnlineLanes.join(",")}) to resolve online`
+            : "all RPM and camera connection telemetry to resolve online",
         },
       ).catch(connectionState);
-      const connections = states.flatMap((lane) => lane.chips.map((chip) => ({laneId: lane.laneId, chip})));
-      const waiting = connections.filter(({chip}) => /Waiting/i.test(chip));
-      const offline = connections.filter(({chip}) => /Offline/i.test(chip));
-      const online = connections.filter(({chip}) => /·\s*Online/i.test(chip));
-      const expectedConnections = this.config.expectedLaneCount + this.config.expectedCameraCount;
-      const invalidRows = states.filter((lane) => {
-        const rpmCount = lane.chips.filter((chip) => /RPM/i.test(chip)).length;
-        const cameraCount = lane.chips.filter((chip) => /Camera/i.test(chip)).length;
-        return rpmCount !== 1 ||
-          (this.config.expectedCameraCount === this.config.expectedLaneCount && cameraCount !== 1);
+      const assessment = assessScopedLaneOnlineHealth(states, {
+        expectedLaneCount: this.config.expectedLaneCount,
+        expectedCameraCount: this.config.expectedCameraCount,
+        expectedOnlineLanes: this.config.expectedOnlineLanes,
       });
-      const passed = connections.length === expectedConnections && online.length === expectedConnections &&
-        waiting.length === 0 && offline.length === 0 && invalidRows.length === 0;
-      const evidence = passed ? "" : await this.screenshotOnFailure(page, "health-unresolved-connections");
+      const evidence = assessment.passed ? "" : await this.screenshotOnFailure(page, "health-unresolved-connections");
       return {
-        passed,
-        observed: `${online.length}/${expectedConnections} online; waiting=${waiting.length}; offline=${offline.length}; invalid rows=${invalidRows.map((lane) => lane.laneId).join("|") || "none"}`,
+        passed: assessment.passed,
+        observed: assessment.summary,
         evidence,
       };
     });
@@ -2655,12 +2782,25 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
   });
 
   try {
+    const scopedOnlineLanes = this.config.expectedOnlineLanes;
+    const scopedOnlineLaneSet = new Set(scopedOnlineLanes);
+    const scopedRpmIds = scopedOnlineLanes.length > 0
+      ? new Set(
+        scopedOnlineLanes
+          .map((name) => /(\d+)$/.exec(name.trim())?.[1])
+          .filter((n): n is string => Boolean(n))
+          .flatMap((n) => [`rpm-${Number(n)}`, `rpm-${n.padStart(2, "0")}`]),
+      )
+      : null;
+
     await this.check({
       scenario: "dashboard-health",
       category: "dashboard-health",
       action: "validate explicit known-clear Tamper source state",
       target: "RPM emulator inventory",
-      expected: `${this.config.expectedLaneCount} running, OSCAR-connected RPMs explicitly report tamper_fault=false`,
+      expected: scopedOnlineLanes.length > 0
+        ? `${scopedOnlineLanes.length} active RPMs (${scopedOnlineLanes.join(",")}) explicitly report tamper_fault=false`
+        : `${this.config.expectedLaneCount} running, OSCAR-connected RPMs explicitly report tamper_fault=false`,
     }, async () => {
       const allEntries = await this.emulator.tamperBaseline();
       const configuredIds = this.config.laneConfigOracle?.lanes?.length
@@ -2671,10 +2811,15 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
             .flatMap((n) => [`rpm-${n}`, `rpm-${n.padStart(2, "0")}`]),
         )
         : null;
-      const entries = allEntries.length > this.config.expectedLaneCount && configuredIds && configuredIds.size > 0
-        ? allEntries.filter((e) => configuredIds.has(e.rpmId))
-        : allEntries;
-      const assessment = assessKnownClearTamperBaseline(entries, this.config.expectedLaneCount);
+      const entries = scopedRpmIds && scopedRpmIds.size > 0
+        ? allEntries.filter((e) => scopedRpmIds.has(e.rpmId))
+        : (allEntries.length > this.config.expectedLaneCount && configuredIds && configuredIds.size > 0
+          ? allEntries.filter((e) => configuredIds.has(e.rpmId))
+          : allEntries);
+      const expectedTamperCount = scopedOnlineLanes.length > 0
+        ? scopedOnlineLanes.length
+        : this.config.expectedLaneCount;
+      const assessment = assessKnownClearTamperBaseline(entries, expectedTamperCount);
       return {
         passed: assessment.passed,
         observed: `RPMs=${assessment.rpmCount}/${assessment.expectedCount}; ` +
@@ -2727,33 +2872,47 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
 
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "resolve dashboard connection indicators",
-      target: "Dashboard Lane Status", expected: "every exact expected RPM and configured camera indicator resolves independently to Online within 45 seconds",
+      target: scopedOnlineLanes.length > 0
+        ? `Dashboard Lane Status (${scopedOnlineLanes.join(",")})`
+        : "Dashboard Lane Status",
+      expected: scopedOnlineLanes.length > 0
+        ? `every RPM and configured camera indicator on EXPECTED_ONLINE_LANES (${scopedOnlineLanes.join(",")}) resolves independently to Online within 45 seconds`
+        : "every exact expected RPM and configured camera indicator resolves independently to Online within 45 seconds",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
       const fixtureLaneNames = this.config.laneConfigOracle?.lanes.map((lane) => lane.name) ?? [];
       const renderedLaneNames = await page.locator('[data-testid^="lane-health-card-"]').evaluateAll((nodes) => nodes
         .map((node) => (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""))
         .filter(Boolean));
-      const laneNames = fixtureLaneNames.length === this.config.expectedLaneCount
+      const allLaneNames = fixtureLaneNames.length === this.config.expectedLaneCount
         ? fixtureLaneNames
         : renderedLaneNames;
-      const expectedIds = expectedDashboardConnectionIds(
-        laneNames,
-        this.config.expectedCameraCount === this.config.expectedLaneCount,
-      );
+      const laneNames = scopedOnlineLanes.length > 0 ? scopedOnlineLanes : allLaneNames;
+      const requireOneCamPerLane = this.config.expectedCameraCount === this.config.expectedLaneCount;
+      const expectedIds = expectedDashboardConnectionIds(laneNames, requireOneCamPerLane);
+      const expectedCamerasForCheck = scopedOnlineLanes.length > 0
+        ? (requireOneCamPerLane ? scopedOnlineLanes.length : 0)
+        : this.config.expectedCameraCount;
       const snapshot = () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
         testId: node.getAttribute("data-testid") ?? "",
         componentId: node.getAttribute("data-component-id"),
         state: node.getAttribute("data-state"),
         label: node.getAttribute("aria-label") ?? "",
-      })));
-      const expectedTotal = this.config.expectedLaneCount + this.config.expectedCameraCount;
+      }))).then((items) => scopedOnlineLaneSet.size > 0
+        ? items.filter((item) => {
+          const lane = item.testId.replace(/^lane-health-/, "").replace(/-(?:rpm|camera)$/, "");
+          return scopedOnlineLaneSet.has(lane);
+        })
+        : items);
+      const expectedTotal = scopedOnlineLanes.length > 0
+        ? scopedOnlineLanes.length + expectedCamerasForCheck
+        : this.config.expectedLaneCount + this.config.expectedCameraCount;
       const states = await poll(
         snapshot,
-        (values) => assessDashboardConnectionResolution(values, expectedIds, this.config.expectedCameraCount).passed,
+        (values) => assessDashboardConnectionResolution(values, expectedIds, expectedCamerasForCheck).passed,
         {timeoutMs: 45_000, intervalMs: 1_000, description: "every exact dashboard RPM and camera indicator to resolve online"},
       ).catch(snapshot);
-      const assessment = assessDashboardConnectionResolution(states, expectedIds, this.config.expectedCameraCount);
+      const assessment = assessDashboardConnectionResolution(states, expectedIds, expectedCamerasForCheck);
       const evidence = assessment.passed ? "" : await this.screenshotOnFailure(page, "dashboard-health-live-connections");
       return {
         passed: assessment.passed,
@@ -2789,16 +2948,26 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
       scenario: "dashboard-health",
       category: "dashboard-health",
       action: "resolve every lane from the Rapiscan connection baseline",
-      target: "Dashboard Lane Status",
-      expected: `${this.config.expectedLaneCount} lane cards resolve Tamper clear with no Unknown or Active Tamper indicator`,
+      target: scopedOnlineLanes.length > 0
+        ? `Dashboard Lane Status (${scopedOnlineLanes.join(",")})`
+        : "Dashboard Lane Status",
+      expected: scopedOnlineLanes.length > 0
+        ? `${scopedOnlineLanes.length} active lane cards resolve Tamper clear with no Unknown or Active Tamper indicator`
+        : `${this.config.expectedLaneCount} lane cards resolve Tamper clear with no Unknown or Active Tamper indicator`,
     }, async () => {
       const cards = page.locator('[data-testid^="lane-health-card-"]');
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-tamper"]');
+      const expectedTamperLanes = scopedOnlineLanes.length > 0
+        ? scopedOnlineLanes.length
+        : this.config.expectedLaneCount;
       const readState = async () => {
-        const laneIds = await cards.evaluateAll((nodes) => nodes.map((node) =>
+        const allLaneIds = await cards.evaluateAll((nodes) => nodes.map((node) =>
           (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""),
         ));
-        const tamperIndicators = await indicators.evaluateAll((nodes) => nodes.map((node) => {
+        const laneIds = scopedOnlineLaneSet.size > 0
+          ? allLaneIds.filter((id) => scopedOnlineLaneSet.has(id))
+          : allLaneIds;
+        const allTamperIndicators = await indicators.evaluateAll((nodes) => nodes.map((node) => {
           const cardNode = node.closest('[data-testid^="lane-health-card-"]');
           return {
             laneId: (cardNode?.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""),
@@ -2806,10 +2975,13 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
             label: node.getAttribute("aria-label") ?? "",
           };
         }));
+        const tamperIndicators = scopedOnlineLaneSet.size > 0
+          ? allTamperIndicators.filter((item) => scopedOnlineLaneSet.has(item.laneId))
+          : allTamperIndicators;
         return assessDashboardKnownClearTamper(
           laneIds,
           tamperIndicators,
-          this.config.expectedLaneCount,
+          expectedTamperLanes,
         );
       };
       const assessment = await poll(
@@ -2826,7 +2998,7 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
         : await this.screenshotOnFailure(page, "dashboard-health-tamper-baseline");
       return {
         passed: assessment.passed,
-        observed: `lanes=${assessment.laneCount}/${this.config.expectedLaneCount}; ` +
+        observed: `lanes=${assessment.laneCount}/${expectedTamperLanes}; ` +
           `unique=${assessment.uniqueLaneCount}; explicit clear=${assessment.clearCount}; ` +
           `Unknown=${assessment.unknownLaneIds.join("|") || "none"}; ` +
           `Active=${assessment.activeLaneIds.join("|") || "none"}; ` +
@@ -2962,14 +3134,27 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
     await card.waitFor({timeout: this.config.uiTimeoutMs});
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "recover live dashboard health after fixtures",
-      target: "Dashboard Lane Status", expected: "every RPM and camera returns Online and all five reserved-lane fault indicators resolve Clear",
+      target: scopedOnlineLanes.length > 0
+        ? `Dashboard Lane Status (${scopedOnlineLanes.join(",")})`
+        : "Dashboard Lane Status",
+      expected: scopedOnlineLanes.length > 0
+        ? `every RPM and camera on EXPECTED_ONLINE_LANES (${scopedOnlineLanes.join(",")}) returns Online and all five reserved-lane fault indicators resolve Clear`
+        : "every RPM and camera returns Online and all five reserved-lane fault indicators resolve Clear",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
-      const expected = this.config.expectedLaneCount + this.config.expectedCameraCount;
+      const requireOneCamPerLane = this.config.expectedCameraCount === this.config.expectedLaneCount;
+      const expected = scopedOnlineLanes.length > 0
+        ? scopedOnlineLanes.length * (requireOneCamPerLane ? 2 : 1)
+        : this.config.expectedLaneCount + this.config.expectedCameraCount;
       const recovered = await poll(async () => ({
-        connections: await indicators.evaluateAll((nodes) => nodes.map((node) => ({
+        connections: (await indicators.evaluateAll((nodes) => nodes.map((node) => ({
+          testId: node.getAttribute("data-testid") ?? "",
           state: node.getAttribute("data-state"), label: node.getAttribute("aria-label") ?? "",
-        }))),
+        })))).filter((item) => {
+          if (scopedOnlineLaneSet.size === 0) return true;
+          const lane = item.testId.replace(/^lane-health-/, "").replace(/-(?:rpm|camera)$/, "");
+          return scopedOnlineLaneSet.has(lane);
+        }),
         faultCounts: await Promise.all(DASHBOARD_FAULT_KINDS.map((kind) => this.dashboardFault(page, kind).count())),
       }), (value) => value.connections.length === expected &&
         value.connections.every(({state, label}) => state === "online" && /online/i.test(label)) &&

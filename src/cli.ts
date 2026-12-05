@@ -90,6 +90,8 @@ async function main(): Promise<number> {
     testLaneLabel: config.testLaneLabel,
     expectedLaneCount: config.expectedLaneCount,
     expectedCameraCount: config.expectedCameraCount,
+    ...(config.expectedOnlineLanes.length > 0 ? {expectedOnlineLanes: config.expectedOnlineLanes} : {}),
+    ...(config.failOnSkip ? {failOnSkip: true} : {}),
     operationalViewWorkflow: config.operationalViewWorkflow,
     oscarLaneConfigPath: config.oscarLaneConfigPath,
     ...(config.laneConfigOracle ? {
