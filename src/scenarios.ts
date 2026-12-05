@@ -4994,9 +4994,10 @@ export class RegressionScenarios {
           ).catch(() => undefined);
         }
 
-        // Capture vertical layout coordinates atomically before any toggle interaction scrolls the page
+        // Capture vertical layout coordinates atomically before any toggle interaction scrolls the page.
+        // Avoid `const fn = (...) =>` inside page.evaluate so tsx/esbuild does not inject `__name`.
         const layout = await page.evaluate(() => {
-          const topOf = (el: Element | null): number | null => {
+          function topOf(el: Element | null): number | null {
             if (!el) return null;
             const rect = el.getBoundingClientRect();
             const style = window.getComputedStyle(el);
@@ -5004,7 +5005,7 @@ export class RegressionScenarios {
               return null;
             }
             return rect.top;
-          };
+          }
           const healthEl = document.querySelector('[data-testid="lane-long-term-health-section"]');
           const bannerEl = document.querySelector('[data-testid="lane-check-engine-banner"]');
           const occBtn = document.querySelector('button[value="occupancy"]');
