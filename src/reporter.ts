@@ -1,4 +1,4 @@
-import {mkdirSync, writeFileSync} from "node:fs";
+import {appendFileSync, mkdirSync, renameSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {toCsv} from "./csv.js";
 import {OSCAR_COMPOSE_SERVICES} from "./types.js";
@@ -155,6 +155,58 @@ function oneLine(value: unknown): string {
   return String(value ?? "").replaceAll(/\s+/g, " ").trim();
 }
 
+const LIVE_TEXT_MAX_CHARS = 512;
+const LIVE_MAX_FAILURES = 50;
+
+function truncateLiveText(value: string): string {
+  if (value.length <= LIVE_TEXT_MAX_CHARS) return value;
+  return `${value.slice(0, LIVE_TEXT_MAX_CHARS - 3)}...`;
+}
+
+export interface LiveScenarioSummary {
+  scenario: string;
+  correct: number;
+  incorrect: number;
+  skipped: number;
+  durationSeconds: number;
+}
+
+export interface LiveFailureSummary {
+  timestamp: string;
+  scenario: string;
+  action: string;
+  target: string;
+  failureClass: FailureClass;
+  durationMs: number;
+  observed: string;
+  error: string;
+  evidence: string;
+}
+
+export interface LiveRunStatus {
+  schemaVersion: 1;
+  runId: string;
+  profile: string;
+  state: "running" | "PASS" | "FAIL";
+  startedAt: string;
+  updatedAt: string;
+  elapsedSeconds: number;
+  currentScenario: string | null;
+  currentSubstep: string | null;
+  currentSubstepStartedAt: string | null;
+  counts: {
+    total: number;
+    correct: number;
+    incorrect: number;
+    skipped: number;
+    errors: number;
+    warnings: number;
+  };
+  scenariosCompleted: LiveScenarioSummary[];
+  failures: LiveFailureSummary[];
+  failuresTruncated: boolean;
+}
+
 export class RunReporter {
   readonly functional: FunctionalResult[] = [];
   readonly errors: ErrorRecord[] = [];
@@ -163,10 +215,23 @@ export class RunReporter {
   readonly outputDir: string;
   readonly evidenceDir: string;
   readonly downloadDir: string;
+  readonly progressPath: string;
+  readonly liveStatusPath: string;
   private readonly secrets: string[];
   private readonly metadata: RunMetadata;
   private readonly requiredRemoteMetricPhases = new Set<string>();
   private readonly expectedRemoteMetricDisruptionPhases = new Set<string>();
+  private readonly createdAtMs = Date.now();
+  private readonly createdAtIso = new Date(this.createdAtMs).toISOString();
+  private readonly completedScenarios: LiveScenarioSummary[] = [];
+  private readonly liveFailures: LiveFailureSummary[] = [];
+  private liveFailuresTruncated = false;
+  private currentScenario: string | null = null;
+  private currentSubstep: string | null = null;
+  private currentSubstepStartedAt: string | null = null;
+  private liveState: "running" | "PASS" | "FAIL" = "running";
+  private liveCounts = {total: 0, correct: 0, incorrect: 0, skipped: 0, errors: 0, warnings: 0};
+  private scenarioStartCount = 0;
   private remoteMetricTarget: string | undefined;
 
   constructor(
@@ -178,10 +243,125 @@ export class RunReporter {
     this.outputDir = join(resultsRoot, runId);
     this.evidenceDir = join(this.outputDir, "evidence");
     this.downloadDir = join(this.outputDir, "downloads");
+    this.progressPath = join(this.outputDir, "progress.jsonl");
+    this.liveStatusPath = join(this.outputDir, "live-status.json");
     mkdirSync(this.evidenceDir, {recursive: true});
     mkdirSync(this.downloadDir, {recursive: true});
     this.secrets = secrets.filter(Boolean);
     this.metadata = metadata;
+    this.writeLiveStatus();
+  }
+
+  private appendProgressEvent(event: Record<string, unknown>): void {
+    try {
+      appendFileSync(this.progressPath, `${JSON.stringify(event)}\n`, {mode: 0o600});
+    } catch {
+      // Live scratchpad persistence is best-effort and must never abort a run.
+    }
+  }
+
+  private writeLiveStatus(now = new Date()): void {
+    try {
+      const payload: LiveRunStatus = {
+        schemaVersion: 1,
+        runId: this.runId,
+        profile: this.metadata.profile ?? "",
+        state: this.liveState,
+        startedAt: this.createdAtIso,
+        updatedAt: now.toISOString(),
+        elapsedSeconds: Number(((now.getTime() - this.createdAtMs) / 1_000).toFixed(1)),
+        currentScenario: this.currentScenario,
+        currentSubstep: this.currentSubstep,
+        currentSubstepStartedAt: this.currentSubstepStartedAt,
+        counts: {...this.liveCounts},
+        scenariosCompleted: this.completedScenarios,
+        failures: this.liveFailures,
+        failuresTruncated: this.liveFailuresTruncated,
+      };
+      const tmpPath = `${this.liveStatusPath}.tmp-${process.pid}`;
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {mode: 0o600});
+      renameSync(tmpPath, this.liveStatusPath);
+    } catch {
+      // Live scratchpad persistence is best-effort and must never abort a run.
+    }
+  }
+
+  beginScenario(scenario: string): void {
+    const now = new Date();
+    this.currentScenario = scenario;
+    this.currentSubstep = null;
+    this.currentSubstepStartedAt = null;
+    this.scenarioStartCount = this.functional.length;
+    this.appendProgressEvent({
+      type: "scenario_start",
+      timestamp: now.toISOString(),
+      scenario,
+    });
+    this.writeLiveStatus(now);
+  }
+
+  setSubstep(
+    scenario: string,
+    substep: string,
+    state: "started" | "completed" | "failed",
+    durationMs?: number,
+  ): void {
+    const now = new Date();
+    const label = oneLine(substep);
+    if (state === "started") {
+      this.currentSubstep = label || null;
+      this.currentSubstepStartedAt = now.toISOString();
+    } else if (this.currentSubstep === label) {
+      this.currentSubstep = null;
+      this.currentSubstepStartedAt = null;
+    }
+    this.appendProgressEvent({
+      type: "substep",
+      timestamp: now.toISOString(),
+      scenario,
+      substep: label,
+      state,
+      ...(typeof durationMs === "number" ? {durationMs} : {}),
+    });
+    this.writeLiveStatus(now);
+  }
+
+  endScenario(scenario: string, durationMs: number): LiveScenarioSummary {
+    const now = new Date();
+    const slice = this.functional.slice(this.scenarioStartCount);
+    let correct = 0;
+    let incorrect = 0;
+    let skipped = 0;
+    for (const item of slice) {
+      if (item.scenario !== scenario) continue;
+      if (item.status === "correct") correct++;
+      else if (item.status === "incorrect") incorrect++;
+      else skipped++;
+    }
+    const summary: LiveScenarioSummary = {
+      scenario,
+      correct,
+      incorrect,
+      skipped,
+      durationSeconds: Number((durationMs / 1_000).toFixed(1)),
+    };
+    this.completedScenarios.push(summary);
+    if (this.currentScenario === scenario) {
+      this.currentScenario = null;
+      this.currentSubstep = null;
+      this.currentSubstepStartedAt = null;
+    }
+    this.appendProgressEvent({
+      type: "scenario_end",
+      timestamp: now.toISOString(),
+      scenario,
+      durationMs,
+      correct,
+      incorrect,
+      skipped,
+    });
+    this.writeLiveStatus(now);
+    return summary;
   }
 
   addMetadata(values: Partial<RunMetadata>): void {
@@ -226,6 +406,8 @@ export class RunReporter {
   }
 
   record(input: Omit<FunctionalResult, "runId" | "timestamp">): void {
+    const now = new Date();
+    const timestamp = now.toISOString();
     const redactedObserved = this.redact(input.observed);
     const redactedError = this.redact(input.error);
     const failureClass = classifyFailure({
@@ -235,14 +417,52 @@ export class RunReporter {
       error: redactedError,
       scenario: input.scenario,
     });
-    this.functional.push({
+    const entry: FunctionalResult = {
       runId: this.runId,
-      timestamp: new Date().toISOString(),
+      timestamp,
       ...input,
       observed: redactedObserved,
       error: redactedError,
       failureClass,
+    };
+    this.functional.push(entry);
+    this.liveCounts.total++;
+    if (entry.status === "correct") this.liveCounts.correct++;
+    else if (entry.status === "incorrect") {
+      this.liveCounts.incorrect++;
+      if (this.liveFailures.length < LIVE_MAX_FAILURES) {
+        this.liveFailures.push({
+          timestamp,
+          scenario: entry.scenario,
+          action: entry.action,
+          target: entry.target,
+          failureClass,
+          durationMs: entry.durationMs,
+          observed: truncateLiveText(redactedObserved),
+          error: truncateLiveText(redactedError),
+          evidence: entry.evidence,
+        });
+      } else {
+        this.liveFailuresTruncated = true;
+      }
+    } else {
+      this.liveCounts.skipped++;
+    }
+    this.appendProgressEvent({
+      type: "check",
+      timestamp,
+      scenario: entry.scenario,
+      category: entry.category,
+      action: entry.action,
+      target: entry.target,
+      status: entry.status,
+      failureClass,
+      durationMs: entry.durationMs,
+      ...(entry.status !== "correct" ? {observed: truncateLiveText(redactedObserved)} : {}),
+      ...(redactedError ? {error: truncateLiveText(redactedError)} : {}),
+      ...(entry.evidence ? {evidence: entry.evidence} : {}),
     });
+    this.writeLiveStatus(now);
   }
 
   outcome(
@@ -267,15 +487,30 @@ export class RunReporter {
     evidence = "",
     severity: ErrorRecord["severity"] = "error",
   ): void {
+    const now = new Date();
+    const timestamp = now.toISOString();
+    const redactedMessage = this.redact(message);
     this.errors.push({
       runId: this.runId,
-      timestamp: new Date().toISOString(),
+      timestamp,
       scenario,
       source,
       severity,
-      message: this.redact(message),
+      message: redactedMessage,
       evidence,
     });
+    if (severity === "warning") this.liveCounts.warnings++;
+    else this.liveCounts.errors++;
+    this.appendProgressEvent({
+      type: "error",
+      timestamp,
+      scenario,
+      source,
+      severity,
+      message: truncateLiveText(redactedMessage),
+      ...(evidence ? {evidence} : {}),
+    });
+    this.writeLiveStatus(now);
   }
 
   metric(sample: Omit<MetricSample, "runId" | "timestamp">): void {
@@ -625,12 +860,28 @@ export class RunReporter {
       "- `storage-performance.csv`: PostgreSQL, archive, journal, media, backup, and batch counters.",
       "- `summary.csv`: correctness counts and aggregate resource measurements.",
       "- `errors.csv`: browser, API, cleanup, and sampling errors.",
+      "- `progress.jsonl`: append-only live per-check, substep, and scenario event stream written during the run.",
+      "- `live-status.json`: atomically updated live run tally and failure snapshot.",
       "- `evidence/`: screenshots and supporting artifacts.",
       "- `downloads/`: generated OSCAR reports and alarm exports.",
       "",
     ].join("\n");
     writeFileSync(join(this.outputDir, "summary.md"), narrative);
     writeFileSync(join(this.outputDir, "junit.xml"), renderJunitXml(this.runId, this.functional, durationSeconds));
+    this.liveState = status;
+    this.currentScenario = null;
+    this.currentSubstep = null;
+    this.currentSubstepStartedAt = null;
+    this.appendProgressEvent({
+      type: "finalized",
+      timestamp: finishedAt.toISOString(),
+      status,
+      durationSeconds: Number(durationSeconds.toFixed(1)),
+      correct: overall?.correct ?? 0,
+      incorrect: overall?.incorrect ?? 0,
+      skipped: overall?.skipped ?? 0,
+    });
+    this.writeLiveStatus(finishedAt);
     writeFileSync(join(this.outputDir, "run.json"), `${JSON.stringify({
       schemaVersion: 2,
       runId: this.runId,
@@ -649,6 +900,8 @@ export class RunReporter {
         summary: "summary.csv",
         errors: "errors.csv",
         narrative: "summary.md",
+        progress: "progress.jsonl",
+        liveStatus: "live-status.json",
       },
     }, null, 2)}\n`);
     return {exitCode: status === "PASS" ? 0 : 1, outputDir: this.outputDir};

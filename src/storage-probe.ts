@@ -26,6 +26,12 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+export type StorageProbeSubstepCallback = (
+  action: string,
+  state: "started" | "completed" | "failed",
+  durationMs?: number,
+) => void;
+
 export class StorageProbeClient {
   private readonly target: string;
   private readonly releaseDirectory: string;
@@ -34,7 +40,11 @@ export class StorageProbeClient {
   private readonly alarmBaselineRuns = new Set<string>();
   private installed = false;
 
-  constructor(private readonly config: SuiteConfig, runId: string) {
+  constructor(
+    private readonly config: SuiteConfig,
+    runId: string,
+    private readonly onSubstep?: StorageProbeSubstepCallback,
+  ) {
     if (!config.oscarSshTarget || !TARGET_PATTERN.test(config.oscarSshTarget)) {
       throw new Error("OSCAR_SSH_TARGET must be a simple [user@]host for storage regression");
     }
@@ -490,6 +500,8 @@ export class StorageProbeClient {
       action,
       ...args,
     ].map(shellQuote).join(" ");
+    const started = Date.now();
+    this.onSubstep?.(action, "started");
     let stdout: string;
     try {
       ({stdout} = await execFileAsync("ssh", [
@@ -518,6 +530,7 @@ export class StorageProbeClient {
           restore.cancelledPath,
         );
       }
+      this.onSubstep?.(action, "failed", Date.now() - started);
       if (restore && commandTimedOut(error)) {
         const label = action === "restore-drill" ? "Storage restore probe" : `Storage ${action} probe`;
         const resumePhase = action === "restore-drill" ? "post-restore" : "post-backup";
@@ -530,14 +543,19 @@ export class StorageProbeClient {
       throw error;
     }
     const line = stdout.trim().split(/\r?\n/).filter(Boolean).at(-1);
-    if (!line) throw new Error(`Storage probe ${action} returned no JSON`);
+    if (!line) {
+      this.onSubstep?.(action, "failed", Date.now() - started);
+      throw new Error(`Storage probe ${action} returned no JSON`);
+    }
     try {
       const result = JSON.parse(line) as T;
       if ((action === "alarm-media-forensics" || action === "alarm-media-cleanup") && alarmRun) {
         this.alarmBaselineRuns.delete(alarmRun);
       }
+      this.onSubstep?.(action, "completed", Date.now() - started);
       return result;
     } catch (error) {
+      this.onSubstep?.(action, "failed", Date.now() - started);
       throw new Error(`Storage probe ${action} returned invalid JSON`, {cause: error});
     }
   }

@@ -245,7 +245,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
     return;
   }
 
-  const probe = this.alarmMediaProbe ?? new StorageProbeClient(this.config, this.reporter.runId);
+  const probe = this.alarmMediaProbe ?? this.createStorageProbe();
   let beforeSnap = await probe.sandboxIsolationSnapshot();
   if (!beforeSnap.sandboxScriptPresent) {
     if (this.config.trainingSandboxWorkflow === "auto") {
