@@ -517,6 +517,221 @@ test("validateOperatorAssessmentPayload accepts exact OperatorAssessmentModels.j
   assert.equal(validateOperatorAssessmentPayload(disagreeingAliases).valid, false);
 });
 
+test("validateOperatorAssessmentPayload accepts rapid-burst neutron clearances when bulkUiCount is 0", () => {
+  const buildRapidBurstPayload = (opts: {
+    totalActions: number;
+    bulkUiCount: number;
+    rapidBurstActionCount: number;
+    neutronBulkCount: number;
+    summaryRapidBurstActionCount?: number;
+  }) => ({
+    schemaVersion: 1,
+    generatedAt: "2026-12-05T14:00:00.000Z",
+    siteName: "portal.example.test",
+    windowStart: "2026-11-05T14:00:00.000Z",
+    windowEnd: "2026-12-05T14:00:00.000Z",
+    backfill: {
+      state: "COMPLETED",
+      monthsCompleted: 120,
+      monthsTotal: 120,
+      percentComplete: 100,
+    },
+    summary: {
+      totalAdjudicationActions: opts.totalActions,
+      uniqueAlarmsTouched: opts.totalActions,
+      initialTriageCount: opts.totalActions,
+      reAdjudicationCount: 0,
+      dispositionRevisionCount: 0,
+      bulkUiActionCount: opts.bulkUiCount,
+      bulkBatchCount: opts.bulkUiCount > 0 ? 1 : 0,
+      neutronBulkActionCount: opts.neutronBulkCount,
+      rapidBurstClusterCount: opts.rapidBurstActionCount > 0 ? 15 : 0,
+      ...(opts.summaryRapidBurstActionCount !== undefined
+        ? {rapidBurstActionCount: opts.summaryRapidBurstActionCount}
+        : {}),
+      bulkRatioPct: opts.totalActions > 0 ? Number(((opts.bulkUiCount / opts.totalActions) * 100).toFixed(1)) : 0,
+      medianInitialLatencySec: 18.0,
+      p90InitialLatencySec: 75.0,
+    },
+    operators: [
+      {
+        username: "op.legacy",
+        accountStatus: "ACTIVE",
+        totalActions: opts.totalActions,
+        uniqueAlarmsTouched: opts.totalActions,
+        initialTriageCount: opts.totalActions,
+        reAdjudicationCount: 0,
+        dispositionRevisionCount: 0,
+        overturnedByLaterReviewerCount: 0,
+        bulkUiCount: opts.bulkUiCount,
+        rapidBurstActionCount: opts.rapidBurstActionCount,
+        neutronBulkCount: opts.neutronBulkCount,
+        observedMeanDwellSec: null,
+        observedDwellSamples: 0,
+        attentionFlags: [
+          {
+            code: "NEUTRON_BULK_CLEARANCE",
+            severity: "CRITICAL",
+            summary: `${opts.neutronBulkCount} neutron alarm(s) cleared in bulk or rapid burst`,
+          },
+        ],
+      },
+    ],
+    recentBulkBatches: [],
+  });
+
+  // Exact boundary: bulkUiCount=0, rapidBurstActionCount=127, neutronBulkCount=127 -> must PASS
+  const exactBoundary = buildRapidBurstPayload({
+    totalActions: 200,
+    bulkUiCount: 0,
+    rapidBurstActionCount: 127,
+    neutronBulkCount: 127,
+  });
+  const resExact = validateOperatorAssessmentPayload(exactBoundary);
+  assert.equal(resExact.valid, true, `unexpected violations: ${resExact.violations.join(" | ")}`);
+
+  // Realistic legacy pre-4.2.0 rapid-burst workload: bulkUiCount=0, rapidBurstActionCount=8998, neutronBulkCount=127 -> must PASS
+  const legacyBurst = buildRapidBurstPayload({
+    totalActions: 10_000,
+    bulkUiCount: 0,
+    rapidBurstActionCount: 8_998,
+    neutronBulkCount: 127,
+  });
+  const resLegacy = validateOperatorAssessmentPayload(legacyBurst);
+  assert.equal(resLegacy.valid, true, `unexpected violations: ${resLegacy.violations.join(" | ")}`);
+
+  // Combined BULK_UI + rapidBurst with explicit summary.rapidBurstActionCount -> must PASS
+  const combined = buildRapidBurstPayload({
+    totalActions: 200,
+    bulkUiCount: 27,
+    rapidBurstActionCount: 100,
+    neutronBulkCount: 127,
+    summaryRapidBurstActionCount: 100,
+  });
+  const resCombined = validateOperatorAssessmentPayload(combined);
+  assert.equal(resCombined.valid, true, `unexpected violations: ${resCombined.violations.join(" | ")}`);
+});
+
+test("validateOperatorAssessmentPayload rejects neutronBulkCount exceeding bulkUiCount + rapidBurstActionCount or totalActions", () => {
+  const basePayload = {
+    schemaVersion: 1,
+    generatedAt: "2026-12-05T14:00:00.000Z",
+    siteName: "portal.example.test",
+    windowStart: "2026-11-05T14:00:00.000Z",
+    windowEnd: "2026-12-05T14:00:00.000Z",
+    backfill: {state: "COMPLETED", monthsCompleted: 12, monthsTotal: 12, percentComplete: 100},
+    summary: {
+      totalAdjudicationActions: 200,
+      uniqueAlarmsTouched: 200,
+      initialTriageCount: 200,
+      reAdjudicationCount: 0,
+      dispositionRevisionCount: 0,
+      bulkUiActionCount: 0,
+      bulkBatchCount: 0,
+      neutronBulkActionCount: 128,
+      rapidBurstClusterCount: 15,
+      bulkRatioPct: 0,
+      medianInitialLatencySec: 18.0,
+      p90InitialLatencySec: 75.0,
+    },
+    operators: [
+      {
+        username: "op.legacy",
+        accountStatus: "ACTIVE",
+        totalActions: 200,
+        uniqueAlarmsTouched: 200,
+        initialTriageCount: 200,
+        reAdjudicationCount: 0,
+        dispositionRevisionCount: 0,
+        overturnedByLaterReviewerCount: 0,
+        bulkUiCount: 0,
+        rapidBurstActionCount: 127,
+        neutronBulkCount: 128,
+        observedMeanDwellSec: null,
+        observedDwellSamples: 0,
+        attentionFlags: [],
+      },
+    ],
+    recentBulkBatches: [],
+  };
+
+  // neutronBulkCount (128) > bulkUiCount (0) + rapidBurstActionCount (127) -> must FAIL
+  const exceedsBurst = validateOperatorAssessmentPayload(basePayload);
+  assert.equal(exceedsBurst.valid, false);
+  assert.match(
+    exceedsBurst.violations.join(" | "),
+    /operators\[0\]\.neutronBulkCount \(128\) > bulkUiCount \(0\) \+ rapidBurstActionCount \(127\)/,
+  );
+  assert.match(
+    exceedsBurst.violations.join(" | "),
+    /summary\.neutronBulkActionCount \(128\) > bulkUiActionCount \(0\) \+ sum\(operators\.rapidBurstActionCount\) \(127\)/,
+  );
+
+  // Combined bulk + burst exceeded: bulkUiCount (10) + rapidBurstActionCount (20) < neutronBulkCount (31)
+  const exceedsCombined = structuredClone(basePayload);
+  exceedsCombined.summary.bulkUiActionCount = 10;
+  exceedsCombined.summary.bulkBatchCount = 1;
+  exceedsCombined.summary.bulkRatioPct = 5.0;
+  exceedsCombined.summary.neutronBulkActionCount = 31;
+  exceedsCombined.operators[0]!.bulkUiCount = 10;
+  exceedsCombined.operators[0]!.rapidBurstActionCount = 20;
+  exceedsCombined.operators[0]!.neutronBulkCount = 31;
+  const rCombined = validateOperatorAssessmentPayload(exceedsCombined);
+  assert.equal(rCombined.valid, false);
+  assert.match(
+    rCombined.violations.join(" | "),
+    /operators\[0\]\.neutronBulkCount \(31\) > bulkUiCount \(10\) \+ rapidBurstActionCount \(20\)/,
+  );
+
+  // neutronBulkCount exceeding totalActions must FAIL even if rapidBurstActionCount is large
+  const exceedsTotal = structuredClone(basePayload);
+  exceedsTotal.summary.totalAdjudicationActions = 100;
+  exceedsTotal.summary.uniqueAlarmsTouched = 100;
+  exceedsTotal.summary.initialTriageCount = 100;
+  exceedsTotal.summary.neutronBulkActionCount = 101;
+  exceedsTotal.operators[0]!.totalActions = 100;
+  exceedsTotal.operators[0]!.uniqueAlarmsTouched = 100;
+  exceedsTotal.operators[0]!.initialTriageCount = 100;
+  exceedsTotal.operators[0]!.rapidBurstActionCount = 150;
+  exceedsTotal.operators[0]!.neutronBulkCount = 101;
+  const rTotal = validateOperatorAssessmentPayload(exceedsTotal);
+  assert.equal(rTotal.valid, false);
+  assert.match(rTotal.violations.join(" | "), /summary\.neutronBulkActionCount \(101\) > totalAdjudicationActions \(100\)/);
+  assert.match(rTotal.violations.join(" | "), /operators\[0\]\.neutronBulkCount \(101\) > totalActions \(100\)/);
+
+  // Malformed negative rapidBurstActionCount must FAIL
+  const badBurstType = structuredClone(basePayload);
+  badBurstType.summary.neutronBulkActionCount = 0;
+  badBurstType.operators[0]!.neutronBulkCount = 0;
+  badBurstType.operators[0]!.rapidBurstActionCount = -1;
+  const rBadType = validateOperatorAssessmentPayload(badBurstType);
+  assert.equal(rBadType.valid, false);
+  assert.match(rBadType.violations.join(" | "), /operators\[0\]\.rapidBurstActionCount must be a non-negative integer/);
+
+  // Explicit summary.rapidBurstActionCount disagreeing with sum(operators.rapidBurstActionCount) must FAIL
+  const badSummaryBurst = {
+    ...structuredClone(basePayload),
+    summary: {
+      ...basePayload.summary,
+      neutronBulkActionCount: 100,
+      rapidBurstActionCount: 200,
+    },
+    operators: [
+      {
+        ...basePayload.operators[0]!,
+        neutronBulkCount: 100,
+        rapidBurstActionCount: 127,
+      },
+    ],
+  };
+  const rBadSummary = validateOperatorAssessmentPayload(badSummaryBurst);
+  assert.equal(rBadSummary.valid, false);
+  assert.match(
+    rBadSummary.violations.join(" | "),
+    /sum\(operators\.rapidBurstActionCount\) \(127\) !== summary\.rapidBurstActionCount \(200\)/,
+  );
+});
+
 test("assessOperatorAssessmentContract passes on full valid API, RBAC, UI, and 4-format report contract", () => {
   const res = assessOperatorAssessmentContract(buildHappyContractObservation());
   assert.equal(res.passed, true, `unexpected failures: ${res.failures.join(" | ")}`);
