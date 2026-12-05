@@ -249,6 +249,38 @@ function readRequiredNonNegativeInt(
 }
 
 /**
+ * Reads an optional non-negative integer supporting canonical Shared Wire Contract
+ * field names and backend DTO aliases. When omitted, returns `{present: false, value: null}`
+ * without adding a violation; when present, enforces non-negative integer and alias equality.
+ */
+function readOptionalNonNegativeInt(
+  obj: JsonRecord,
+  prefix: string,
+  keys: readonly [string, ...string[]],
+  violations: string[],
+): {present: boolean; value: number | null} {
+  let resolved: number | null = null;
+  let resolvedKey: string | null = null;
+  let sawAny = false;
+  for (const key of keys) {
+    if (!hasOwn(obj, key) || obj[key] === undefined) continue;
+    sawAny = true;
+    const val = obj[key];
+    if (!isNonNegativeInteger(val)) {
+      violations.push(`${prefix}.${key} must be a non-negative integer, got ${String(val)}`);
+      continue;
+    }
+    if (resolved === null) {
+      resolved = val;
+      resolvedKey = key;
+    } else if (resolved !== val) {
+      violations.push(`${prefix}.${key} (${val}) disagrees with ${prefix}.${resolvedKey} (${resolved})`);
+    }
+  }
+  return {present: sawAny, value: resolved};
+}
+
+/**
  * Reads a required numeric ratio/percentage in [0, 100] across canonical aliases.
  */
 function readRequiredPct(
@@ -752,6 +784,7 @@ export function validateOperatorAssessmentPayload(
   let bulkBatchCount: number | null = null;
   let neutronBulkActionCount: number | null = null;
   let rapidBurstClusterCount: number | null = null;
+  let rapidBurstActionCount: number | null = null;
 
   if (!isRecord(body.summary)) {
     violations.push("summary must be a JSON object");
@@ -801,6 +834,12 @@ export function validateOperatorAssessmentPayload(
       violations,
     );
     rapidBurstClusterCount = readRequiredNonNegativeInt(s, "summary", ["rapidBurstClusterCount"], violations);
+    rapidBurstActionCount = readOptionalNonNegativeInt(
+      s,
+      "summary",
+      ["rapidBurstActionCount", "totalRapidBurstActions"],
+      violations,
+    ).value;
 
     const bulkRatioPct = readRequiredPct(s, "summary", ["bulkRatioPct", "siteBulkRatioPct"], violations);
     if (bulkRatioPct !== null && totalAdjudicationActions !== null && bulkUiActionCount !== null) {
@@ -862,9 +901,24 @@ export function validateOperatorAssessmentPayload(
         `summary.bulkUiActionCount (${bulkUiActionCount}) > totalAdjudicationActions (${totalAdjudicationActions})`,
       );
     }
-    if (neutronBulkActionCount !== null && bulkUiActionCount !== null && neutronBulkActionCount > bulkUiActionCount) {
+    // neutronBulkActionCount covers neutron alarms cleared via explicit BULK_UI or rapidBurst clusters.
+    if (
+      neutronBulkActionCount !== null &&
+      totalAdjudicationActions !== null &&
+      neutronBulkActionCount > totalAdjudicationActions
+    ) {
       violations.push(
-        `summary.neutronBulkActionCount (${neutronBulkActionCount}) > bulkUiActionCount (${bulkUiActionCount})`,
+        `summary.neutronBulkActionCount (${neutronBulkActionCount}) > totalAdjudicationActions (${totalAdjudicationActions})`,
+      );
+    }
+    if (
+      neutronBulkActionCount !== null &&
+      bulkUiActionCount !== null &&
+      rapidBurstActionCount !== null &&
+      neutronBulkActionCount > bulkUiActionCount + rapidBurstActionCount
+    ) {
+      violations.push(
+        `summary.neutronBulkActionCount (${neutronBulkActionCount}) > bulkUiActionCount (${bulkUiActionCount}) + rapidBurstActionCount (${rapidBurstActionCount})`,
       );
     }
     if (bulkBatchCount !== null && bulkUiActionCount !== null && bulkBatchCount > bulkUiActionCount) {
@@ -884,6 +938,8 @@ export function validateOperatorAssessmentPayload(
   let sumDispositionRevision = 0;
   let sumBulkUi = 0;
   let sumNeutronBulk = 0;
+  let sumRapidBurstActions = 0;
+  let anyOperatorRapidBurstActions = false;
   let operatorsStructurallyComplete = true;
 
   if (!Array.isArray(body.operators)) {
@@ -934,6 +990,14 @@ export function validateOperatorAssessmentPayload(
       const opBulk = readOpCount(["bulkUiCount", "bulkActionCount"]);
       const opNeutronBulk = readOpCount(["neutronBulkCount"]);
       const opDwellSamples = readOpCount(["observedDwellSamples"]);
+      const opRapidBurst = readOptionalNonNegativeInt(op, prefix, ["rapidBurstActionCount"], violations);
+      if (opRapidBurst.present) {
+        anyOperatorRapidBurstActions = true;
+        if (opRapidBurst.value === null) {
+          operatorsStructurallyComplete = false;
+        }
+      }
+      const opRapidBurstActions = opRapidBurst.present ? opRapidBurst.value : 0;
 
       if (opTotal !== null) sumTotalActions += opTotal;
       if (opUnique !== null) sumUniqueAlarms += opUnique;
@@ -942,6 +1006,7 @@ export function validateOperatorAssessmentPayload(
       if (opRev !== null) sumDispositionRevision += opRev;
       if (opBulk !== null) sumBulkUi += opBulk;
       if (opNeutronBulk !== null) sumNeutronBulk += opNeutronBulk;
+      if (opRapidBurstActions !== null) sumRapidBurstActions += opRapidBurstActions;
 
       if (opTotal !== null && opUnique !== null) {
         if (opTotal < opUnique) {
@@ -967,8 +1032,18 @@ export function validateOperatorAssessmentPayload(
       if (opBulk !== null && opTotal !== null && opBulk > opTotal) {
         violations.push(`${prefix}.bulkUiCount (${opBulk}) > totalActions (${opTotal})`);
       }
-      if (opNeutronBulk !== null && opBulk !== null && opNeutronBulk > opBulk) {
-        violations.push(`${prefix}.neutronBulkCount (${opNeutronBulk}) > bulkUiCount (${opBulk})`);
+      if (opNeutronBulk !== null && opTotal !== null && opNeutronBulk > opTotal) {
+        violations.push(`${prefix}.neutronBulkCount (${opNeutronBulk}) > totalActions (${opTotal})`);
+      }
+      if (
+        opNeutronBulk !== null &&
+        opBulk !== null &&
+        opRapidBurstActions !== null &&
+        opNeutronBulk > opBulk + opRapidBurstActions
+      ) {
+        violations.push(
+          `${prefix}.neutronBulkCount (${opNeutronBulk}) > bulkUiCount (${opBulk}) + rapidBurstActionCount (${opRapidBurstActions})`,
+        );
       }
 
       // Dwell-time invariant: observedDwellSamples === 0 implies observedMeanDwellSec/avgDwellSec === null
@@ -1028,6 +1103,25 @@ export function validateOperatorAssessmentPayload(
       if (neutronBulkActionCount !== null && sumNeutronBulk !== neutronBulkActionCount) {
         violations.push(
           `sum(operators.neutronBulkCount) (${sumNeutronBulk}) !== summary.neutronBulkActionCount (${neutronBulkActionCount})`,
+        );
+      }
+      if (
+        rapidBurstActionCount !== null &&
+        (anyOperatorRapidBurstActions || operatorCount === 0) &&
+        sumRapidBurstActions !== rapidBurstActionCount
+      ) {
+        violations.push(
+          `sum(operators.rapidBurstActionCount) (${sumRapidBurstActions}) !== summary.rapidBurstActionCount (${rapidBurstActionCount})`,
+        );
+      }
+      if (
+        neutronBulkActionCount !== null &&
+        bulkUiActionCount !== null &&
+        rapidBurstActionCount === null &&
+        neutronBulkActionCount > bulkUiActionCount + sumRapidBurstActions
+      ) {
+        violations.push(
+          `summary.neutronBulkActionCount (${neutronBulkActionCount}) > bulkUiActionCount (${bulkUiActionCount}) + sum(operators.rapidBurstActionCount) (${sumRapidBurstActions})`,
         );
       }
       if (uniqueAlarmsTouched !== null && sumUniqueAlarms < uniqueAlarmsTouched) {
