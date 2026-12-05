@@ -577,7 +577,7 @@ media_metadata_health_json() {
     fi
     [ -d "$root" ] && [ ! -L "$root" ] || exit 20
     inventory_file=$(mktemp /tmp/oscar-media-inventory.XXXXXX)
-    cleanup_inventory() { rm -f -- "$inventory_file"; }
+    cleanup_inventory() { rm -f -- "$inventory_file" "$inventory_file.status"; }
     trap cleanup_inventory EXIT HUP INT TERM
     if command -v perl >/dev/null 2>&1; then
       # Single streaming GNU find -> perl pass leveraging getdents64 d_type & st_nlink leaf
@@ -589,36 +589,34 @@ media_metadata_health_json() {
         else
           echo "$?" >"$find_status"
         fi
-      ) | perl - <<\OSCAR_PERL_INV
-  use strict;
-  use warnings;
-  local $/ = "\0";
-  my ($total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe) = (0,0,0,0,0,0,0,0,0);
-  while (my $rec = <STDIN>) {
-    chomp $rec;
-    my $tab_idx = index($rec, "\t");
-    if ($tab_idx < 0) { $unsafe++; $total++; next; }
-    my $type = substr($rec, 0, $tab_idx);
-    my $path = substr($rec, $tab_idx + 1);
-    if ($path =~ /[\n\t]/) { exit 21; }
-    $total++;
-    if ($type eq "f") {
-      $regular++;
-      if ($path =~ /(?:^|\/)[^\/]*\.(?:partial|tmp)(?:[.-].*)?$/) { $partials++; }
-      if ($path =~ /^events\/.+\/manifest\.json$/) { $manifests++; }
-      elsif ($path =~ /^events\/.+\/frame-0[1-5]\.jpg$/) { $jpegs++; }
-      elsif ($path =~ /^retention-processed\/.+\.json$/) { $legacy_processed++; }
-      elsif ($path =~ /^events\/.+\/\.deleted\.json$/) { $legacy_deleted++; }
-    } elsif ($type eq "d") {
-      $directories++;
-    } else {
-      $unsafe++;
-    }
-    if ($path !~ /^[A-Za-z0-9._\/-]+$/) { $unsafe++; }
-  }
-  printf "%d|%d|%d|%d|%d|%d|%d|%d|%d", $total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe;
-OSCAR_PERL_INV
-)
+      ) | perl -0 -e "
+        use strict;
+        use warnings;
+        my (\$total, \$regular, \$directories, \$manifests, \$jpegs, \$legacy_processed, \$legacy_deleted, \$partials, \$unsafe) = (0,0,0,0,0,0,0,0,0);
+        while (my \$rec = <STDIN>) {
+          chomp \$rec;
+          my \$tab_idx = index(\$rec, qq(\t));
+          if (\$tab_idx < 0) { \$unsafe++; \$total++; next; }
+          my \$type = substr(\$rec, 0, \$tab_idx);
+          my \$path = substr(\$rec, \$tab_idx + 1);
+          if (\$path =~ /[\n\t]/) { exit 21; }
+          \$total++;
+          if (\$type eq q(f)) {
+            \$regular++;
+            if (\$path =~ /(?:^|\/)[^\/]*\.(?:partial|tmp)(?:[.-].*)?\z/) { \$partials++; }
+            if (\$path =~ /^events\/.+\/manifest\.json\z/) { \$manifests++; }
+            elsif (\$path =~ /^events\/.+\/frame-0[1-5]\.jpg\z/) { \$jpegs++; }
+            elsif (\$path =~ /^retention-processed\/.+\.json\z/) { \$legacy_processed++; }
+            elsif (\$path =~ /^events\/.+\/\.deleted\.json\z/) { \$legacy_deleted++; }
+          } elsif (\$type eq q(d)) {
+            \$directories++;
+          } else {
+            \$unsafe++;
+          }
+          if (\$path !~ /^[A-Za-z0-9._\/-]+\z/) { \$unsafe++; }
+        }
+        printf q(%d|%d|%d|%d|%d|%d|%d|%d|%d), \$total, \$regular, \$directories, \$manifests, \$jpegs, \$legacy_processed, \$legacy_deleted, \$partials, \$unsafe;
+      ")
       find_rc=$(cat "$find_status" 2>/dev/null || echo 1)
       rm -f -- "$find_status"
       [ "$find_rc" = "0" ] || exit "$find_rc"

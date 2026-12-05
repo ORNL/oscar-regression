@@ -1627,3 +1627,158 @@ test("backup-check accelerates single-pass listing and combined extraction with 
     rmSync(work, {recursive: true, force: true});
   }
 });
+
+test("media-metadata-health streams GNU find into perl -0 -e without STDIN theft and matches exact inventory counts", () => {
+  // Regression guard: no piped `perl - <<` heredoc (which steals STDIN from the pipe and kills find with SIGPIPE 141)
+  assert.doesNotMatch(
+    probe,
+    /\|\s*perl\s+-\s*<</,
+    "piping into `perl - <<` binds STDIN to the heredoc instead of the pipe and triggers SIGPIPE (141)",
+  );
+
+  const fnStart = probe.indexOf("media_metadata_health_json() {");
+  assert.ok(fnStart >= 0, "missing media_metadata_health_json");
+  const embeddedMarker = "  compose exec -T oscar sh -eu -c '\n    checkpoint_present=$1;";
+  const markerPos = probe.indexOf(embeddedMarker, fnStart);
+  assert.ok(markerPos >= 0, "missing media-metadata-health embedded shell");
+  const contentStart = markerPos + "  compose exec -T oscar sh -eu -c '\n".length;
+  const contentEnd = probe.indexOf("\n  ' media-metadata-health ", contentStart);
+  assert.ok(contentEnd > contentStart, "missing media-metadata-health embedded shell terminator");
+  const embedded = probe.slice(contentStart, contentEnd);
+
+  assert.doesNotThrow(
+    () => execFileSync("sh", ["-n"], {input: embedded, stdio: ["pipe", "pipe", "pipe"]}),
+    "media-metadata-health embedded shell must parse cleanly under POSIX sh",
+  );
+  assert.match(
+    embedded,
+    /cleanup_inventory\(\)\s*\{\s*rm -f -- "\$inventory_file" "\$inventory_file\.status";\s*\}/,
+    "cleanup_inventory must remove both $inventory_file and $inventory_file.status",
+  );
+  assert.match(
+    embedded,
+    /\)\s*\|\s*perl\s+-0\s+-e\s+"/,
+    "media-metadata-health must pass the streaming inventory script via `perl -0 -e` so STDIN reads from find",
+  );
+
+  // Extract the exact streaming `find ... | perl ...` block from media-metadata-health
+  const perlBranchStart = embedded.indexOf("      find_status=$inventory_file.status");
+  const perlBranchEnd = embedded.indexOf("\n    else\n", perlBranchStart);
+  assert.ok(perlBranchStart >= 0 && perlBranchEnd > perlBranchStart, "missing perl streaming inventory branch");
+  const perlInventorySnippet = embedded.slice(perlBranchStart, perlBranchEnd);
+
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "oscar-media-meta-perl-"));
+  try {
+    // 1. Mixed retained-media/v1 fixture covering manifests, frame-01..05, partials, legacy markers, unsafe entries
+    const v1 = resolve(tempRoot, "retained-media/v1");
+    mkdirSync(resolve(v1, "events/2026/01/ev-1"), {recursive: true});
+    mkdirSync(resolve(v1, "events/2026/01/ev-2"), {recursive: true});
+    mkdirSync(resolve(v1, "retention-processed"), {recursive: true});
+
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/manifest.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-01.jpg"), "1");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-02.jpg"), "2");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-03.jpg"), "3");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-04.jpg"), "4");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-05.jpg"), "5");
+    writeFileSync(resolve(v1, "events/2026/01/ev-1/frame-06.jpg"), "6");
+    writeFileSync(resolve(v1, "events/2026/01/ev-2/manifest.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev-2/.deleted.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev-2/frame-01.jpg.partial.123"), "p");
+    writeFileSync(resolve(v1, "events/2026/01/ev-2/work.tmp"), "t");
+    writeFileSync(resolve(v1, "retention-processed/obs-1.json"), "{}");
+    writeFileSync(resolve(v1, "events/2026/01/ev-2/bad name.txt"), "u");
+    symlinkSync("manifest.json", resolve(v1, "events/2026/01/ev-2/bad-link"));
+
+    const runExtractedPerlSnippet = (targetRoot: string, statusWorkDir: string): string => {
+      const invFile = resolve(statusWorkDir, "inventory");
+      const driver = [
+        `root=${JSON.stringify(targetRoot)}`,
+        `inventory_file=${JSON.stringify(invFile)}`,
+        'cleanup_inventory() { rm -f -- "$inventory_file" "$inventory_file.status"; }',
+        "trap cleanup_inventory EXIT HUP INT TERM",
+        perlInventorySnippet,
+        'printf "%s\\n" "$inventory"',
+      ].join("\n");
+      return execFileSync("sh", ["-eu", "-c", driver, "media-metadata-health-test"], {
+        encoding: "utf8",
+      }).trim();
+    };
+
+    const workDir = resolve(tempRoot, "work");
+    mkdirSync(workDir, {recursive: true});
+
+    // Expected: total=20, regular=13, directories=6, manifests=2, jpegs=5,
+    //           legacy_processed=1, legacy_deleted=1, partials=2, unsafe=2
+    assert.equal(runExtractedPerlSnippet(v1, workDir), "20|13|6|2|5|1|1|2|2");
+    assert.deepEqual(readdirSync(workDir), [], "status temp file must be cleaned up after success");
+
+    // 2. Empty retained-media/v1 directory must succeed with all zeroes
+    const emptyV1 = resolve(tempRoot, "empty-v1");
+    mkdirSync(emptyV1, {recursive: true});
+    assert.equal(runExtractedPerlSnippet(emptyV1, workDir), "0|0|0|0|0|0|0|0|0");
+
+    // 3. >64 KiB find stream guarantees SIGPIPE (141) if STDIN is ever stolen from the pipe again
+    const bulkV1 = resolve(tempRoot, "bulk-v1");
+    const bulkEventDir = resolve(bulkV1, "events/2026/01/bulk-sigpipe-check-event-with-a-reasonably-long-directory-name");
+    mkdirSync(bulkEventDir, {recursive: true});
+    writeFileSync(resolve(bulkEventDir, "manifest.json"), "{}");
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(resolve(bulkEventDir, `frame-0${i}.jpg`), "j");
+    }
+    for (let i = 1; i <= 1500; i++) {
+      writeFileSync(resolve(bulkEventDir, `extra-${String(i).padStart(4, "0")}.bin`), "");
+    }
+    assert.equal(runExtractedPerlSnippet(bulkV1, workDir), "1510|1506|4|1|5|0|0|0|0");
+
+    // 4. Newline in filename must fail closed with exit 21 and clean up $inventory_file.status
+    const badV1 = resolve(tempRoot, "bad-v1");
+    mkdirSync(resolve(badV1, "events/ev-bad"), {recursive: true});
+    writeFileSync(resolve(badV1, "events/ev-bad/bad\nname.jpg"), "x");
+    assert.throws(
+      () => runExtractedPerlSnippet(badV1, workDir),
+      (err: unknown) => (err as {status?: number}).status === 21,
+      "newline filename must fail closed with exit code 21",
+    );
+    assert.deepEqual(readdirSync(workDir), [], "cleanup_inventory trap must remove .status file on exit 21");
+
+    // 5. Full embedded media-metadata-health script produces identical JSON under perl and awk fallback
+    const rewrittenFull = embedded.replace(
+      "root=/var/lib/oscar/files/videos/retained-media/v1",
+      `root=${JSON.stringify(v1)}`,
+    );
+    const perlJson = JSON.parse(
+      execFileSync("sh", ["-eu", "-c", rewrittenFull, "media-metadata-health", "false", "false", "null"], {
+        encoding: "utf8",
+      }).trim(),
+    ) as Record<string, unknown>;
+
+    const resolveTool = (tool: string): string =>
+      execFileSync("bash", ["-c", `command -v ${tool}`], {encoding: "utf8"}).trim();
+    const noPerlBin = resolve(tempRoot, "bin-no-perl");
+    mkdirSync(noPerlBin, {recursive: true});
+    for (const tool of ["sh", "mktemp", "rm", "find", "cat", "awk", "grep", "stat", "od", "tr", "wc", "sort"]) {
+      symlinkSync(resolveTool(tool), resolve(noPerlBin, tool));
+    }
+    const awkJson = JSON.parse(
+      execFileSync("sh", ["-eu", "-c", rewrittenFull, "media-metadata-health", "false", "false", "null"], {
+        env: {PATH: noPerlBin},
+        encoding: "utf8",
+      }).trim(),
+    ) as Record<string, unknown>;
+
+    assert.deepEqual(perlJson, awkJson, "streaming perl inventory must match awk fallback exactly");
+    assert.equal(perlJson.rootPresent, true);
+    assert.equal(perlJson.totalEntries, 20);
+    assert.equal(perlJson.regularFiles, 13);
+    assert.equal(perlJson.directories, 6);
+    assert.equal(perlJson.retainedManifestFiles, 2);
+    assert.equal(perlJson.retainedJpegFiles, 5);
+    assert.equal(perlJson.legacyProcessedMarkerFiles, 1);
+    assert.equal(perlJson.legacyDeletionTombstones, 1);
+    assert.equal(perlJson.partialArtifacts, 2);
+    assert.equal(perlJson.unsafeEntries, 2);
+  } finally {
+    rmSync(tempRoot, {recursive: true, force: true});
+  }
+});
