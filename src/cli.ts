@@ -13,6 +13,7 @@ import {RunReporter} from "./reporter.js";
 import {validateRestoreEvidenceBundle} from "./release-certification.js";
 import {RemoteSuiteLease} from "./remote-suite-lease.js";
 import {RegressionScenarios} from "./scenarios.js";
+import {closeAllSshMuxConnections} from "./ssh-mux.js";
 import {describeError} from "./util.js";
 
 function acquireFullRunLock(emulatorUrl: string, rpmId: string): {path: string; release: () => void} {
@@ -194,6 +195,7 @@ async function main(): Promise<number> {
       );
     });
     mutationRunLock?.release();
+    closeAllSshMuxConnections();
     process.off("SIGINT", handleSignal);
     process.off("SIGTERM", handleSignal);
   }

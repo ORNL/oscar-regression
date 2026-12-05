@@ -14,6 +14,13 @@ export type StorageExpectedRelease =
 
 export type ResultStatus = "correct" | "incorrect" | "skipped";
 
+export type FailureClass =
+  | ""
+  | "PRODUCT_DEFECT"
+  | "HARNESS_EVAL_ERROR"
+  | "FIXTURE_PRECONDITION"
+  | "INFRA_TRANSPORT";
+
 export const OSCAR_COMPOSE_SERVICES = ["gateway", "oscar", "postgres"] as const;
 
 export type OscarComposeService = typeof OSCAR_COMPOSE_SERVICES[number];
@@ -109,6 +116,7 @@ export interface FunctionalResult {
   expected: string;
   observed: string;
   status: ResultStatus;
+  failureClass?: FailureClass;
   durationMs: number;
   evidence: string;
   error: string;

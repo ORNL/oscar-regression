@@ -580,23 +580,27 @@ media_metadata_health_json() {
     cleanup_inventory() { rm -f -- "$inventory_file"; }
     trap cleanup_inventory EXIT HUP INT TERM
     if command -v perl >/dev/null 2>&1; then
-      # Single GNU find pass leveraging getdents64 d_type & st_nlink leaf optimization
-      # (zero lstat calls on leaf files, exact find exit code preserved, NUL-safe framing).
-      find "$root" -xdev -mindepth 1 -printf "%y\t%P\0" >"$inventory_file"
-      inventory=$(perl - "$inventory_file" <<\OSCAR_PERL_INV
+      # Single streaming GNU find -> perl pass leveraging getdents64 d_type & st_nlink leaf
+      # optimization without materializing a multi-hundred-MB temp file on 10-year trees.
+      find_status=$inventory_file.status
+      inventory=$( (
+        if find "$root" -xdev -mindepth 1 -printf "%y\t%P\0"; then
+          echo 0 >"$find_status"
+        else
+          echo "$?" >"$find_status"
+        fi
+      ) | perl - <<\OSCAR_PERL_INV
   use strict;
   use warnings;
   local $/ = "\0";
-  my $inv = $ARGV[0];
-  open(my $fh, "<:raw", $inv) or die "open inv: $!";
   my ($total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe) = (0,0,0,0,0,0,0,0,0);
-  while (my $rec = <$fh>) {
+  while (my $rec = <STDIN>) {
     chomp $rec;
     my $tab_idx = index($rec, "\t");
     if ($tab_idx < 0) { $unsafe++; $total++; next; }
     my $type = substr($rec, 0, $tab_idx);
     my $path = substr($rec, $tab_idx + 1);
-    if ($path =~ /[\n\t]/) { close($fh); exit 21; }
+    if ($path =~ /[\n\t]/) { exit 21; }
     $total++;
     if ($type eq "f") {
       $regular++;
@@ -612,10 +616,12 @@ media_metadata_health_json() {
     }
     if ($path !~ /^[A-Za-z0-9._\/-]+$/) { $unsafe++; }
   }
-  close($fh);
   printf "%d|%d|%d|%d|%d|%d|%d|%d|%d", $total, $regular, $directories, $manifests, $jpegs, $legacy_processed, $legacy_deleted, $partials, $unsafe;
 OSCAR_PERL_INV
 )
+      find_rc=$(cat "$find_status" 2>/dev/null || echo 1)
+      rm -f -- "$find_status"
+      [ "$find_rc" = "0" ] || exit "$find_rc"
     else
       newline=$(printf "\nx"); newline=${newline%x}; tab=$(printf "\t")
       find "$root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
@@ -1086,12 +1092,17 @@ copy_quiesced_confirmation_member() {
     fail 'Quiesced daily-journal confirmation copy violated its byte bound.'
 }
 verify_retained_backup_members() {
-  local archive=$1 inventory=$2 work=$3 listing raw_list verbose_list extract_dir resolved_rows
+  local archive=$1 inventory=$2 work=$3 precomputed_listing=${4:-} precomputed_types=${5:-} preextracted_dir=${6:-}
+  local listing raw_list verbose_list extract_dir resolved_rows own_extract=true
   local member_file kind member expected_sha expected_bytes matches raw actual_sha actual_bytes header verified=0
   [[ -f $archive && ! -L $archive && -f $inventory && ! -L $inventory && -s $inventory &&
      -d $work && ! -L $work ]] || fail 'Retained backup verification inputs are missing or unsafe.'
-  listing=$work/state-members.txt
-  tar -tzf "$archive" >"$listing"
+  if [[ -n $precomputed_listing && -f $precomputed_listing && ! -L $precomputed_listing ]]; then
+    listing=$precomputed_listing
+  else
+    listing=$work/state-members.txt
+    tar -tzf "$archive" >"$listing"
+  fi
   [[ $(wc -l <"$listing" | tr -d '[:space:]') -le 5000000 ]] ||
     fail 'OSCAR state backup member inventory exceeds its 5,000,000-entry safety bound.'
   ! grep -Eq '(^/|(^|/)[.][.](/|$))' "$listing" ||
@@ -1101,48 +1112,97 @@ verify_retained_backup_members() {
   resolved_rows=$work/retained-resolved.txt
   raw_list=$work/retained-raw-members.txt
   verbose_list=$work/retained-verbose.txt
-  extract_dir=$(mktemp -d "$work/retained-extracted.XXXXXXXX")
+  if [[ -n $preextracted_dir && -d $preextracted_dir && ! -L $preextracted_dir ]]; then
+    extract_dir=$preextracted_dir
+    own_extract=false
+  else
+    extract_dir=$(mktemp -d "$work/retained-extracted.XXXXXXXX")
+    own_extract=true
+  fi
   while IFS='|' read -r kind member expected_sha expected_bytes extra; do
     [[ -z ${extra:-} && $kind =~ ^(M|J|C|P|D)$ &&
        $member =~ ^files/videos/retained-media/v1/[A-Za-z0-9._/-]+$ &&
        $expected_sha =~ ^[0-9a-f]{64}$ && $expected_bytes =~ ^[1-9][0-9]*$ ]] ||
       fail 'Retained backup expectation inventory is malformed.'
   done <"$inventory"
-  awk -F'|' '
-    NR == FNR {
-      want[$2] = 1
-      order[++n] = $0
-      next
-    }
-    {
-      normalized = $0
-      if (substr(normalized, 1, 2) == "./") normalized = substr(normalized, 3)
-      if (normalized in want) {
-        count[normalized]++
-        raw_name[normalized] = $0
+  if [[ -n $precomputed_types && -f $precomputed_types && ! -L $precomputed_types ]]; then
+    paste "$precomputed_types" "$listing" | LC_ALL=C awk '
+      NR == FNR {
+        split($0, parts, "|")
+        want[parts[2]] = 1
+        order[++n] = $0
+        next
       }
-    }
-    END {
-      for (i = 1; i <= n; i++) {
-        split(order[i], parts, "|")
-        m = parts[2]
-        printf "%s|%d|%s\n", order[i], count[m] + 0, raw_name[m]
+      {
+        tab = index($0, "\t")
+        t = substr($0, 1, tab - 1)
+        raw = substr($0, tab + 1)
+        normalized = raw
+        if (substr(normalized, 1, 2) == "./") normalized = substr(normalized, 3)
+        if (normalized in want) {
+          count[normalized]++
+          raw_name[normalized] = raw
+          member_type[normalized] = t
+        }
       }
-    }
-  ' "$inventory" "$listing" >"$resolved_rows"
-  : >"$raw_list"
-  while IFS='|' read -r kind member expected_sha expected_bytes matches raw; do
-    [[ $matches == 1 && -n $raw ]] ||
-      fail "Backup must contain exactly one expected retained member: $member"
-    printf '%s\n' "$raw" >>"$raw_list"
-  done <"$resolved_rows"
-  tar -tvzf "$archive" --files-from="$raw_list" >"$verbose_list"
-  if grep -qv '^-' "$verbose_list"; then
-    fail 'Backup retained member is not a regular file'
+      END {
+        for (i = 1; i <= n; i++) {
+          split(order[i], parts, "|")
+          m = parts[2]
+          printf "%s|%d|%s|%s\n", order[i], count[m] + 0, raw_name[m], member_type[m]
+        }
+      }
+    ' "$inventory" - >"$resolved_rows"
+    : >"$raw_list"
+    while IFS='|' read -r kind member expected_sha expected_bytes matches raw member_type; do
+      [[ $matches == 1 && -n $raw ]] ||
+        fail "Backup must contain exactly one expected retained member: $member"
+      [[ $member_type == - ]] ||
+        fail 'Backup retained member is not a regular file'
+      printf '%s\n' "$raw" >>"$raw_list"
+    done <"$resolved_rows"
+    if [[ $own_extract == true ]]; then
+      tar -C "$extract_dir" --no-same-owner -xzf "$archive" --files-from="$raw_list"
+    fi
+  else
+    awk -F'|' '
+      NR == FNR {
+        want[$2] = 1
+        order[++n] = $0
+        next
+      }
+      {
+        normalized = $0
+        if (substr(normalized, 1, 2) == "./") normalized = substr(normalized, 3)
+        if (normalized in want) {
+          count[normalized]++
+          raw_name[normalized] = $0
+        }
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          split(order[i], parts, "|")
+          m = parts[2]
+          printf "%s|%d|%s\n", order[i], count[m] + 0, raw_name[m]
+        }
+      }
+    ' "$inventory" "$listing" >"$resolved_rows"
+    : >"$raw_list"
+    while IFS='|' read -r kind member expected_sha expected_bytes matches raw; do
+      [[ $matches == 1 && -n $raw ]] ||
+        fail "Backup must contain exactly one expected retained member: $member"
+      printf '%s\n' "$raw" >>"$raw_list"
+    done <"$resolved_rows"
+    tar -tvzf "$archive" --files-from="$raw_list" >"$verbose_list"
+    if grep -qv '^-' "$verbose_list"; then
+      fail 'Backup retained member is not a regular file'
+    fi
+    [[ $(wc -l <"$verbose_list" | tr -d '[:space:]') == $(wc -l <"$raw_list" | tr -d '[:space:]') ]] ||
+      fail 'Backup retained member verbose listing count mismatch'
+    if [[ $own_extract == true ]]; then
+      tar -C "$extract_dir" --no-same-owner -xzf "$archive" --files-from="$raw_list"
+    fi
   fi
-  [[ $(wc -l <"$verbose_list" | tr -d '[:space:]') == $(wc -l <"$raw_list" | tr -d '[:space:]') ]] ||
-    fail 'Backup retained member verbose listing count mismatch'
-  tar -C "$extract_dir" --no-same-owner -xzf "$archive" --files-from="$raw_list"
   if command -v perl >/dev/null 2>&1; then
     verified=$(perl -MDigest::SHA -e '
       use strict;
@@ -1243,31 +1303,56 @@ verify_retained_backup_members() {
       verified=$((verified+1))
     done <"$resolved_rows"
   fi
-  rm -rf -- "$extract_dir"
+  if [[ $own_extract == true ]]; then
+    rm -rf -- "$extract_dir"
+  fi
   printf '%s' "$verified"
 }
 verify_daily_receipt_backup_members() {
   local archive=$1 listing=$2 directory_id=$3 day=$4 inventory=$5 work=$6 extracted_root=${7:-}
-  local expected_names actual_names prefix name expected_bytes expected_sha lookup matches raw verbose member
+  local expected_names actual_names resolved_segments prefix name expected_bytes expected_sha matches raw verbose member
   local actual_bytes actual_sha verified=0
   [[ -f $archive && ! -L $archive && -f $listing && ! -L $listing &&
      $directory_id =~ ^[A-Za-z0-9._-]+$ &&
      $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && -s $inventory ]] || return 1
   expected_names=$(mktemp "$work/expected-segments.XXXXXXXX")
   actual_names=$(mktemp "$work/actual-segments.XXXXXXXX")
+  resolved_segments=$(mktemp "$work/resolved-segments.XXXXXXXX")
   : >"$expected_names"; : >"$actual_names"
   prefix="files/.dailyfile-journal/segments/$directory_id/$day/"
-  while IFS='|' read -r name expected_bytes expected_sha extra; do
+  # Single O(N+M) pass over $inventory + $listing instead of per-segment O(N*M) awk scans.
+  awk -F'|' -v prefix="$prefix" -v actual_out="$actual_names" '
+    NR == FNR {
+      order[++n] = $0
+      want[prefix $1] = 1
+      next
+    }
+    {
+      normalized = $0
+      if (substr(normalized, 1, 2) == "./") normalized = substr(normalized, 3)
+      if (normalized in want) {
+        count[normalized]++
+        raw_name[normalized] = $0
+      }
+      if (index(normalized, prefix) == 1) {
+        seg = substr(normalized, length(prefix) + 1)
+        if (seg ~ /^[0-9]{6}[.](seg|open)$/) print seg > actual_out
+      }
+    }
+    END {
+      close(actual_out)
+      for (i = 1; i <= n; i++) {
+        split(order[i], p, "|")
+        key = prefix p[1]
+        printf "%s|%d|%s\n", order[i], count[key] + 0, raw_name[key]
+      }
+    }
+  ' "$inventory" "$listing" >"$resolved_segments"
+  while IFS='|' read -r name expected_bytes expected_sha matches raw extra; do
     [[ -z ${extra:-} && $name =~ ^[0-9]{6}[.]seg$ &&
-       $expected_bytes =~ ^[1-9][0-9]*$ && $expected_sha =~ ^[0-9a-f]{64}$ ]] || return 1
+       $expected_bytes =~ ^[1-9][0-9]*$ && $expected_sha =~ ^[0-9a-f]{64}$ &&
+       $matches == 1 && -n $raw ]] || return 1
     printf '%s\n' "$name" >>"$expected_names"
-    lookup=$(awk -v expected="$prefix$name" '
-      { normalized=$0; if (substr(normalized,1,2)=="./") normalized=substr(normalized,3);
-        if (normalized==expected) { count++; raw=$0 } }
-      END { printf "%d|%s", count+0, raw }
-    ' "$listing")
-    IFS='|' read -r matches raw <<<"$lookup"
-    [[ $matches == 1 && -n $raw ]] || return 1
     if [[ -n $extracted_root ]]; then
       member="$extracted_root/$prefix$name"
       [[ -f $member && ! -L $member ]] || return 1
@@ -1283,16 +1368,9 @@ verify_daily_receipt_backup_members() {
       rm -f -- "$member"
     fi
     verified=$((verified+1))
-  done <"$inventory"
+  done <"$resolved_segments"
   [[ $verified -gt 0 && -z $(LC_ALL=C sort "$expected_names" | uniq -d) ]] || return 1
-  awk -v prefix="$prefix" '
-    { normalized=$0; if (substr(normalized,1,2)=="./") normalized=substr(normalized,3);
-      if (index(normalized,prefix)==1) {
-        name=substr(normalized,length(prefix)+1)
-        if (name ~ /^[0-9]{6}[.](seg|open)$/) print name
-      }
-    }
-  ' "$listing" | LC_ALL=C sort >"$actual_names"
+  LC_ALL=C sort -o "$actual_names" "$actual_names"
   LC_ALL=C sort -o "$expected_names" "$expected_names"
   cmp -s "$expected_names" "$actual_names" || return 1
   printf '%s' "$verified"
@@ -2726,6 +2804,107 @@ EOF
       done
       segments_root="$journal/segments"
       [ -d "$segments_root" ] && [ ! -L "$segments_root" ] || exit 22
+    if command -v perl >/dev/null 2>&1; then
+      perl - "$pubs" "$journal" "$segments_root" "$today" <<\OSCAR_PERL_JSTAT
+        use strict;
+        use warnings;
+        my ($pubs, $journal, $segments_root, $today) = @ARGV;
+        my ($total, $partial, $manifests, $publications, $open, $segments, $links) = (0,0,0,0,0,0,0);
+        my ($pub_nonfiles, $pub_nested, $pub_bad_names) = (0,0,0);
+        my ($lane_non_dirs, $invalid_days, $eligible_days, $future_days) = (0,0,0,0);
+        my ($current_dirs, $current_open, $current_sealed, $current_bytes, $current_entries) = (0,0,0,0,0);
+        my ($empty_current_dirs, $header_failures) = (0,0);
+        my $pub_re = qr/^[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv(?:\.manifest\.v1\.json)?\z/;
+        my $part_re = qr/\.(?:partial|tmp)(?:[.-].*)?\z/;
+        my $seg_re = qr/^[0-9]{6}\.(open|seg)\z/;
+        my $magic = pack("H*", "444a4e4c00000001");
+        my %current_dir_counts;
+
+        my @stack = ([$pubs, "pubs", 0, ""], [$journal, "journal", 0, ""]);
+        while (@stack) {
+          my $item = pop @stack;
+          my ($dir, $tree, $depth, $rel) = @$item;
+          opendir(my $dh, $dir) or exit 20;
+          my @ents = readdir($dh);
+          closedir($dh);
+          for my $name (@ents) {
+            next if $name eq "." || $name eq "..";
+            my $path = "$dir/$name";
+            my $ndepth = $depth + 1;
+            my $nrel = $rel eq "" ? $name : "$rel/$name";
+            $total++;
+            exit 21 if $total > 500000;
+            my @st = lstat($path);
+            next unless @st;
+            my $is_link = -l _;
+            my $is_dir = !$is_link && -d _;
+            my $is_file = !$is_link && -f _;
+            $links++ if $is_link;
+            if ($is_file && $name =~ $part_re) { $partial++; }
+            if ($tree eq "pubs") {
+              if ($ndepth == 1) {
+                if (!$is_file) { $pub_nonfiles++; }
+                else {
+                  $manifests++ if $name =~ /\.manifest\.v1\.json\z/;
+                  $publications++ if $name =~ /\.csv\z/;
+                  $pub_bad_names++ if $name !~ $pub_re;
+                }
+              } else {
+                $pub_nested++;
+              }
+            } else {
+              if ($is_file) {
+                $open++ if $name =~ /\.open\z/;
+                $segments++ if $name =~ /\.seg\z/;
+              }
+              if ($nrel =~ m{^segments/([^/]+)\z}) {
+                $lane_non_dirs++ unless $is_dir;
+              } elsif ($nrel =~ m{^segments/([^/]+)/([^/]+)\z}) {
+                my ($lane_dir, $day) = ($1, $2);
+                if ($is_dir) {
+                  if ($day !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}\z/) { $invalid_days++; }
+                  elsif ($day lt $today) { $eligible_days++; }
+                  elsif ($day gt $today) { $future_days++; }
+                  else {
+                    $current_dirs++;
+                    $current_dir_counts{"$lane_dir/$day"} //= 0;
+                  }
+                }
+              } elsif ($nrel =~ m{^segments/([^/]+)/([^/]+)/([^/]+)\z}) {
+                my ($lane_dir, $day, $fname) = ($1, $2, $3);
+                if ($day eq $today) {
+                  $current_entries++;
+                  if ($is_file && $fname =~ $seg_re) {
+                    if ($1 eq "open") { $current_open++; } else { $current_sealed++; }
+                    my $sz = $st[7];
+                    $current_bytes += $sz;
+                    $current_dir_counts{"$lane_dir/$day"} = ($current_dir_counts{"$lane_dir/$day"} // 0) + 1;
+                    my $hdr = "";
+                    if ($sz >= 16 && open(my $fh, "<:raw", $path)) { read($fh, $hdr, 8); close($fh); }
+                    if ($sz < 16 || $hdr ne $magic) { $header_failures++; }
+                  } elsif ($fname =~ $seg_re) {
+                    $header_failures++;
+                  }
+                }
+              }
+            }
+            push @stack, [$path, $tree, $ndepth, $nrel] if $is_dir;
+          }
+        }
+        for my $k (keys %current_dir_counts) {
+          $empty_current_dirs++ if $current_dir_counts{$k} == 0;
+        }
+        my $unsafe = $pub_nonfiles + $pub_nested + $pub_bad_names;
+        my $current_unexpected = $current_entries - ($current_open + $current_sealed);
+        $current_unexpected = 1 if $current_unexpected < 0;
+        my $journal_integrity = $lane_non_dirs + $invalid_days + $future_days + $current_unexpected + $empty_current_dirs + $header_failures;
+        printf "%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.0f|%d|%d\n",
+          $publications, $manifests, $partial, $open, $segments, $links, $unsafe,
+          $eligible_days, $current_dirs, $current_open, $current_sealed, $current_bytes,
+          $journal_integrity, $total;
+OSCAR_PERL_JSTAT
+      exit 0
+    fi
     total=$(find "$pubs" "$journal" -mindepth 1 -print | wc -l | tr -d "[:space:]")
     [ "$total" -le 500000 ] || exit 21
     partial=$(find "$pubs" "$journal" -type f \( -name "*.partial" -o -name "*.partial.*" -o -name "*.partial-*" -o -name "*.tmp" -o -name "*.tmp.*" -o -name "*.tmp-*" \) -print | wc -l | tr -d "[:space:]")
@@ -3375,13 +3554,14 @@ EOF
     # Hidden camera partials created after the restart are legitimate active recordings on a
     # live multi-lane site.  Count only pre-restart partials that survived the supported restart,
     # plus every temporary publication artifact (which is never a live camera output).
+    # Evaluate filename globs before -type f / -newermt so getdents64 skips lstat on millions
+    # of retained-media JPEGs and manifests (single pass instead of two full-tree walks).
     partial=$(compose exec -T oscar sh -eu -c '
       root=/var/lib/oscar/files; cutoff=$1
-      {
-        find "$root" -type f \( -name "*.partial" -o -name "*.partial.*" -o -name "*.partial-*" \) \
-          ! -newermt "$cutoff" -print
-        find "$root" -type f \( -name "*.tmp" -o -name "*.tmp.*" -o -name "*.tmp-*" \) -print
-      } 2>/dev/null | wc -l
+      find "$root" \
+        \( \( \( -name "*.partial" -o -name "*.partial.*" -o -name "*.partial-*" \) ! -newermt "$cutoff" \) \
+           -o -name "*.tmp" -o -name "*.tmp.*" -o -name "*.tmp-*" \) \
+        -type f -print 2>/dev/null | wc -l
     ' journal-restart-partials "$restart_started")
     restart_service_log=$restart_work/restart-services.log
     if ! compose logs --since "$restart_started" oscar postgres >"$restart_service_log" 2>&1; then
@@ -4374,17 +4554,28 @@ EOF
       [[ $(tail -c 1 "$root/archive-generation-ids.txt" | od -An -t x1 | tr -d '[:space:]') == 0a ]] ||
         fail 'Archive-generation inventory is not canonically newline terminated.'
     fi
-    generation_count=0
-    generation_previous=''
-    while IFS= read -r generation_id || [[ -n $generation_id ]]; do
-      generation_count=$((generation_count+1))
-      [[ $generation_count -le 1000000 &&
-         $generation_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
-        fail 'Archive-generation inventory contains a noncanonical UUID.'
-      [[ -z $generation_previous || $generation_id > $generation_previous ]] ||
+    generation_count=$(LC_ALL=C awk '
+      BEGIN { count = 0; prev = "" }
+      {
+        count++
+        if (count > 1000000 || $0 !~ /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) {
+          print "ERR_UUID" > "/dev/stderr"; exit 11
+        }
+        if (prev != "" && $0 <= prev) {
+          print "ERR_ORDER" > "/dev/stderr"; exit 12
+        }
+        prev = $0
+      }
+      END { print count + 0 }
+    ' "$root/archive-generation-ids.txt") || {
+      rc=$?
+      if [[ $rc == 12 ]]; then
         fail 'Archive-generation inventory is unsorted or contains duplicates.'
-      generation_previous=$generation_id
-    done <"$root/archive-generation-ids.txt"
+      fi
+      fail 'Archive-generation inventory contains a noncanonical UUID.'
+    }
+    [[ $generation_count -le 1000000 ]] ||
+      fail 'Archive-generation inventory contains a noncanonical UUID.'
     [[ $generation_bytes == $((generation_count * 37)) ]] ||
       fail 'Archive-generation inventory has noncanonical fixed-width LF framing.'
     generation_sha=$(sha256_file "$root/archive-generation-ids.txt")
@@ -4430,35 +4621,100 @@ EOF
       fail 'VERIFIED catalog epoch does not exactly match the authenticated backup-time archive-generation receipt.'
     backup_reference="oscar-backup:$backup/oscar-state.tar.gz#sha256=$oscar_state_sha"
     state_listing=$backup_work/state-listing.txt
-    tar -tzf "$root/oscar-state.tar.gz" >"$state_listing"
+    state_types=$backup_work/state-types.txt
+    if command -v mkfifo >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && command -v tee >/dev/null 2>&1; then
+      # Single gzip decompression pass captures both canonical member names and leading type flags
+      # so journal and retained-media checks never re-decompress oscar-state.tar.gz for tar -tvzf.
+      state_fifo=$backup_work/state-tar.fifo
+      gz_rc_file=$backup_work/state-gz.rc
+      t_rc_file=$backup_work/state-t.rc
+      tv_rc_file=$backup_work/state-tv.rc
+      mkfifo "$state_fifo"
+      (
+        if tar -tvf "$state_fifo"; then
+          echo 0 >"$tv_rc_file"
+        else
+          echo "$?" >"$tv_rc_file"
+          cat "$state_fifo" >/dev/null 2>&1 || true
+        fi
+      ) | cut -c1 >"$state_types" &
+      tv_pid=$!
+      (
+        if gzip -dc "$root/oscar-state.tar.gz"; then
+          echo 0 >"$gz_rc_file"
+        else
+          echo "$?" >"$gz_rc_file"
+        fi
+      ) | tee "$state_fifo" | (
+        if tar -tf - >"$state_listing"; then
+          echo 0 >"$t_rc_file"
+        else
+          echo "$?" >"$t_rc_file"
+          cat >/dev/null 2>&1 || true
+        fi
+      )
+      wait "$tv_pid" || true
+      rm -f -- "$state_fifo"
+      [[ $(cat "$gz_rc_file" 2>/dev/null) == 0 && $(cat "$t_rc_file" 2>/dev/null) == 0 && $(cat "$tv_rc_file" 2>/dev/null) == 0 ]] ||
+        fail 'Single-pass OSCAR state backup listing failed.'
+    else
+      tar -tzf "$root/oscar-state.tar.gz" >"$state_listing"
+      state_types=''
+    fi
     member_count=$(wc -l <"$state_listing" | tr -d '[:space:]')
     [[ $member_count =~ ^[0-9]+$ && $member_count -le 5000000 ]] ||
       fail 'OSCAR state backup member inventory exceeds its 5,000,000-entry safety bound.'
     if grep -Eq '(^/|(^|/)[.][.](/|$))' "$state_listing"; then
       fail 'OSCAR state backup contains an absolute or traversal member.'
     fi
-    receipt_count=0; invalid_receipts=0; receipt_segments_verified=0
-    receipt_root=files/.dailyfile-journal/backup-confirmations
-    confirmation_set_member="$receipt_root/.sets/$backup.json"
+    # Prepare one combined extraction list (daily-journal segments + exact expected retained-media members)
+    # so oscar-state.tar.gz is extracted in ONE decompression pass instead of separate journal & retained passes.
+    combined_extract_dir=$backup_work/state-combined-extracted
+    mkdir -p "$combined_extract_dir"
+    combined_raw_list=$backup_work/combined-extract-raw.txt
+    : >"$combined_raw_list"
+    journal_tar_prefix=''
+    journal_listing=$backup_work/journal-segments-listing.txt
     if ((journal_confirmed_count > 0)); then
-      journal_listing=$backup_work/journal-segments-listing.txt
       grep -E '^([.]/)?files/[.]dailyfile-journal/segments/' "$state_listing" >"$journal_listing" || true
-      journal_extract_dir=$backup_work/journal-segments-extracted
-      mkdir -p "$journal_extract_dir"
-      journal_tar_prefix=''
       if grep -Fq './files/.dailyfile-journal/segments/' "$journal_listing"; then
         journal_tar_prefix='./files/.dailyfile-journal/segments'
       elif grep -Fq 'files/.dailyfile-journal/segments/' "$journal_listing"; then
         journal_tar_prefix='files/.dailyfile-journal/segments'
       fi
       if [[ -n $journal_tar_prefix ]]; then
-        journal_verbose=$backup_work/journal-segments-verbose.txt
-        tar -tvzf "$root/oscar-state.tar.gz" -- "$journal_tar_prefix" >"$journal_verbose"
-        if grep -qv '^[-d]' "$journal_verbose"; then
-          fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+        if [[ -n $state_types ]]; then
+          paste "$state_types" "$state_listing" | LC_ALL=C awk -F '\t' -v p="$journal_tar_prefix" '
+            $2 == p || index($2, p "/") == 1 {
+              if ($1 != "-" && $1 != "d") exit 1
+            }
+          ' || fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+        else
+          journal_verbose=$backup_work/journal-segments-verbose.txt
+          tar -tvzf "$root/oscar-state.tar.gz" -- "$journal_tar_prefix" >"$journal_verbose"
+          if grep -qv '^[-d]' "$journal_verbose"; then
+            fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+          fi
         fi
-        tar -C "$journal_extract_dir" --no-same-owner -xzf "$root/oscar-state.tar.gz" -- "$journal_tar_prefix"
+        printf '%s\n' "$journal_tar_prefix" >>"$combined_raw_list"
       fi
+    fi
+    awk -F'|' '
+      NR == FNR { want[$2] = 1; next }
+      {
+        normalized = $0
+        if (substr(normalized, 1, 2) == "./") normalized = substr(normalized, 3)
+        if (normalized in want) print $0
+      }
+    ' "$expected_inventory" "$state_listing" >>"$combined_raw_list"
+    if [[ -s $combined_raw_list ]]; then
+      tar -C "$combined_extract_dir" --no-same-owner -xzf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"
+    fi
+    journal_extract_dir=$combined_extract_dir
+    receipt_count=0; invalid_receipts=0; receipt_segments_verified=0
+    receipt_root=files/.dailyfile-journal/backup-confirmations
+    confirmation_set_member="$receipt_root/.sets/$backup.json"
+    if ((journal_confirmed_count > 0)); then
       quiesced_confirmations_dir=$backup_work/quiesced-confirmations
       mkdir -p "$quiesced_confirmations_dir"
       docker run --rm --network none --read-only --cap-drop ALL \
@@ -4634,7 +4890,8 @@ SQL
     retained_manifests=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/events/.+/manifest[.]json$' "$state_listing" || true)
     retained_jpegs=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/events/.+/frame-0[1-5][.]jpg$' "$state_listing" || true)
     exact_retained_members=$(verify_retained_backup_members \
-      "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work")
+      "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work" \
+      "$state_listing" "$state_types" "$combined_extract_dir")
     [[ $exact_retained_members == "$expected_member_count" &&
        $processed_indexes == "$processed_expected" && $deletion_indexes == "$deletion_expected" ]] ||
       fail 'Backup did not preserve the complete exact retained-media expectation inventory.'

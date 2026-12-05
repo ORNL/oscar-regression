@@ -1728,21 +1728,45 @@ async function runOfflineLaneBulkDialogResilienceCheck(
     await ctx.goto(page, "/event-log");
     await page.locator(".MuiDataGrid-root").first().waitFor({timeout: Math.min(ctx.config.uiTimeoutMs, 20_000)});
 
-    try {
-      await ctx.applyLaneEventFilter(page, undefined, laneLabel);
-    } catch (filterErr) {
-      ctx.skip(meta, `offline lane ${laneLabel} unavailable in Event Log filter (${describeError(filterErr)})`);
-      return;
-    }
-
+    const candidateLanes = [
+      laneLabel,
+      "Lane41", "Lane43", "Lane44", "Lane45", "Lane40", "Lane39", "Lane38",
+    ].filter((name, idx, arr) =>
+      name && name !== ctx.config.testLaneLabel && arr.indexOf(name) === idx,
+    );
     const selectableCheckbox = page
       .locator('.MuiDataGrid-row [data-field="__check__"] input[type="checkbox"]:not([disabled])')
       .first();
-    const hasRow = await selectableCheckbox.waitFor({state: "visible", timeout: 10_000})
-      .then(() => true)
-      .catch(() => false);
+    let activeLaneLabel = laneLabel;
+    let hasRow = false;
+    let filterFailed = false;
+    let firstFilterErr: unknown;
+    for (const candidate of candidateLanes) {
+      try {
+        await ctx.applyLaneEventFilter(page, undefined, candidate);
+      } catch (filterErr) {
+        if (candidate === laneLabel) {
+          filterFailed = true;
+          firstFilterErr = filterErr;
+          break;
+        }
+        continue;
+      }
+      const found = await selectableCheckbox.waitFor({state: "visible", timeout: candidate === laneLabel ? 10_000 : 4_000})
+        .then(() => true)
+        .catch(() => false);
+      if (found) {
+        activeLaneLabel = candidate;
+        hasRow = true;
+        break;
+      }
+    }
+    if (filterFailed) {
+      ctx.skip(meta, `offline lane ${laneLabel} unavailable in Event Log filter (${describeError(firstFilterErr)})`);
+      return;
+    }
     if (!hasRow) {
-      ctx.skip(meta, `no selectable unadjudicated historical row visible for offline lane ${laneLabel}`);
+      ctx.skip(meta, `no selectable unadjudicated historical row visible across offline lanes (${candidateLanes.join(", ")})`);
       return;
     }
 
@@ -1812,7 +1836,7 @@ async function runOfflineLaneBulkDialogResilienceCheck(
       const evidence = passed ? "" : await ctx.screenshotOnFailure(page, "ten-year-offline-bulk-dialog-failed");
       ctx.recordOutcome(
         meta,
-        `mode=running-cancel; disabledBeforeCode=${submitDisabledBeforeCode}; progress="${progressText}"; cancelEnabled=${outcome.cancelEnabled}; cancelAbortedCleanly=${cancelAbortedCleanly}; interceptedPosts=${interceptedSubmitCount}`,
+        `lane=${activeLaneLabel}; mode=running-cancel; disabledBeforeCode=${submitDisabledBeforeCode}; progress="${progressText}"; cancelEnabled=${outcome.cancelEnabled}; cancelAbortedCleanly=${cancelAbortedCleanly}; interceptedPosts=${interceptedSubmitCount}`,
         passed ? "correct" : "incorrect",
         Date.now() - started,
         evidence,
@@ -1824,7 +1848,7 @@ async function runOfflineLaneBulkDialogResilienceCheck(
       const evidence = passed ? "" : await ctx.screenshotOnFailure(page, "ten-year-offline-bulk-dialog-failed");
       ctx.recordOutcome(
         meta,
-        `mode=immediate-summary; disabledBeforeCode=${submitDisabledBeforeCode}; cancelEnabledBeforeSubmit=${cancelEnabledBeforeSubmit}; closedCleanly=true; interceptedPosts=${interceptedSubmitCount}`,
+        `lane=${activeLaneLabel}; mode=immediate-summary; disabledBeforeCode=${submitDisabledBeforeCode}; cancelEnabledBeforeSubmit=${cancelEnabledBeforeSubmit}; closedCleanly=true; interceptedPosts=${interceptedSubmitCount}`,
         passed ? "correct" : "incorrect",
         Date.now() - started,
         evidence,
