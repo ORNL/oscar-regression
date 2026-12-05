@@ -7,7 +7,10 @@ import test from "node:test";
 import {fileURLToPath} from "node:url";
 import {gunzipSync} from "node:zlib";
 import {
+  benignAnnualSeasonalMultiplier,
   generateTenYearSubsystemHealth,
+  lane28SeasonalDegradationProgress,
+  SEASONAL_DEGRADATION_LANE_NUMBER,
   type HostHourRollupRecord,
   type LaneHourRollupRecord,
   type MobileHourRollupRecord,
@@ -318,5 +321,126 @@ test("HealthSignalEnricher compiles under javac --release 21 and passes DuckDB P
     assert.ok(out.includes("SHA-256 + DuckDB + revert verified"));
   } finally {
     rmSync(scratch, {recursive: true, force: true});
+  }
+});
+
+test("10-year seeder emits shared ±4% benign annual seasonal wave and isolated Lane28 multi-year Fano + seasonal widening", () => {
+  // Verify pure seasonal helper envelopes across summer/winter & 10-year progression
+  const midJulySec = Math.floor(Date.parse("2026-07-15T12:00:00Z") / 1000);
+  const midJanSec = Math.floor(Date.parse("2026-01-15T12:00:00Z") / 1000);
+  assert.ok(
+    Math.abs(benignAnnualSeasonalMultiplier(midJulySec) - 1.04) < 0.002,
+    "mid-July benign seasonal multiplier should peak near +4%",
+  );
+  assert.ok(
+    Math.abs(benignAnnualSeasonalMultiplier(midJanSec) - 0.96) < 0.002,
+    "mid-January benign seasonal multiplier should trough near -4%",
+  );
+
+  // 10-year wear-out curve: Year 1 = 0.0, Year 9 ~0.49, Year 10 = 1.0 (clear YoY step > +0.45)
+  assert.equal(lane28SeasonalDegradationProgress(3650, 3652), 0);
+  const yr9 = lane28SeasonalDegradationProgress(500, 3652);
+  const yr10 = lane28SeasonalDegradationProgress(100, 3652);
+  assert.ok(yr9 > 0.4 && yr9 < 0.55, `expected Year 9 degradation ~0.49, got ${yr9}`);
+  assert.equal(yr10, 1.0);
+  assert.ok(yr10 - yr9 >= 0.45, `expected YoY step >= 0.45, got ${yr10 - yr9}`);
+  assert.equal(SEASONAL_DEGRADATION_LANE_NUMBER, 28);
+
+  // Full deterministic 2-year generation verifying Lane28 vs healthy peer Lane29
+  const root = mkdtempSync(join(tmpdir(), "oscar-seasonal-seed-"));
+  try {
+    const summary = generateTenYearSubsystemHealth({
+      stateRoot: root,
+      days: 730,
+      endDateExclusive: "2026-12-01",
+      laneCount: 29,
+      seed: 20261201,
+    });
+    assert.equal(summary.laneMonthsWritten.length, 24);
+
+    const readMonthRows = (ym: string): LaneHourRollupRecord[] => {
+      const raw = gunzipSync(readFileSync(join(root, "subsystem-health/rollups/lanes", `${ym}.ndjson.gz`))).toString("utf8");
+      return raw
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as LaneHourRollupRecord);
+    };
+
+    const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    const isAfternoon = (r: LaneHourRollupRecord) => {
+      const h = Number(r.bucketHourUtc.slice(11, 13));
+      return h >= 12 && h <= 16;
+    };
+    const isQuiet = (r: LaneHourRollupRecord) => {
+      const h = Number(r.bucketHourUtc.slice(11, 13));
+      return h >= 2 && h <= 5;
+    };
+
+    const jan2025 = readMonthRows("2025-01");
+    const jul2025 = readMonthRows("2025-07");
+    const jan2026 = readMonthRows("2026-01");
+    const jul2026 = readMonthRows("2026-07");
+
+    // Healthy peer Lane29: stationary ±4% (~8% peak-to-trough) summer/winter wave and nominal Poisson Fano
+    const l29Jan25 = avg(jan2025.filter((r) => r.laneLabel === "Lane29" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l29Jul25 = avg(jul2025.filter((r) => r.laneLabel === "Lane29" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l29Jan26 = avg(jan2026.filter((r) => r.laneLabel === "Lane29" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l29Jul26 = avg(jul2026.filter((r) => r.laneLabel === "Lane29" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l29Amp25 = ((l29Jul25 - l29Jan25) / ((l29Jul25 + l29Jan25) / 2)) * 100;
+    const l29Amp26 = ((l29Jul26 - l29Jan26) / ((l29Jul26 + l29Jan26) / 2)) * 100;
+    assert.ok(l29Amp25 > 6.5 && l29Amp25 < 9.5, `expected Lane29 Year 1 seasonal amplitude ~8%, got ${l29Amp25.toFixed(2)}%`);
+    assert.ok(l29Amp26 > 6.5 && l29Amp26 < 9.5, `expected Lane29 Year 2 seasonal amplitude ~8%, got ${l29Amp26.toFixed(2)}%`);
+    assert.ok(Math.abs(l29Amp26 - l29Amp25) < 1.0, "healthy peer seasonal amplitude must remain stationary YoY");
+
+    const l29Jul26AfternoonFano = avg(
+      jul2026.filter((r) => r.laneLabel === "Lane29" && isAfternoon(r)).map((r) => r.gammaFanoRatio),
+    );
+    assert.ok(
+      l29Jul26AfternoonFano > 1.0 && l29Jul26AfternoonFano < 1.15,
+      `expected healthy peer Lane29 summer-afternoon Fano ~1.07, got ${l29Jul26AfternoonFano.toFixed(3)}`,
+    );
+
+    // Dedicated anomaly Lane28: summer-afternoon Fano degrades 1.04 (Year 1) -> 1.95 (latest year) + seasonal widening
+    const l28Jul25AfternoonFano = avg(
+      jul2025.filter((r) => r.laneLabel === "Lane28" && isAfternoon(r)).map((r) => r.gammaFanoRatio),
+    );
+    const l28Jul26AfternoonFano = avg(
+      jul2026.filter((r) => r.laneLabel === "Lane28" && isAfternoon(r)).map((r) => r.gammaFanoRatio),
+    );
+    const l28Jul26QuietFano = avg(
+      jul2026.filter((r) => r.laneLabel === "Lane28" && isQuiet(r)).map((r) => r.gammaFanoRatio),
+    );
+    assert.ok(
+      Math.abs(l28Jul25AfternoonFano - 1.04) < 0.03,
+      `expected Lane28 Year 1 summer-afternoon Fano ~1.04, got ${l28Jul25AfternoonFano.toFixed(3)}`,
+    );
+    assert.ok(
+      Math.abs(l28Jul26AfternoonFano - 1.95) < 0.03,
+      `expected Lane28 latest-year summer-afternoon Fano ~1.95, got ${l28Jul26AfternoonFano.toFixed(3)}`,
+    );
+    assert.ok(
+      l28Jul26QuietFano > 1.0 && l28Jul26QuietFano < 1.15,
+      `expected Lane28 quiet-hour Fano to remain nominal (~1.07), got ${l28Jul26QuietFano.toFixed(3)}`,
+    );
+    assert.ok(
+      jul2026
+        .filter((r) => r.laneLabel === "Lane28")
+        .every((r) => r.gammaChannelBidirectionalSpikes.every((s) => s === 0) && r.gammaFanoRatio < 2.5),
+      "Lane28 must remain below HV-short Fano floor and have zero bidirectional spikes",
+    );
+
+    // Lane28 YoY seasonal widening (Year 1 ~8% -> latest year ~26%)
+    const l28Jan25 = avg(jan2025.filter((r) => r.laneLabel === "Lane28" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l28Jul25 = avg(jul2025.filter((r) => r.laneLabel === "Lane28" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l28Jan26 = avg(jan2026.filter((r) => r.laneLabel === "Lane28" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l28Jul26 = avg(jul2026.filter((r) => r.laneLabel === "Lane28" && isQuiet(r)).map((r) => r.gammaBgMean));
+    const l28Amp25 = ((l28Jul25 - l28Jan25) / ((l28Jul25 + l28Jan25) / 2)) * 100;
+    const l28Amp26 = ((l28Jul26 - l28Jan26) / ((l28Jul26 + l28Jan26) / 2)) * 100;
+    assert.ok(l28Amp25 > 6.5 && l28Amp25 < 9.5, `expected Lane28 Year 1 amplitude ~8%, got ${l28Amp25.toFixed(2)}%`);
+    assert.ok(l28Amp26 > 22 && l28Amp26 < 30, `expected Lane28 latest-year widened amplitude ~26%, got ${l28Amp26.toFixed(2)}%`);
+    assert.ok(l28Amp26 - l28Amp25 > 12, `expected clear YoY seasonal widening on Lane28, got +${(l28Amp26 - l28Amp25).toFixed(2)}%`);
+  } finally {
+    rmSync(root, {recursive: true, force: true});
   }
 });

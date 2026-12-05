@@ -26,6 +26,7 @@ export const DIAGNOSTIC_DTC_CODES = [
   "DIAG-GAMMA-HV-SHORT",
   "DIAG-GAMMA-SUPPRESSION",
   "DIAG-GAMMA-HIGH-REPEAT",
+  "DIAG-GAMMA-SEASONAL",
   "DIAG-NEUTRON-CORONA",
   "DIAG-NEUTRON-DRIFT",
   "DIAG-RF-GAMMA-NEUTRON",
@@ -39,6 +40,17 @@ export const DIAGNOSTIC_DTC_CODES = [
   "DIAG-HOST-STORAGE-THERMAL",
   "DIAG-UPS-POWER-QUALITY",
   "DIAG-CONFIG-OR-REBOOT",
+] as const;
+
+export const SEASONAL_ASSESSMENT_RULE_ID = "oscar.builtin.gamma.seasonal-and-yoy";
+export const SEASONAL_ASSESSMENT_RULE_DTC = "DIAG-GAMMA-SEASONAL";
+export const REQUIRED_SEASONAL_RULE_PARAMETERS = [
+  "yoyBaselineDriftThresholdPct",
+  "seasonalAmplitudeThresholdPct",
+  "seasonalGrowthThresholdPct",
+  "yoyFanoDeltaThreshold",
+  "yoyFanoAbsoluteFloor",
+  "minMonthsForSeasonal",
 ] as const;
 
 export const VALID_BACKFILL_STATES = [
@@ -121,6 +133,24 @@ export interface AssessmentRulesValidationResult extends ContractValidationResul
   ruleIds: string[];
   builtInCount: number;
   pluginCount: number;
+}
+
+export interface SeasonalAnalysisValidationResult extends ContractValidationResult {
+  monthsAvailable: number;
+  yearsSpanned: number;
+  sufficientForSeasonal: boolean;
+  sufficientForYoy: boolean;
+  matchedYoyMonthCount: number;
+  monthlySeriesLength: number;
+  yoyMonthComparisonsLength: number;
+}
+
+export interface SeasonalRuleCatalogValidationResult extends ContractValidationResult {
+  present: boolean;
+  ruleId: string;
+  targetDtc: string | null;
+  declaredParameters: string[];
+  missingParameters: string[];
 }
 
 export interface FleetExportPrivacyValidationResult {
@@ -530,6 +560,349 @@ export function validateAssessmentRulesPayload(payload: unknown): AssessmentRule
   return {valid: true, ruleIds, builtInCount, pluginCount};
 }
 
+/**
+ * Validate `oscar.builtin.gamma.seasonal-and-yoy` inside GET /sensorhub/oscar/diagnostics/rules.
+ * On pre-v4.1.3 deployments where the rule is absent, returns `{valid: true, present: false}` unless
+ * `options.requirePresent` is set. Whenever the rule is present, strictly asserts `targetDtc === "DIAG-GAMMA-SEASONAL"`
+ * and all 6 required tuning parameters.
+ */
+export function validateSeasonalRuleInCatalog(
+  rulesPayload: unknown,
+  options?: {requirePresent?: boolean},
+): SeasonalRuleCatalogValidationResult {
+  const requirePresent = options?.requirePresent ?? false;
+  if (!isRecord(rulesPayload) || !Array.isArray(rulesPayload.rules)) {
+    return {
+      valid: false,
+      reason: "rules payload must be an object with a rules array",
+      present: false,
+      ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+      targetDtc: null,
+      declaredParameters: [],
+      missingParameters: [...REQUIRED_SEASONAL_RULE_PARAMETERS],
+    };
+  }
+  const match = rulesPayload.rules.find(
+    (entry) => isRecord(entry) && entry.ruleId === SEASONAL_ASSESSMENT_RULE_ID,
+  );
+  if (!match || !isRecord(match)) {
+    if (requirePresent) {
+      return {
+        valid: false,
+        reason: `required seasonal rule ${SEASONAL_ASSESSMENT_RULE_ID} not found in /diagnostics/rules`,
+        present: false,
+        ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+        targetDtc: null,
+        declaredParameters: [],
+        missingParameters: [...REQUIRED_SEASONAL_RULE_PARAMETERS],
+      };
+    }
+    return {
+      valid: true,
+      present: false,
+      ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+      targetDtc: null,
+      declaredParameters: [],
+      missingParameters: [],
+    };
+  }
+
+  const targetDtc = isNonEmptyString(match.targetDtc) ? match.targetDtc.trim() : null;
+  const declaredParameters: string[] = [];
+  if (Array.isArray(match.parameters)) {
+    for (const param of match.parameters) {
+      if (isRecord(param) && isNonEmptyString(param.name)) {
+        declaredParameters.push(param.name.trim());
+      }
+    }
+  }
+  const declaredSet = new Set(declaredParameters);
+  const missingParameters = REQUIRED_SEASONAL_RULE_PARAMETERS.filter((name) => !declaredSet.has(name));
+
+  if (targetDtc !== SEASONAL_ASSESSMENT_RULE_DTC) {
+    return {
+      valid: false,
+      reason: `${SEASONAL_ASSESSMENT_RULE_ID} expected targetDtc=${SEASONAL_ASSESSMENT_RULE_DTC}, got ${String(match.targetDtc)}`,
+      present: true,
+      ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+      targetDtc,
+      declaredParameters,
+      missingParameters,
+    };
+  }
+  if (!Array.isArray(match.parameters)) {
+    return {
+      valid: false,
+      reason: `${SEASONAL_ASSESSMENT_RULE_ID}.parameters must be an array`,
+      present: true,
+      ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+      targetDtc,
+      declaredParameters,
+      missingParameters: [...REQUIRED_SEASONAL_RULE_PARAMETERS],
+    };
+  }
+  if (missingParameters.length > 0) {
+    return {
+      valid: false,
+      reason: `${SEASONAL_ASSESSMENT_RULE_ID} missing required parameter(s): ${missingParameters.join(", ")}`,
+      present: true,
+      ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+      targetDtc,
+      declaredParameters,
+      missingParameters,
+    };
+  }
+
+  return {
+    valid: true,
+    present: true,
+    ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+    targetDtc,
+    declaredParameters,
+    missingParameters: [],
+  };
+}
+
+function isMonthOfYear(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 12;
+}
+
+function isOptionalNullableFiniteNumber(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+/**
+ * Validate `seasonalAnalysis` embedded on GET /sensorhub/oscar/diagnostics/lanes/{laneUid}/trends.
+ * Enforces timezone & local window metadata, monthly/YoY counters, peerMode, monthlySeries &
+ * yoyMonthComparisons element schemas, and consistency invariants when `sufficientForYoy === true`.
+ */
+export function validateSeasonalAnalysisPayload(raw: unknown): SeasonalAnalysisValidationResult {
+  const invalid = (
+    reason: string,
+    partial?: Partial<Omit<SeasonalAnalysisValidationResult, "valid" | "reason">>,
+  ): SeasonalAnalysisValidationResult => ({
+    valid: false,
+    reason,
+    monthsAvailable: partial?.monthsAvailable ?? 0,
+    yearsSpanned: partial?.yearsSpanned ?? 0,
+    sufficientForSeasonal: partial?.sufficientForSeasonal ?? false,
+    sufficientForYoy: partial?.sufficientForYoy ?? false,
+    matchedYoyMonthCount: partial?.matchedYoyMonthCount ?? 0,
+    monthlySeriesLength: partial?.monthlySeriesLength ?? 0,
+    yoyMonthComparisonsLength: partial?.yoyMonthComparisonsLength ?? 0,
+  });
+
+  if (!isRecord(raw)) {
+    return invalid("seasonalAnalysis must be an object");
+  }
+  if (!isNonEmptyString(raw.timeZoneId)) {
+    return invalid("seasonalAnalysis.timeZoneId must be a non-empty string");
+  }
+  if (typeof raw.quietWindowLocal !== "string") {
+    return invalid("seasonalAnalysis.quietWindowLocal must be a string");
+  }
+  if (typeof raw.peakWindowLocal !== "string") {
+    return invalid("seasonalAnalysis.peakWindowLocal must be a string");
+  }
+  if (!isNonNegativeInteger(raw.monthsAvailable)) {
+    return invalid(`seasonalAnalysis.monthsAvailable must be a non-negative integer, got ${String(raw.monthsAvailable)}`);
+  }
+  if (!isNonNegativeInteger(raw.yearsSpanned)) {
+    return invalid(`seasonalAnalysis.yearsSpanned must be a non-negative integer, got ${String(raw.yearsSpanned)}`);
+  }
+  if (typeof raw.sufficientForSeasonal !== "boolean") {
+    return invalid("seasonalAnalysis.sufficientForSeasonal must be a boolean");
+  }
+  if (typeof raw.sufficientForYoy !== "boolean") {
+    return invalid("seasonalAnalysis.sufficientForYoy must be a boolean");
+  }
+  if (raw.peerMode !== "SITE_MEDIAN" && raw.peerMode !== "SELF_BASELINE") {
+    return invalid(`seasonalAnalysis.peerMode must be SITE_MEDIAN or SELF_BASELINE, got ${String(raw.peerMode)}`);
+  }
+  if (!isNonNegativeInteger(raw.matchedYoyMonthCount)) {
+    return invalid(
+      `seasonalAnalysis.matchedYoyMonthCount must be a non-negative integer, got ${String(raw.matchedYoyMonthCount)}`,
+    );
+  }
+
+  for (const numField of [
+    "latestAnnualAmplitudePct",
+    "priorAnnualAmplitudePct",
+    "yoyAmplitudeDeltaPct",
+    "sitePeerAnnualAmplitudePct",
+    "peerAmplitudeRatio",
+    "yoyQuietBaselineDriftPct",
+    "yoyPeerNormalizedDriftPct",
+    "yoyPeakFanoDelta",
+    "latestPeakFanoMedian",
+    "priorPeakFanoMedian",
+    "latestQuietFanoMedian",
+    "latestPeakToQuietDeltaPct",
+    "priorPeakToQuietDeltaPct",
+    "yoyNeutronBaselineDriftPct",
+  ] as const) {
+    if (!isOptionalNullableFiniteNumber(raw[numField])) {
+      return invalid(`seasonalAnalysis.${numField} must be a finite number or null`);
+    }
+  }
+
+  if (!Array.isArray(raw.monthlySeries)) {
+    return invalid("seasonalAnalysis.monthlySeries must be an array");
+  }
+  if (!Array.isArray(raw.yoyMonthComparisons)) {
+    return invalid("seasonalAnalysis.yoyMonthComparisons must be an array");
+  }
+
+  const summary = {
+    monthsAvailable: raw.monthsAvailable,
+    yearsSpanned: raw.yearsSpanned,
+    sufficientForSeasonal: raw.sufficientForSeasonal,
+    sufficientForYoy: raw.sufficientForYoy,
+    matchedYoyMonthCount: raw.matchedYoyMonthCount,
+    monthlySeriesLength: raw.monthlySeries.length,
+    yoyMonthComparisonsLength: raw.yoyMonthComparisons.length,
+  };
+
+  for (let i = 0; i < raw.monthlySeries.length; i++) {
+    const item = raw.monthlySeries[i];
+    if (!isRecord(item)) {
+      return invalid(`seasonalAnalysis.monthlySeries[${i}] must be an object`, summary);
+    }
+    if (!isYearMonthString(item.month)) {
+      return invalid(
+        `seasonalAnalysis.monthlySeries[${i}].month must be YYYY-MM, got ${String(item.month)}`,
+        summary,
+      );
+    }
+    if (typeof item.year !== "number" || !Number.isInteger(item.year) || item.year < 1970 || item.year > 2200) {
+      return invalid(
+        `seasonalAnalysis.monthlySeries[${i}].year must be a valid integer year, got ${String(item.year)}`,
+        summary,
+      );
+    }
+    if (!isMonthOfYear(item.monthOfYear)) {
+      return invalid(
+        `seasonalAnalysis.monthlySeries[${i}].monthOfYear must be integer 1..12, got ${String(item.monthOfYear)}`,
+        summary,
+      );
+    }
+    const expectedYm = `${String(item.year).padStart(4, "0")}-${String(item.monthOfYear).padStart(2, "0")}`;
+    if (item.month !== expectedYm) {
+      return invalid(
+        `seasonalAnalysis.monthlySeries[${i}].month (${String(item.month)}) does not match year/monthOfYear (${expectedYm})`,
+        summary,
+      );
+    }
+    if (!isNonNegativeInteger(item.cleanHours)) {
+      return invalid(
+        `seasonalAnalysis.monthlySeries[${i}].cleanHours must be a non-negative integer, got ${String(item.cleanHours)}`,
+        summary,
+      );
+    }
+    for (const metricField of [
+      "gammaBgMedian",
+      "quietGammaBgMedian",
+      "peakGammaBgMedian",
+      "peakToQuietDeltaPct",
+      "sitePeerGammaMedian",
+      "gammaFanoMedian",
+      "quietGammaFanoMedian",
+      "peakGammaFanoMedian",
+      "neutronBgMedian",
+      "neutronFanoMedian",
+    ] as const) {
+      if (!isOptionalNullableFiniteNumber(item[metricField])) {
+        return invalid(
+          `seasonalAnalysis.monthlySeries[${i}].${metricField} must be a finite number or null`,
+          summary,
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < raw.yoyMonthComparisons.length; i++) {
+    const comp = raw.yoyMonthComparisons[i];
+    if (!isRecord(comp)) {
+      return invalid(`seasonalAnalysis.yoyMonthComparisons[${i}] must be an object`, summary);
+    }
+    if (!isMonthOfYear(comp.monthOfYear)) {
+      return invalid(
+        `seasonalAnalysis.yoyMonthComparisons[${i}].monthOfYear must be integer 1..12, got ${String(comp.monthOfYear)}`,
+        summary,
+      );
+    }
+    if (!isYearMonthString(comp.latestMonth)) {
+      return invalid(
+        `seasonalAnalysis.yoyMonthComparisons[${i}].latestMonth must be YYYY-MM, got ${String(comp.latestMonth)}`,
+        summary,
+      );
+    }
+    if (!isYearMonthString(comp.priorMonth)) {
+      return invalid(
+        `seasonalAnalysis.yoyMonthComparisons[${i}].priorMonth must be YYYY-MM, got ${String(comp.priorMonth)}`,
+        summary,
+      );
+    }
+    const expectedMonthSuffix = `-${String(comp.monthOfYear).padStart(2, "0")}`;
+    if (!String(comp.latestMonth).endsWith(expectedMonthSuffix) || !String(comp.priorMonth).endsWith(expectedMonthSuffix)) {
+      return invalid(
+        `seasonalAnalysis.yoyMonthComparisons[${i}] latestMonth (${String(comp.latestMonth)}) and priorMonth (${String(comp.priorMonth)}) must match monthOfYear=${comp.monthOfYear}`,
+        summary,
+      );
+    }
+    if (!(String(comp.latestMonth) > String(comp.priorMonth))) {
+      return invalid(
+        `seasonalAnalysis.yoyMonthComparisons[${i}] latestMonth (${String(comp.latestMonth)}) must be later than priorMonth (${String(comp.priorMonth)})`,
+        summary,
+      );
+    }
+    for (const metricField of [
+      "latestQuietGamma",
+      "priorQuietGamma",
+      "yoyBaselineDriftPct",
+      "peerNormalizedDriftPct",
+      "latestPeakFano",
+      "priorPeakFano",
+      "yoyPeakFanoDelta",
+      "latestPeakToQuietDeltaPct",
+      "priorPeakToQuietDeltaPct",
+    ] as const) {
+      if (!isOptionalNullableFiniteNumber(comp[metricField])) {
+        return invalid(
+          `seasonalAnalysis.yoyMonthComparisons[${i}].${metricField} must be a finite number or null`,
+          summary,
+        );
+      }
+    }
+  }
+
+  if (raw.sufficientForYoy) {
+    if (raw.monthsAvailable < 12) {
+      return invalid(
+        `seasonalAnalysis.sufficientForYoy is true but monthsAvailable=${raw.monthsAvailable} (< 12)`,
+        summary,
+      );
+    }
+    if (raw.matchedYoyMonthCount < 1) {
+      return invalid(
+        `seasonalAnalysis.sufficientForYoy is true but matchedYoyMonthCount=${raw.matchedYoyMonthCount} (< 1)`,
+        summary,
+      );
+    }
+    if (raw.yoyMonthComparisons.length < 1) {
+      return invalid(
+        "seasonalAnalysis.sufficientForYoy is true but yoyMonthComparisons is empty",
+        summary,
+      );
+    }
+  }
+
+  return {
+    valid: true,
+    ...summary,
+  };
+}
+
 /** Validate GET /sensorhub/oscar/diagnostics/host/trends response. */
 export function validateHostTrendsPayload(payload: unknown): ContractValidationResult {
   if (!isRecord(payload)) return {valid: false, reason: "host/trends payload is not an object"};
@@ -598,6 +971,12 @@ export function validateLaneTrendsPayload(
         !Array.isArray(payload.diurnalMatrix.hoursUtc) ||
         !Array.isArray(payload.diurnalMatrix.deltaPctGrid)) {
       return {valid: false, reason: "diurnalMatrix must contain dates[], hoursUtc[], and deltaPctGrid[]"};
+    }
+  }
+  if (payload.seasonalAnalysis !== undefined && payload.seasonalAnalysis !== null) {
+    const seasonalCheck = validateSeasonalAnalysisPayload(payload.seasonalAnalysis);
+    if (!seasonalCheck.valid) {
+      return {valid: false, reason: seasonalCheck.reason ?? "invalid seasonalAnalysis payload"};
     }
   }
   return {valid: true};
@@ -3304,6 +3683,8 @@ export interface LaneViewIsa101HmiObservation {
   expandedAfterToggle?: boolean | null;
   nominalSummaryVisible?: boolean;
   diurnal: LaneViewDiurnalProfileObservation;
+  seasonalAnalysisExpected?: boolean;
+  seasonalCardVisible?: boolean;
   newPageErrors: number;
 }
 
@@ -3313,6 +3694,8 @@ export interface LaneViewIsa101HmiAssessment {
   checkEngineOrCollapsedOk: boolean;
   diurnalChecked: boolean;
   diurnalOk: boolean;
+  seasonalCardChecked: boolean;
+  seasonalCardOk: boolean;
   zeroPageErrors: boolean;
   mode: "degraded" | "nominal";
   failures: string[];
@@ -3455,7 +3838,15 @@ export function assessLaneViewIsa101Hmi(
   }
   const diurnalOk = failures.length === diurnalStart;
 
-  // 4. Zero new viewer-page JS errors
+  // 4. Expanded Seasonal & Year-over-Year Analysis card (when seasonalAnalysis is returned by API)
+  const seasonalCardChecked = obs.seasonalAnalysisExpected === true;
+  const seasonalStart = failures.length;
+  if (seasonalCardChecked && obs.seasonalCardVisible !== true) {
+    failures.push("seasonal-yoy-analysis-card not visible despite seasonalAnalysis present in lane trends API");
+  }
+  const seasonalCardOk = failures.length === seasonalStart;
+
+  // 5. Zero new viewer-page JS errors
   const zeroPageErrors = obs.newPageErrors === 0;
   if (!zeroPageErrors) {
     failures.push(`raised ${obs.newPageErrors} new viewer-page JS error(s)`);
@@ -3476,6 +3867,7 @@ export function assessLaneViewIsa101Hmi(
     `layout(bannerTop=${fmtTop(obs.checkEngineBannerTop)},eventsTop=${fmtTop(obs.eventsTop)},healthTop=${fmtTop(obs.healthSectionTop)},ok=${layoutOrderOk})`,
     `toggle(visible=${obs.toggleVisible},initialExpanded=${String(obs.initialExpanded)},afterClick=${String(obs.expandedAfterToggle ?? obs.initialExpanded)},ok=${checkEngineOrCollapsedOk})`,
     `diurnal=${diurnalSummary}`,
+    ...(seasonalCardChecked ? [`seasonalCard=${String(obs.seasonalCardVisible)}`] : []),
     `newPageErrors=${obs.newPageErrors}`,
     ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
   ].join("; ");
@@ -3486,6 +3878,8 @@ export function assessLaneViewIsa101Hmi(
     checkEngineOrCollapsedOk,
     diurnalChecked,
     diurnalOk,
+    seasonalCardChecked,
+    seasonalCardOk,
     zeroPageErrors,
     mode,
     failures,

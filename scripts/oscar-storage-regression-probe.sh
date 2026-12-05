@@ -4622,9 +4622,10 @@ EOF
     backup_reference="oscar-backup:$backup/oscar-state.tar.gz#sha256=$oscar_state_sha"
     state_listing=$backup_work/state-listing.txt
     state_types=$backup_work/state-types.txt
-    if command -v mkfifo >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && command -v tee >/dev/null 2>&1; then
-      # Single gzip decompression pass captures both canonical member names and leading type flags
-      # so journal and retained-media checks never re-decompress oscar-state.tar.gz for tar -tvzf.
+    if command -v mkfifo >/dev/null 2>&1 && (command -v pigz >/dev/null 2>&1 || command -v gzip >/dev/null 2>&1) && command -v tee >/dev/null 2>&1; then
+      # Single decompression pass (preferring pigz -dc when available, falling back to gzip -dc)
+      # captures both canonical member names and leading type flags so journal and retained-media
+      # checks never re-decompress oscar-state.tar.gz for tar -tvzf.
       state_fifo=$backup_work/state-tar.fifo
       gz_rc_file=$backup_work/state-gz.rc
       t_rc_file=$backup_work/state-t.rc
@@ -4640,10 +4641,18 @@ EOF
       ) | cut -c1 >"$state_types" &
       tv_pid=$!
       (
-        if gzip -dc "$root/oscar-state.tar.gz"; then
-          echo 0 >"$gz_rc_file"
+        if command -v pigz >/dev/null 2>&1; then
+          if pigz -dc "$root/oscar-state.tar.gz"; then
+            echo 0 >"$gz_rc_file"
+          else
+            echo "$?" >"$gz_rc_file"
+          fi
         else
-          echo "$?" >"$gz_rc_file"
+          if gzip -dc "$root/oscar-state.tar.gz"; then
+            echo 0 >"$gz_rc_file"
+          else
+            echo "$?" >"$gz_rc_file"
+          fi
         fi
       ) | tee "$state_fifo" | (
         if tar -tf - >"$state_listing"; then
@@ -4708,7 +4717,11 @@ EOF
       }
     ' "$expected_inventory" "$state_listing" >>"$combined_raw_list"
     if [[ -s $combined_raw_list ]]; then
-      tar -C "$combined_extract_dir" --no-same-owner -xzf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"
+      if command -v pigz >/dev/null 2>&1; then
+        tar -I "pigz -dc" -C "$combined_extract_dir" --no-same-owner -xf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"
+      else
+        tar -C "$combined_extract_dir" --no-same-owner -xzf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"
+      fi
     fi
     journal_extract_dir=$combined_extract_dir
     receipt_count=0; invalid_receipts=0; receipt_segments_verified=0
