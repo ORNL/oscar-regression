@@ -4995,29 +4995,51 @@ export class RegressionScenarios {
         }
 
         // Capture vertical layout coordinates atomically before any toggle interaction scrolls the page.
-        // Avoid `const fn = (...) =>` inside page.evaluate so tsx/esbuild does not inject `__name`.
+        // Never declare named functions inside page.evaluate — tsx/esbuild keepNames injects `__name(...)`.
         const layout = await page.evaluate(() => {
-          function topOf(el: Element | null): number | null {
-            if (!el) return null;
-            const rect = el.getBoundingClientRect();
-            const style = window.getComputedStyle(el);
-            if (rect.width <= 0 || rect.height <= 0 || style.display === "none" || style.visibility === "hidden") {
-              return null;
-            }
-            return rect.top;
-          }
           const healthEl = document.querySelector('[data-testid="lane-long-term-health-section"]');
           const bannerEl = document.querySelector('[data-testid="lane-check-engine-banner"]');
           const occBtn = document.querySelector('button[value="occupancy"]');
-          const eventsEl = occBtn?.closest(".MuiPaper-root")
-            ?? occBtn
-            ?? Array.from(document.querySelectorAll(".MuiDataGrid-root")).find((el) => topOf(el) !== null)
-            ?? null;
+          let eventsEl: Element | null = occBtn?.closest(".MuiPaper-root") ?? occBtn ?? null;
+          if (!eventsEl) {
+            for (const candidate of Array.from(document.querySelectorAll(".MuiDataGrid-root"))) {
+              const r = candidate.getBoundingClientRect();
+              const s = window.getComputedStyle(candidate);
+              if (r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden") {
+                eventsEl = candidate;
+                break;
+              }
+            }
+          }
+          let eventsTop: number | null = null;
+          if (eventsEl) {
+            const r = eventsEl.getBoundingClientRect();
+            const s = window.getComputedStyle(eventsEl);
+            if (r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden") {
+              eventsTop = r.top;
+            }
+          }
+          let healthSectionTop: number | null = null;
+          if (healthEl) {
+            const r = healthEl.getBoundingClientRect();
+            const s = window.getComputedStyle(healthEl);
+            if (r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden") {
+              healthSectionTop = r.top;
+            }
+          }
+          let checkEngineBannerTop: number | null = null;
+          if (bannerEl) {
+            const r = bannerEl.getBoundingClientRect();
+            const s = window.getComputedStyle(bannerEl);
+            if (r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden") {
+              checkEngineBannerTop = r.top;
+            }
+          }
           return {
-            eventsTop: topOf(eventsEl),
-            healthSectionTop: topOf(healthEl),
-            checkEngineBannerTop: topOf(bannerEl),
-            checkEngineBannerVisible: topOf(bannerEl) !== null,
+            eventsTop,
+            healthSectionTop,
+            checkEngineBannerTop,
+            checkEngineBannerVisible: checkEngineBannerTop !== null,
           };
         }).catch(() => ({
           eventsTop: null as number | null,
@@ -8254,18 +8276,19 @@ export class RegressionScenarios {
           const awaitedVisible = await banner.waitFor({state: "visible", timeout: 3_000})
             .then(() => true)
             .catch(() => false);
-          // Read banner & both action buttons atomically in a single browser turn to avoid a latch-expiry race
+          // Read banner & both action buttons atomically in a single browser turn to avoid a latch-expiry race.
+          // Never declare named functions inside page.evaluate — tsx/esbuild keepNames injects `__name(...)`.
           const snapshot = awaitedVisible
             ? await page.evaluate(() => {
-              const isVisibleEl = (el: Element | null): boolean => {
-                if (!el) return false;
-                const rect = el.getBoundingClientRect();
-                const style = window.getComputedStyle(el);
-                return rect.width > 0 && rect.height > 0 &&
-                  style.visibility !== "hidden" && style.display !== "none";
-              };
               const bannerEl = document.querySelector('[data-testid="global-active-alarm-banner"]');
-              if (!isVisibleEl(bannerEl)) {
+              const bannerRect = bannerEl?.getBoundingClientRect();
+              const bannerStyle = bannerEl ? window.getComputedStyle(bannerEl) : null;
+              const bannerVisible = Boolean(
+                bannerEl && bannerRect && bannerStyle &&
+                bannerRect.width > 0 && bannerRect.height > 0 &&
+                bannerStyle.visibility !== "hidden" && bannerStyle.display !== "none",
+              );
+              if (!bannerVisible) {
                 return {
                   bannerVisible: false,
                   openLaneBtnVisible: false,
@@ -8275,12 +8298,26 @@ export class RegressionScenarios {
                 };
               }
               const laneEl = bannerEl!.querySelector('[data-testid="global-alarm-open-lane-btn"]');
+              const laneRect = laneEl?.getBoundingClientRect();
+              const laneStyle = laneEl ? window.getComputedStyle(laneEl) : null;
+              const openLaneBtnVisible = Boolean(
+                laneEl && laneRect && laneStyle &&
+                laneRect.width > 0 && laneRect.height > 0 &&
+                laneStyle.visibility !== "hidden" && laneStyle.display !== "none",
+              );
               const queueEl = bannerEl!.querySelector('[data-testid="global-alarm-open-queue-btn"]');
+              const queueRect = queueEl?.getBoundingClientRect();
+              const queueStyle = queueEl ? window.getComputedStyle(queueEl) : null;
+              const openQueueBtnVisible = Boolean(
+                queueEl && queueRect && queueStyle &&
+                queueRect.width > 0 && queueRect.height > 0 &&
+                queueStyle.visibility !== "hidden" && queueStyle.display !== "none",
+              );
               return {
                 bannerVisible: true,
-                openLaneBtnVisible: isVisibleEl(laneEl),
+                openLaneBtnVisible,
                 openLaneHref: laneEl?.getAttribute("href") ?? null,
-                openQueueBtnVisible: isVisibleEl(queueEl),
+                openQueueBtnVisible,
                 openQueueHref: queueEl?.getAttribute("href") ?? null,
               };
             }).catch(() => ({
