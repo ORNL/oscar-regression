@@ -182,7 +182,7 @@ export interface SubsystemHealthSeedOptions {
   days?: number;
   /** Exclusive UTC end date in `YYYY-MM-DD` format (default `"2026-12-01"`). */
   endDateExclusive?: string;
-  /** Number of RPM lanes (default 50; must be >= 24 to model Lanes 07, 12, 19, 24). */
+  /** Number of RPM lanes (default 50; must be >= 24 to model Lanes 07, 12, 19, 24; >= 28 also models Lane28 seasonal/YoY degradation). */
   laneCount?: number;
   /** Deterministic PRNG seed (default 20261201). */
   seed?: number;
@@ -301,6 +301,38 @@ export function rainfallWashoutGammaMultiplier(
   return 1.0;
 }
 
+export const SEASONAL_DEGRADATION_LANE_NUMBER = 28;
+
+/**
+ * Compute site-wide benign annual seasonal gamma multiplier (±4% summer peak / winter trough,
+ * peaking mid-July and troughing mid-January) shared across healthy lanes.
+ */
+export function benignAnnualSeasonalMultiplier(bucketHourEpochSec: number): number {
+  const date = new Date(bucketHourEpochSec * 1000);
+  const startOfYearSec = Date.UTC(date.getUTCFullYear(), 0, 1) / 1000;
+  const dayOfYear = (bucketHourEpochSec - startOfYearSec) / 86_400;
+  return 1.0 + 0.04 * Math.cos(((dayOfYear - 196) / 365.25) * 2 * Math.PI);
+}
+
+/**
+ * Compute normalized multi-year degradation progression `[0, 1]` for Lane28 (`DIAG-GAMMA-SEASONAL`).
+ * Returns `0.0` for single-year runs and in Year 1, rising smoothly on a wear-out curve to `1.0`
+ * in the latest trailing year so both 2-year tests and 10-year scale runs exhibit a clear YoY step
+ * (e.g., Year 1 Fano 1.04 -> Year N-1 ~1.49 -> Latest Year 1.95 during summer afternoons 12:00-16:00).
+ */
+export function lane28SeasonalDegradationProgress(
+  dayOffsetFromEnd: number,
+  totalDays: number,
+): number {
+  const totalYears = Math.max(1, Math.floor((totalDays + 180) / 365));
+  if (totalYears <= 1) return 0;
+  const yearsFromEnd = Math.min(totalYears - 1, Math.floor(Math.max(0, dayOffsetFromEnd - 1) / 365));
+  if (yearsFromEnd === 0) return 1.0;
+  if (yearsFromEnd >= totalYears - 1) return 0.0;
+  const linear = (totalYears - 1 - yearsFromEnd) / (totalYears - 1);
+  return round3(Math.pow(linear, 6));
+}
+
 /** Whether `(dayOffsetFromEnd, hourUtc)` is the correlated 5-lane network dropout burst. */
 export function isCorrelatedNetworkBurstHour(
   dayOffsetFromEnd: number,
@@ -385,12 +417,13 @@ function buildLaneHourRollup(
   const baseGammaTotal = 114.0 + (laneNumber % 7) * 2.5;
   const baseNeutronTotal = 1.5 + (laneNumber % 5) * 0.12;
   const mildDiurnal = 1.0 + 0.015 * Math.sin(((hourUtc - 10) / 24) * 2 * Math.PI);
+  const seasonalMult = benignAnnualSeasonalMultiplier(bucketHourEpochSec);
   const washoutMult = rainfallWashoutGammaMultiplier(dayOffsetFromEnd, hourUtc);
 
-  let g1 = (baseGammaTotal * 0.25) * mildDiurnal * washoutMult * (0.992 + rng() * 0.016);
-  let g2 = (baseGammaTotal * 0.25) * mildDiurnal * washoutMult * (0.992 + rng() * 0.016);
-  let g3 = (baseGammaTotal * 0.25) * mildDiurnal * washoutMult * (0.992 + rng() * 0.016);
-  let g4 = (baseGammaTotal * 0.25) * mildDiurnal * washoutMult * (0.992 + rng() * 0.016);
+  let g1 = (baseGammaTotal * 0.25) * mildDiurnal * seasonalMult * washoutMult * (0.992 + rng() * 0.016);
+  let g2 = (baseGammaTotal * 0.25) * mildDiurnal * seasonalMult * washoutMult * (0.992 + rng() * 0.016);
+  let g3 = (baseGammaTotal * 0.25) * mildDiurnal * seasonalMult * washoutMult * (0.992 + rng() * 0.016);
+  let g4 = (baseGammaTotal * 0.25) * mildDiurnal * seasonalMult * washoutMult * (0.992 + rng() * 0.016);
 
   let n1 = (baseNeutronTotal * 0.25) * (0.96 + rng() * 0.08);
   let n2 = (baseNeutronTotal * 0.25) * (0.96 + rng() * 0.08);
@@ -567,6 +600,38 @@ function buildLaneHourRollup(
       category: "RPM_OFFLINE",
       severity: "CRITICAL",
     });
+  }
+
+  // --- Anomaly 6: Lane28 multi-year summer-afternoon within-hour Fano degradation (1.04 -> 1.95
+  //                during 12:00-16:00) + mild YoY seasonal widening (DIAG-GAMMA-SEASONAL) ---
+  if (laneNumber === SEASONAL_DEGRADATION_LANE_NUMBER) {
+    const degradation = lane28SeasonalDegradationProgress(dayOffsetFromEnd, totalDays);
+    const date = new Date(bucketHourEpochSec * 1000);
+    const monthOfYear = date.getUTCMonth() + 1;
+    const startOfYearSec = Date.UTC(date.getUTCFullYear(), 0, 1) / 1000;
+    const dayOfYear = (bucketHourEpochSec - startOfYearSec) / 86_400;
+    const seasonalCos = Math.cos(((dayOfYear - 196) / 365.25) * 2 * Math.PI);
+
+    // Mild YoY seasonal widening on top of the shared ±4% benign wave (Year 1: ±4% -> Latest: ±13%)
+    if (degradation > 0) {
+      const widenedSeasonalMult = (1.0 + (0.04 + 0.09 * degradation) * seasonalCos) / seasonalMult;
+      g1 *= widenedSeasonalMult;
+      g2 *= widenedSeasonalMult;
+      g3 *= widenedSeasonalMult;
+      g4 *= widenedSeasonalMult;
+    }
+
+    // Summer-afternoon (12:00-16:00) within-hour Fano degradation: 1.04 in Year 1 -> 1.95 in latest year
+    const summerWeight = monthOfYear >= 6 && monthOfYear <= 8
+      ? 1.0
+      : (monthOfYear === 5 || monthOfYear === 9 ? 0.45 : 0.0);
+    if (summerWeight > 0 && hourUtc >= 12 && hourUtc <= 16) {
+      const fanoJitter = (gammaFanoRatio - 1.07) * 0.43;
+      const targetFano = round3(1.04 + 0.91 * degradation * summerWeight + fanoJitter);
+      gammaFanoRatio = targetFano;
+      gammaChannelFano[1] = round3(Math.max(gammaChannelFano[1], targetFano));
+      gammaChannelFano[3] = round3(Math.max(gammaChannelFano[3], targetFano));
+    }
   }
 
   const gammaChannelMeans: [number, number, number, number] = [

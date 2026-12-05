@@ -52,6 +52,9 @@ import {
   pickActiveIndicatorsForBulkTest,
   pickSafeBackfillControlSequence,
   REQUIRED_DIAGNOSTIC_ADVISOR_IDS,
+  REQUIRED_SEASONAL_RULE_PARAMETERS,
+  SEASONAL_ASSESSMENT_RULE_DTC,
+  SEASONAL_ASSESSMENT_RULE_ID,
   SERVICE_RECEIPT_QR_PREFIX,
   SERVICE_RECEIPT_SCHEMA,
   SYNTHETIC_PRIVACY_SENTINELS,
@@ -67,6 +70,8 @@ import {
   validateLaneTrendsPayload,
   validateNationalSummaryPayload,
   validateNonLaneDrilldownContract,
+  validateSeasonalAnalysisPayload,
+  validateSeasonalRuleInCatalog,
   validateSubsystemsPayload,
   verifyHandoffEnvelopeEd25519,
   type LaneViewDiurnalProfileObservation,
@@ -204,9 +209,10 @@ function validFleetExportPreviewFixture() {
   };
 }
 
-test("subsystem diagnostics catalog includes all 19 DTC codes, backfill endpoint, and all 6 modular advisors", () => {
-  assert.equal(DIAGNOSTIC_DTC_CODES.length, 19);
+test("subsystem diagnostics catalog includes all 20 DTC codes, backfill endpoint, and all 6 modular advisors", () => {
+  assert.equal(DIAGNOSTIC_DTC_CODES.length, 20);
   assert.ok(DIAGNOSTIC_DTC_CODES.includes("DIAG-CONFIG-OR-REBOOT"));
+  assert.ok(DIAGNOSTIC_DTC_CODES.includes("DIAG-GAMMA-SEASONAL"));
   assert.equal(DIAGNOSTICS_ENDPOINTS.backfill, "/sensorhub/oscar/diagnostics/backfill");
   assert.deepEqual([...VALID_BACKFILL_STATES], ["IDLE", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "DISABLED"]);
   assert.deepEqual([...REQUIRED_DIAGNOSTIC_ADVISOR_IDS], [
@@ -2282,4 +2288,278 @@ test("assessGlobalActiveAlarmBanner validates dual Watch Live + Alarm Queue butt
   assert.ok(badHrefAndLane.failures.some((f) => f.includes("global-alarm-open-lane-btn")));
   assert.ok(badHrefAndLane.failures.some((f) => f.includes("href invalid")));
   assert.ok(badHrefAndLane.failures.some((f) => f.includes("1 new viewer-page")));
+});
+
+function validSeasonalAnalysisFixture(months = 14) {
+  const monthlySeries = [];
+  for (let idx = 0; idx < months; idx++) {
+    const year = 2025 + Math.floor(idx / 12);
+    const monthOfYear = (idx % 12) + 1;
+    const month = `${year}-${String(monthOfYear).padStart(2, "0")}`;
+    monthlySeries.push({
+      month,
+      year,
+      monthOfYear,
+      cleanHours: 640,
+      gammaBgMedian: 120.5,
+      quietGammaBgMedian: 118.2,
+      peakGammaBgMedian: 124.8,
+      peakToQuietDeltaPct: 5.58,
+      sitePeerGammaMedian: 119.0,
+      gammaFanoMedian: 1.09,
+      quietGammaFanoMedian: 1.05,
+      peakGammaFanoMedian: idx >= 12 ? 1.92 : 1.06,
+      neutronBgMedian: 1.62,
+      neutronFanoMedian: 1.04,
+    });
+  }
+  const yoyMonthComparisons = months >= 13
+    ? [
+      {
+        monthOfYear: 1,
+        latestMonth: "2026-01",
+        priorMonth: "2025-01",
+        latestQuietGamma: 118.5,
+        priorQuietGamma: 118.0,
+        yoyBaselineDriftPct: 0.42,
+        peerNormalizedDriftPct: 0.21,
+        latestPeakFano: 1.92,
+        priorPeakFano: 1.06,
+        yoyPeakFanoDelta: 0.86,
+        latestPeakToQuietDeltaPct: 5.58,
+        priorPeakToQuietDeltaPct: 4.12,
+      },
+      {
+        monthOfYear: 2,
+        latestMonth: "2026-02",
+        priorMonth: "2025-02",
+        latestQuietGamma: 119.1,
+        priorQuietGamma: 118.4,
+        yoyBaselineDriftPct: 0.59,
+        peerNormalizedDriftPct: 0.31,
+        latestPeakFano: 1.91,
+        priorPeakFano: 1.05,
+        yoyPeakFanoDelta: 0.86,
+        latestPeakToQuietDeltaPct: 5.4,
+        priorPeakToQuietDeltaPct: 4.05,
+      },
+    ]
+    : [];
+  return {
+    timeZoneId: "UTC",
+    quietWindowLocal: "02:00-05:00",
+    peakWindowLocal: "12:00-16:00",
+    monthsAvailable: months,
+    yearsSpanned: months >= 13 ? 2 : 1,
+    sufficientForSeasonal: months >= 9,
+    sufficientForYoy: yoyMonthComparisons.length >= 1,
+    peerMode: "SITE_MEDIAN" as const,
+    latestAnnualAmplitudePct: 18.4,
+    priorAnnualAmplitudePct: 8.2,
+    yoyAmplitudeDeltaPct: 10.2,
+    sitePeerAnnualAmplitudePct: 8.0,
+    peerAmplitudeRatio: 2.3,
+    yoyQuietBaselineDriftPct: 0.5,
+    yoyPeerNormalizedDriftPct: 0.25,
+    yoyPeakFanoDelta: 0.86,
+    latestPeakFanoMedian: 1.92,
+    priorPeakFanoMedian: 1.06,
+    latestQuietFanoMedian: 1.05,
+    latestPeakToQuietDeltaPct: 5.5,
+    priorPeakToQuietDeltaPct: 4.1,
+    yoyNeutronBaselineDriftPct: 0.3,
+    matchedYoyMonthCount: yoyMonthComparisons.length,
+    monthlySeries,
+    yoyMonthComparisons,
+  };
+}
+
+test("validateSeasonalAnalysisPayload enforces seasonalAnalysis JSON contract and YoY consistency invariants", () => {
+  const validMultiYear = validateSeasonalAnalysisPayload(validSeasonalAnalysisFixture(14));
+  assert.equal(validMultiYear.valid, true);
+  assert.equal(validMultiYear.monthsAvailable, 14);
+  assert.equal(validMultiYear.yearsSpanned, 2);
+  assert.equal(validMultiYear.sufficientForYoy, true);
+  assert.equal(validMultiYear.matchedYoyMonthCount, 2);
+  assert.equal(validMultiYear.monthlySeriesLength, 14);
+  assert.equal(validMultiYear.yoyMonthComparisonsLength, 2);
+
+  // Nascent 1-month deployment (insufficient for seasonal/YoY) must still validate cleanly
+  const validNascent = validateSeasonalAnalysisPayload(validSeasonalAnalysisFixture(1));
+  assert.equal(validNascent.valid, true);
+  assert.equal(validNascent.sufficientForSeasonal, false);
+  assert.equal(validNascent.sufficientForYoy, false);
+  assert.equal(validNascent.matchedYoyMonthCount, 0);
+
+  // Reject missing/invalid top-level fields
+  assert.equal(validateSeasonalAnalysisPayload(null).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), timeZoneId: ""}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), quietWindowLocal: null}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), peakWindowLocal: 12}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), monthsAvailable: -1}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), yearsSpanned: 1.5}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), peerMode: "UNKNOWN"}).valid, false);
+  assert.equal(validateSeasonalAnalysisPayload({...validSeasonalAnalysisFixture(14), matchedYoyMonthCount: -2}).valid, false);
+
+  // Reject inconsistent sufficientForYoy invariants
+  assert.equal(
+    validateSeasonalAnalysisPayload({
+      ...validSeasonalAnalysisFixture(14),
+      monthsAvailable: 11,
+      sufficientForYoy: true,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSeasonalAnalysisPayload({
+      ...validSeasonalAnalysisFixture(14),
+      matchedYoyMonthCount: 0,
+      sufficientForYoy: true,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateSeasonalAnalysisPayload({
+      ...validSeasonalAnalysisFixture(14),
+      yoyMonthComparisons: [],
+      sufficientForYoy: true,
+    }).valid,
+    false,
+  );
+
+  // Reject malformed monthlySeries & yoyMonthComparisons entries
+  const badMonthSeries = validSeasonalAnalysisFixture(14);
+  badMonthSeries.monthlySeries[0] = {...badMonthSeries.monthlySeries[0]!, month: "2025-13"};
+  assert.equal(validateSeasonalAnalysisPayload(badMonthSeries).valid, false);
+
+  const mismatchedMonthSeries = validSeasonalAnalysisFixture(14);
+  mismatchedMonthSeries.monthlySeries[0] = {...mismatchedMonthSeries.monthlySeries[0]!, monthOfYear: 2};
+  assert.equal(validateSeasonalAnalysisPayload(mismatchedMonthSeries).valid, false);
+
+  const negCleanHours = validSeasonalAnalysisFixture(14);
+  negCleanHours.monthlySeries[0] = {...negCleanHours.monthlySeries[0]!, cleanHours: -5};
+  assert.equal(validateSeasonalAnalysisPayload(negCleanHours).valid, false);
+
+  const badYoyRange = validSeasonalAnalysisFixture(14);
+  badYoyRange.yoyMonthComparisons[0] = {...badYoyRange.yoyMonthComparisons[0]!, monthOfYear: 13};
+  assert.equal(validateSeasonalAnalysisPayload(badYoyRange).valid, false);
+
+  const reversedYoy = validSeasonalAnalysisFixture(14);
+  reversedYoy.yoyMonthComparisons[0] = {
+    ...reversedYoy.yoyMonthComparisons[0]!,
+    latestMonth: "2025-01",
+    priorMonth: "2026-01",
+  };
+  assert.equal(validateSeasonalAnalysisPayload(reversedYoy).valid, false);
+
+  // Wired into validateLaneTrendsPayload: optional when undefined, strict when present
+  const baseLaneTrends = {
+    schemaVersion: 1,
+    laneUid: "urn:osh:system:lane:lane-28",
+    laneLabel: "Lane28",
+    days: 30,
+    peerMode: "SITE_MEDIAN",
+    laneSeries: [],
+    sitePeerRibbon: [],
+    faultBarcodeTicks: [],
+    serviceAnnotations: [],
+    indicators: [],
+  };
+  assert.equal(validateLaneTrendsPayload(baseLaneTrends, "Lane28").valid, true);
+  assert.equal(
+    validateLaneTrendsPayload({...baseLaneTrends, seasonalAnalysis: validSeasonalAnalysisFixture(14)}, "Lane28").valid,
+    true,
+  );
+  assert.equal(
+    validateLaneTrendsPayload(
+      {
+        ...baseLaneTrends,
+        seasonalAnalysis: {...validSeasonalAnalysisFixture(14), monthsAvailable: 6, sufficientForYoy: true},
+      },
+      "Lane28",
+    ).valid,
+    false,
+  );
+});
+
+test("validateSeasonalRuleInCatalog checks oscar.builtin.gamma.seasonal-and-yoy DTC and all 6 required parameters", () => {
+  const fullSeasonalRule = {
+    ruleId: SEASONAL_ASSESSMENT_RULE_ID,
+    version: "1.0.0",
+    displayName: "Gamma Seasonal & Year-over-Year Stability",
+    targetDtc: SEASONAL_ASSESSMENT_RULE_DTC,
+    priority: 120,
+    builtIn: true,
+    enabled: true,
+    supportedFamilies: ["*"],
+    parameters: REQUIRED_SEASONAL_RULE_PARAMETERS.map((name) => ({
+      name,
+      type: name === "minMonthsForSeasonal" ? "INTEGER" : "DOUBLE",
+      defaultValue: 1,
+      effectiveValue: 1,
+    })),
+  };
+
+  // Pre-v4.1.3 deployment where rule is absent -> gracefully valid with present=false
+  const absentResult = validateSeasonalRuleInCatalog({generatedAt: "2026-12-04T00:00:00Z", rules: []});
+  assert.equal(absentResult.valid, true);
+  assert.equal(absentResult.present, false);
+  assert.equal(
+    validateSeasonalRuleInCatalog({generatedAt: "2026-12-04T00:00:00Z", rules: []}, {requirePresent: true}).valid,
+    false,
+  );
+
+  // Full v4.1.3+ seasonal rule passes strictly
+  const validResult = validateSeasonalRuleInCatalog({
+    generatedAt: "2026-12-04T00:00:00Z",
+    rules: [fullSeasonalRule],
+  });
+  assert.equal(validResult.valid, true);
+  assert.equal(validResult.present, true);
+  assert.equal(validResult.targetDtc, "DIAG-GAMMA-SEASONAL");
+  assert.deepEqual(validResult.missingParameters, []);
+  assert.equal(validResult.declaredParameters.length, 6);
+
+  // Wrong targetDtc fails
+  const wrongDtc = validateSeasonalRuleInCatalog({
+    generatedAt: "2026-12-04T00:00:00Z",
+    rules: [{...fullSeasonalRule, targetDtc: "DIAG-GAMMA-DRIFT"}],
+  });
+  assert.equal(wrongDtc.valid, false);
+  assert.equal(wrongDtc.present, true);
+
+  // Missing parameter fails and names the missing parameter
+  const missingParam = validateSeasonalRuleInCatalog({
+    generatedAt: "2026-12-04T00:00:00Z",
+    rules: [
+      {
+        ...fullSeasonalRule,
+        parameters: fullSeasonalRule.parameters.filter((p) => p.name !== "yoyFanoAbsoluteFloor"),
+      },
+    ],
+  });
+  assert.equal(missingParam.valid, false);
+  assert.deepEqual(missingParam.missingParameters, ["yoyFanoAbsoluteFloor"]);
+});
+
+test("assessLaneViewIsa101Hmi verifies seasonal-yoy-analysis-card visibility when seasonalAnalysis is present", () => {
+  const passWithSeasonal = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    seasonalAnalysisExpected: true,
+    seasonalCardVisible: true,
+  });
+  assert.equal(passWithSeasonal.passed, true);
+  assert.equal(passWithSeasonal.seasonalCardChecked, true);
+  assert.equal(passWithSeasonal.seasonalCardOk, true);
+  assert.match(passWithSeasonal.summary, /seasonalCard=true/);
+
+  const failMissingSeasonal = assessLaneViewIsa101Hmi({
+    ...nominalLaneViewIsa101Fixture(),
+    seasonalAnalysisExpected: true,
+    seasonalCardVisible: false,
+  });
+  assert.equal(failMissingSeasonal.passed, false);
+  assert.equal(failMissingSeasonal.seasonalCardChecked, true);
+  assert.equal(failMissingSeasonal.seasonalCardOk, false);
+  assert.ok(failMissingSeasonal.failures.some((f) => f.includes("seasonal-yoy-analysis-card")));
 });

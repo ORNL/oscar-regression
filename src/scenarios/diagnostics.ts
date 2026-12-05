@@ -129,6 +129,8 @@ import {
   validateLaneTrendsPayload,
   validateNationalSummaryPayload,
   validateNonLaneDrilldownContract,
+  validateSeasonalAnalysisPayload,
+  validateSeasonalRuleInCatalog,
   validateSubsystemsPayload,
   type DiagnosticsCardUiSample,
   type HealthPageTab,
@@ -327,12 +329,13 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
 
     // 1. Core REST API contracts, backfill status contract, & registered modular advisors
     let hostTrendsPayload: unknown = null;
+    let laneTrendsHasSeasonalAnalysis = false;
     await this.check({
       scenario: "subsystem-diagnostics",
       category: "api-contract",
-      action: "validate v4.1.0 diagnostics REST contracts, historical backfill status, and all 6 modular advisors",
-      target: "/sensorhub/oscar/diagnostics/{subsystems,national-summary,advisors,host/trends,lanes/*/trends}",
-      expected: "all 5 endpoints return HTTP 200, Cache-Control: no-store, schemaVersion: 1, valid backfill status & contracts, and all 6 modular advisors",
+      action: "validate v4.1.0+ diagnostics REST contracts, seasonal/YoY rule & trends contract, historical backfill status, and all 6 modular advisors",
+      target: "/sensorhub/oscar/diagnostics/{subsystems,national-summary,advisors,rules,host/trends,lanes/*/trends}",
+      expected: "all endpoints return HTTP 200, Cache-Control: no-store, schemaVersion: 1, valid backfill status & contracts, all 6 modular advisors, and (when present on v4.1.3+) valid seasonal-and-yoy rule parameters and seasonalAnalysis payload",
     }, async () => {
       const subsCheck = validateSubsystemsPayload(probeJson);
       const subsNoStore = hasNoStoreCacheControl(probeHeaders);
@@ -364,15 +367,37 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
       const nationalCheck = validateNationalSummaryPayload(national.body);
       const advisorsCheck = validateAdvisorsPayload(advisors.body);
       const rulesCheck = validateAssessmentRulesPayload(rules.body);
+      const seasonalRuleCheck = validateSeasonalRuleInCatalog(rules.body);
       const hostCheck = validateHostTrendsPayload(hostTrends.body);
       const laneCheck = validateLaneTrendsPayload(laneTrends.body, resolvedLaneUid);
+
+      const rawSeasonalAnalysis =
+        laneTrends.body && typeof laneTrends.body === "object" && !Array.isArray(laneTrends.body)
+          ? (laneTrends.body as {seasonalAnalysis?: unknown}).seasonalAnalysis
+          : undefined;
+      laneTrendsHasSeasonalAnalysis = rawSeasonalAnalysis !== undefined && rawSeasonalAnalysis !== null;
+      const seasonalCheck = laneTrendsHasSeasonalAnalysis
+        ? validateSeasonalAnalysisPayload(rawSeasonalAnalysis)
+        : null;
+      let seasonalDepthOk = true;
+      let seasonalDepthNote = "";
+      if (seasonalCheck && seasonalCheck.valid && seasonalCheck.monthsAvailable >= 12) {
+        if (seasonalCheck.monthlySeriesLength < 12) {
+          seasonalDepthOk = false;
+          seasonalDepthNote = `monthlySeries=${seasonalCheck.monthlySeriesLength}<12`;
+        } else if (seasonalCheck.yoyMonthComparisonsLength < 1) {
+          seasonalDepthOk = false;
+          seasonalDepthNote = `yoyMonthComparisons=${seasonalCheck.yoyMonthComparisonsLength}<1`;
+        }
+      }
 
       const passed = probeStatus === 200 && subsNoStore && subsCheck.valid &&
         national.status === 200 && national.noStore && nationalCheck.valid &&
         advisors.status === 200 && advisors.noStore && advisorsCheck.valid &&
-        rules.status === 200 && rules.noStore && rulesCheck.valid &&
+        rules.status === 200 && rules.noStore && rulesCheck.valid && seasonalRuleCheck.valid &&
         hostTrends.status === 200 && hostTrends.noStore && hostCheck.valid &&
-        laneTrends.status === 200 && laneTrends.noStore && laneCheck.valid;
+        laneTrends.status === 200 && laneTrends.noStore && laneCheck.valid &&
+        (seasonalCheck ? seasonalCheck.valid && seasonalDepthOk : true);
 
       return {
         passed,
@@ -381,8 +406,10 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
           `national=${national.status}/noStore=${national.noStore}/valid=${nationalCheck.valid}${nationalCheck.reason ? `(${nationalCheck.reason})` : ""}`,
           `advisors=${advisors.status}/noStore=${advisors.noStore}/valid=${advisorsCheck.valid}/ids=[${advisorsCheck.advisorIds.join(",")}]${advisorsCheck.missingRequired.length ? `/missing=[${advisorsCheck.missingRequired.join(",")}]` : ""}`,
           `rules=${rules.status}/noStore=${rules.noStore}/valid=${rulesCheck.valid}/builtIn=${rulesCheck.builtInCount}/plugin=${rulesCheck.pluginCount}${rulesCheck.reason ? `(${rulesCheck.reason})` : ""}`,
+          `seasonalRule=${seasonalRuleCheck.present ? `present/valid=${seasonalRuleCheck.valid}/params=${seasonalRuleCheck.declaredParameters.length}${seasonalRuleCheck.reason ? `(${seasonalRuleCheck.reason})` : ""}` : "absent(pre-4.1.3)"}`,
           `hostTrends=${hostTrends.status}/noStore=${hostTrends.noStore}/valid=${hostCheck.valid}${hostCheck.reason ? `(${hostCheck.reason})` : ""}`,
           `laneTrends(${resolvedLaneUid})=${laneTrends.status}/noStore=${laneTrends.noStore}/valid=${laneCheck.valid}${laneCheck.reason ? `(${laneCheck.reason})` : ""}`,
+          `seasonalAnalysis=${seasonalCheck ? `valid=${seasonalCheck.valid}/months=${seasonalCheck.monthsAvailable}/series=${seasonalCheck.monthlySeriesLength}/yoy=${seasonalCheck.yoyMonthComparisonsLength}/depthOk=${seasonalDepthOk}${seasonalCheck.reason ? `(${seasonalCheck.reason})` : seasonalDepthNote ? `(${seasonalDepthNote})` : ""}` : "absent(pre-4.1.3)"}`,
         ].join("; "),
       };
     });
@@ -1186,13 +1213,34 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
       }
 
       if (!requireIsa101Hmi) {
+        let seasonalCardVisible = !laneTrendsHasSeasonalAnalysis;
+        if (sectionVisible && laneTrendsHasSeasonalAnalysis) {
+          const toggleBtn = page.getByTestId("lane-long-term-health-toggle");
+          if (await toggleBtn.isVisible().catch(() => false)) {
+            const expandedAttr = await toggleBtn.getAttribute("aria-expanded").catch(() => null);
+            if (expandedAttr === "false") {
+              await toggleBtn.click();
+              await poll(
+                () => toggleBtn.getAttribute("aria-expanded").catch(() => null),
+                (val) => val === "true",
+                {timeoutMs: 5_000, intervalMs: 100, description: "lane-long-term-health-toggle aria-expanded=true"},
+              ).catch(() => null);
+            }
+          }
+          seasonalCardVisible = await page.getByTestId("seasonal-yoy-analysis-card")
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+        }
         const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
         const zeroPageErrors = afterPageErrors === beforePageErrors;
-        const passed = sectionVisible && zeroPageErrors;
+        const passed = sectionVisible && seasonalCardVisible && zeroPageErrors;
         const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-lane-view");
         return {
           passed,
-          observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; newPageErrors=${afterPageErrors - beforePageErrors}`,
+          observed: `url=${page.url()}; laneLongTermHealthSection=${sectionVisible}; ` +
+            `seasonalCard=${laneTrendsHasSeasonalAnalysis ? String(seasonalCardVisible) : "n/a"}; ` +
+            `newPageErrors=${afterPageErrors - beforePageErrors}`,
           evidence,
         };
       }
@@ -1293,10 +1341,17 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
       }
 
       let diurnal: LaneViewDiurnalProfileObservation = {present: false};
+      let seasonalCardVisible = false;
       if (sectionVisible && expandedAfterToggle === true) {
         await page.getByTestId("lane-trends-range-selector")
           .waitFor({state: "visible", timeout: 4_000})
           .catch(() => undefined);
+        if (laneTrendsHasSeasonalAnalysis) {
+          seasonalCardVisible = await page.getByTestId("seasonal-yoy-analysis-card")
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+        }
         const diurnalEl = page.getByTestId("lane-diurnal-heatmap");
         const diurnalPresent = await diurnalEl.waitFor({state: "visible", timeout: 4_000})
           .then(() => true)
@@ -1416,6 +1471,8 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         expandedAfterToggle,
         nominalSummaryVisible,
         diurnal,
+        seasonalAnalysisExpected: laneTrendsHasSeasonalAnalysis,
+        seasonalCardVisible,
         newPageErrors: afterPageErrors - beforePageErrors,
       });
       const evidence = assessment.passed

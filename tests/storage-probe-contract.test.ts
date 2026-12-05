@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import test from "node:test";
@@ -1500,5 +1500,130 @@ test("snapshot metadata-stats single-pass walk matches exact 3-pass find counts 
     assert.equal(emptyActual, "0|0|0|0|0|0|0|0|0");
   } finally {
     rmSync(tempRoot, {recursive: true, force: true});
+  }
+});
+
+test("backup-check accelerates single-pass listing and combined extraction with pigz -dc and falls back cleanly to gzip -dc", () => {
+  const block = probe.slice(probe.indexOf("  backup-check)"), probe.indexOf("  restore-drill)"));
+  assert.ok(block.length > 0, "missing backup-check case");
+
+  // Contract checks for single-pass listing + combined selective extraction
+  assert.match(
+    block,
+    /if command -v mkfifo >\/dev\/null 2>&1 && \(command -v pigz >\/dev\/null 2>&1 \|\| command -v gzip >\/dev\/null 2>&1\) && command -v tee >\/dev\/null 2>&1; then/,
+    "single-pass listing must check (pigz || gzip) alongside mkfifo and tee",
+  );
+  assert.ok(block.includes('if pigz -dc "$root/oscar-state.tar.gz"; then'));
+  assert.ok(block.includes('if gzip -dc "$root/oscar-state.tar.gz"; then'));
+  assert.ok(
+    block.includes(
+      'tar -I "pigz -dc" -C "$combined_extract_dir" --no-same-owner -xf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"',
+    ),
+    "combined selective extraction must prefer tar -I \"pigz -dc\" when pigz is available",
+  );
+  assert.ok(
+    block.includes(
+      'tar -C "$combined_extract_dir" --no-same-owner -xzf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"',
+    ),
+    "combined selective extraction must retain tar -xzf fallback when pigz is unavailable",
+  );
+
+  // Extract the exact listing and combined-extraction snippets from backup-check
+  const listStart = block.indexOf("    state_listing=$backup_work/state-listing.txt");
+  const listEnd = block.indexOf("    member_count=", listStart);
+  assert.ok(listStart >= 0 && listEnd > listStart, "missing single-pass listing snippet");
+  const listSnippet = block.slice(listStart, listEnd);
+
+  const extractStart = block.indexOf("    if [[ -s $combined_raw_list ]]; then");
+  const extractEnd = block.indexOf("    journal_extract_dir=$combined_extract_dir", extractStart);
+  assert.ok(extractStart >= 0 && extractEnd > extractStart, "missing combined extraction snippet");
+  const extractSnippet = block.slice(extractStart, extractEnd);
+
+  const work = mkdtempSync(resolve(tmpdir(), "oscar-backup-pigz-"));
+  try {
+    const srcDir = resolve(work, "src");
+    mkdirSync(resolve(srcDir, "files/videos/retained-media/v1"), {recursive: true});
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/manifest.json"), "{\"ok\":true}\n");
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/frame-01.jpg"), "JPEGDATA");
+
+    const rootDir = resolve(work, "backup-root");
+    mkdirSync(rootDir, {recursive: true});
+    const archivePath = resolve(rootDir, "oscar-state.tar.gz");
+    execFileSync("tar", ["-C", srcDir, "-czf", archivePath, "."]);
+
+    const resolveTool = (tool: string): string =>
+      execFileSync("bash", ["-c", `command -v ${tool}`], {encoding: "utf8"}).trim();
+
+    // Build a restricted PATH with NO pigz for the gzip fallback path
+    const fallbackBin = resolve(work, "bin-no-pigz");
+    mkdirSync(fallbackBin, {recursive: true});
+    for (const tool of ["bash", "sh", "tar", "gzip", "mkfifo", "tee", "cut", "cat", "rm", "mkdir"]) {
+      symlinkSync(resolveTool(tool), resolve(fallbackBin, tool));
+    }
+
+    // Build a PATH with a tracked pigz shim that delegates to gzip -dc (portable across CI images)
+    const pigzBin = resolve(work, "bin-with-pigz");
+    mkdirSync(pigzBin, {recursive: true});
+    for (const tool of ["bash", "sh", "tar", "gzip", "mkfifo", "tee", "cut", "cat", "rm", "mkdir"]) {
+      symlinkSync(resolveTool(tool), resolve(pigzBin, tool));
+    }
+    const pigzLog = resolve(work, "pigz-calls.log");
+    const pigzShim = resolve(pigzBin, "pigz");
+    writeFileSync(
+      pigzShim,
+      `#!/usr/bin/env bash\nprintf 'pigz %s\\n' "$*" >> "${pigzLog}"\nexec "${resolveTool("gzip")}" "$@"\n`,
+    );
+    chmodSync(pigzShim, 0o755);
+
+    const runPathVariant = (label: string, pathEnv: string) => {
+      const backupWork = resolve(work, `work-${label}`);
+      const combinedExtractDir = resolve(backupWork, "state-combined-extracted");
+      mkdirSync(combinedExtractDir, {recursive: true});
+      const combinedRawList = resolve(backupWork, "combined-extract-raw.txt");
+      writeFileSync(combinedRawList, "./files/videos/retained-media/v1/manifest.json\n");
+
+      const script = [
+        "set -euo pipefail",
+        'fail() { echo "FAIL: $*" >&2; exit 1; }',
+        `root=${JSON.stringify(rootDir)}`,
+        `backup_work=${JSON.stringify(backupWork)}`,
+        `combined_extract_dir=${JSON.stringify(combinedExtractDir)}`,
+        `combined_raw_list=${JSON.stringify(combinedRawList)}`,
+        listSnippet,
+        extractSnippet,
+      ].join("\n");
+
+      execFileSync("bash", ["-c", script], {
+        env: {PATH: pathEnv},
+        encoding: "utf8",
+      });
+      return {
+        listing: readFileSync(resolve(backupWork, "state-listing.txt"), "utf8"),
+        types: readFileSync(resolve(backupWork, "state-types.txt"), "utf8"),
+        extracted: readFileSync(
+          resolve(combinedExtractDir, "files/videos/retained-media/v1/manifest.json"),
+          "utf8",
+        ),
+      };
+    };
+
+    const pigzOut = runPathVariant("pigz", pigzBin);
+    const gzipOut = runPathVariant("gzip", fallbackBin);
+
+    assert.equal(pigzOut.listing, gzipOut.listing);
+    assert.equal(pigzOut.types, gzipOut.types);
+    assert.equal(pigzOut.extracted, "{\"ok\":true}\n");
+    assert.equal(gzipOut.extracted, "{\"ok\":true}\n");
+
+    const pigzCalls = readFileSync(pigzLog, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(
+      pigzCalls.length,
+      2,
+      `expected pigz shim to handle both single-pass listing and combined extraction, got: ${pigzCalls.join(" | ")}`,
+    );
+    assert.ok(pigzCalls[0]!.includes("-dc"), `expected -dc in listing call: ${pigzCalls[0]}`);
+    assert.ok(pigzCalls[1]!.includes("-dc"), `expected -dc in extraction call: ${pigzCalls[1]}`);
+  } finally {
+    rmSync(work, {recursive: true, force: true});
   }
 });
