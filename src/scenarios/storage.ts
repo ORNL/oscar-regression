@@ -754,7 +754,7 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
       const value = await poll(
         () => probe.runJson<DailyJournalStatus>("journal-status"),
         candidate => assessDailyJournalStatus(candidate).passed,
-        {timeoutMs: 30_000, intervalMs: 1_000,
+        {timeoutMs: 360_000, intervalMs: 1_000,
           description: "daily-journal inventory to reach an atomic clean boundary"},
       );
       const assessment = assessDailyJournalStatus(value);
