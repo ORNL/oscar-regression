@@ -52,11 +52,66 @@ export const ADVERSARIAL_STARTS_WITH_QUERY = "OOLU" as const;
 export const ADVERSARIAL_CONTAINS_QUERY = "OLU0" as const;
 export const ADVERSARIAL_SEARCH_LIMIT = 200 as const;
 
-export type AdversarialVehicleSearchMode = "startsWith" | "contains" | "isNotEmpty";
+export type AdversarialVehicleSearchMode = "startsWith" | "contains" | "equals" | "isNotEmpty";
 
 export function normalizeVehicleIdForOracle(raw: unknown): string {
   if (typeof raw !== "string") return "";
   return raw.toUpperCase().replaceAll(/[^A-Z0-9]/g, "");
+}
+
+/**
+ * Collects every normalized vehicle ID associated with a VehicleIncidentAggregator pass:
+ *   1. Top-level `pass.normalizedVehicleId` / `pass.vehicleId`
+ *   2. Associated camera OCR read `pass.ocr?.normalizedValue` / `pass.ocr?.value`
+ *   3. Any historical adjudication entry `pass.adjudications[]?.vehicleId`
+ */
+export function extractNormalizedPassVehicleIds(pass: JsonRecord): string[] {
+  const candidates: string[] = [];
+  const pushNormalized = (raw: unknown): void => {
+    const norm = normalizeVehicleIdForOracle(raw);
+    if (norm.length > 0 && !candidates.includes(norm)) {
+      candidates.push(norm);
+    }
+  };
+
+  pushNormalized(pass.normalizedVehicleId);
+  pushNormalized(pass.vehicleId);
+
+  if (isRecord(pass.ocr)) {
+    pushNormalized(pass.ocr.normalizedValue);
+    pushNormalized(pass.ocr.value);
+  }
+
+  if (Array.isArray(pass.adjudications)) {
+    for (const adj of pass.adjudications) {
+      if (isRecord(adj)) {
+        pushNormalized(adj.vehicleId);
+      }
+    }
+  }
+
+  return candidates;
+}
+
+export function passMatchesVehicleSearchQuery(
+  pass: JsonRecord,
+  normalizedQuery: string,
+  matchMode: AdversarialVehicleSearchMode,
+): boolean {
+  const candidates = extractNormalizedPassVehicleIds(pass);
+  if (matchMode === "isNotEmpty") {
+    return candidates.length > 0;
+  }
+  if (normalizedQuery.length === 0) {
+    return false;
+  }
+  if (matchMode === "startsWith") {
+    return candidates.some((id) => id.startsWith(normalizedQuery));
+  }
+  if (matchMode === "equals") {
+    return candidates.some((id) => id === normalizedQuery);
+  }
+  return candidates.some((id) => id.includes(normalizedQuery));
 }
 
 export interface AdversarialVehicleSearchAssessment {
@@ -152,21 +207,12 @@ export function assessAdversarialVehicleSearchResponse(
           if (falsePositiveSamples.length < 5) falsePositiveSamples.push("<non-object>");
           continue;
         }
-        const normId =
-          normalizeVehicleIdForOracle(pass.normalizedVehicleId) ||
-          normalizeVehicleIdForOracle(pass.vehicleId);
-        let matched = false;
-        if (options.matchMode === "isNotEmpty") {
-          matched = normId.length > 0;
-        } else if (options.matchMode === "startsWith") {
-          matched = normalizedQuery.length > 0 && normId.startsWith(normalizedQuery);
-        } else {
-          matched = normalizedQuery.length > 0 && normId.includes(normalizedQuery);
-        }
+        const matched = passMatchesVehicleSearchQuery(pass, normalizedQuery, options.matchMode);
         if (!matched) {
           falsePositiveCount++;
           if (falsePositiveSamples.length < 5) {
-            falsePositiveSamples.push(normId || "<empty>");
+            const candidateIds = extractNormalizedPassVehicleIds(pass);
+            falsePositiveSamples.push(candidateIds[0] || "<empty>");
           }
         }
       }
@@ -1155,6 +1201,40 @@ function normalizedHostPort(parsed: URL): string {
         : "";
   const port = parsed.port || defaultPort;
   return `${parsed.hostname.toLowerCase()}:${port}`;
+}
+
+export const MAP_BEARING_VIEWER_ROUTES: ReadonlySet<string> = new Set([
+  "/",
+  "/map",
+  "/dashboards",
+  "/quick-view",
+]);
+
+/**
+ * Returns true when a Viewer path or URL corresponds to a route that embeds
+ * `<MapComponent />` (Dashboard QuickView `/`, `/map`, `/dashboards`, `/quick-view`).
+ * All other routes MUST make zero basemap tile requests regardless of PMTiles state.
+ */
+export function isMapBearingViewerRoute(rawPathOrUrl: string): boolean {
+  const trimmed = rawPathOrUrl.trim();
+  if (!trimmed) return false;
+  let pathname = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      pathname = new URL(trimmed).pathname;
+    } catch {
+      return false;
+    }
+  } else {
+    const qIdx = trimmed.indexOf("?");
+    const hIdx = trimmed.indexOf("#");
+    const cut = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
+    pathname = cut >= 0 ? trimmed.slice(0, cut) : trimmed;
+  }
+  const normalized = pathname.length > 1 && pathname.endsWith("/")
+    ? pathname.replace(/\/+$/, "")
+    : pathname;
+  return MAP_BEARING_VIEWER_ROUTES.has(normalized);
 }
 
 export function classifyBrowserRequestOrigin(
