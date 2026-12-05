@@ -4620,24 +4620,54 @@ EOF
     backup_reference="oscar-backup:$backup/oscar-state.tar.gz#sha256=$oscar_state_sha"
     state_listing=$backup_work/state-listing.txt
     state_types=$backup_work/state-types.txt
+    combined_extract_dir=$backup_work/state-combined-extracted
+    mkdir -p "$combined_extract_dir"
+    single_pass_patterns=$backup_work/single-pass-extract-patterns.txt
+    : >"$single_pass_patterns"
+    if ((journal_confirmed_count > 0)); then
+      printf 'files/.dailyfile-journal/segments\n' >>"$single_pass_patterns"
+    fi
+    if [[ -s $expected_inventory ]]; then
+      awk -F'|' 'NF >= 2 && $2 != "" { print $2 }' "$expected_inventory" | LC_ALL=C sort -u >>"$single_pass_patterns"
+    fi
+    extract_rc_file=$backup_work/state-extract.rc
+    extract_pid=''
     if command -v mkfifo >/dev/null 2>&1 && (command -v pigz >/dev/null 2>&1 || command -v gzip >/dev/null 2>&1) && command -v tee >/dev/null 2>&1; then
       # Single decompression pass (preferring pigz -dc when available, falling back to gzip -dc)
-      # captures both canonical member names and leading type flags so journal and retained-media
-      # checks never re-decompress oscar-state.tar.gz for tar -tvzf.
+      # captures canonical member names, leading type flags, AND selective daily-journal +
+      # expected retained-media extraction concurrently so backup-check never re-decompresses
+      # a multi-tens-of-GiB oscar-state.tar.gz a second time.
       state_fifo=$backup_work/state-tar.fifo
+      extract_fifo=$backup_work/state-extract.fifo
       gz_rc_file=$backup_work/state-gz.rc
       t_rc_file=$backup_work/state-t.rc
       tv_rc_file=$backup_work/state-tv.rc
       mkfifo "$state_fifo"
       (
-        if tar -tvf "$state_fifo"; then
+        exec 3<"$state_fifo"
+        if tar -tvf - <&3; then
           echo 0 >"$tv_rc_file"
         else
           echo "$?" >"$tv_rc_file"
-          cat "$state_fifo" >/dev/null 2>&1 || true
+          cat <&3 >/dev/null 2>&1 || true
         fi
       ) | cut -c1 >"$state_types" &
       tv_pid=$!
+      tee_targets=("$state_fifo")
+      if [[ -s $single_pass_patterns ]]; then
+        mkfifo "$extract_fifo"
+        tee_targets+=("$extract_fifo")
+        (
+          exec 3<"$extract_fifo"
+          if tar -C "$combined_extract_dir" --no-same-owner --no-anchored -xf - --files-from="$single_pass_patterns" <&3 2>/dev/null; then
+            echo 0 >"$extract_rc_file"
+          else
+            echo "$?" >"$extract_rc_file"
+            cat <&3 >/dev/null 2>&1 || true
+          fi
+        ) &
+        extract_pid=$!
+      fi
       (
         if command -v pigz >/dev/null 2>&1; then
           if pigz -dc "$root/oscar-state.tar.gz"; then
@@ -4652,7 +4682,7 @@ EOF
             echo "$?" >"$gz_rc_file"
           fi
         fi
-      ) | tee "$state_fifo" | (
+      ) | tee "${tee_targets[@]}" | (
         if tar -tf - >"$state_listing"; then
           echo 0 >"$t_rc_file"
         else
@@ -4661,23 +4691,31 @@ EOF
         fi
       )
       wait "$tv_pid" || true
+      if [[ -n $extract_pid ]]; then
+        wait "$extract_pid" || true
+        rm -f -- "$extract_fifo"
+      fi
       rm -f -- "$state_fifo"
-      [[ $(cat "$gz_rc_file" 2>/dev/null) == 0 && $(cat "$t_rc_file" 2>/dev/null) == 0 && $(cat "$tv_rc_file" 2>/dev/null) == 0 ]] ||
+      [[ $(cat "$gz_rc_file" 2>/dev/null) == 0 && $(cat "$t_rc_file" 2>/dev/null) == 0 && $(cat "$tv_rc_file" 2>/dev/null) == 0 ]] || {
+        rm -rf -- "$combined_extract_dir"
         fail 'Single-pass OSCAR state backup listing failed.'
+      }
     else
       tar -tzf "$root/oscar-state.tar.gz" >"$state_listing"
       state_types=''
     fi
     member_count=$(wc -l <"$state_listing" | tr -d '[:space:]')
-    [[ $member_count =~ ^[0-9]+$ && $member_count -le 5000000 ]] ||
+    [[ $member_count =~ ^[0-9]+$ && $member_count -le 5000000 ]] || {
+      rm -rf -- "$combined_extract_dir"
       fail 'OSCAR state backup member inventory exceeds its 5,000,000-entry safety bound.'
+    }
     if grep -Eq '(^/|(^|/)[.][.](/|$))' "$state_listing"; then
+      rm -rf -- "$combined_extract_dir"
       fail 'OSCAR state backup contains an absolute or traversal member.'
     fi
-    # Prepare one combined extraction list (daily-journal segments + exact expected retained-media members)
-    # so oscar-state.tar.gz is extracted in ONE decompression pass instead of separate journal & retained passes.
-    combined_extract_dir=$backup_work/state-combined-extracted
-    mkdir -p "$combined_extract_dir"
+    # Prepare one combined extraction list (daily-journal segments + exact expected retained-media members);
+    # reuse the already-extracted single-pass tree when complete and symlink-free, otherwise fall back
+    # to one targeted extraction pass.
     combined_raw_list=$backup_work/combined-extract-raw.txt
     : >"$combined_raw_list"
     journal_tar_prefix=''
@@ -4695,11 +4733,15 @@ EOF
             $2 == p || index($2, p "/") == 1 {
               if ($1 != "-" && $1 != "d") exit 1
             }
-          ' || fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+          ' || {
+            rm -rf -- "$combined_extract_dir"
+            fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+          }
         else
           journal_verbose=$backup_work/journal-segments-verbose.txt
           tar -tvzf "$root/oscar-state.tar.gz" -- "$journal_tar_prefix" >"$journal_verbose"
           if grep -qv '^[-d]' "$journal_verbose"; then
+            rm -rf -- "$combined_extract_dir"
             fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
           fi
         fi
@@ -4714,7 +4756,26 @@ EOF
         if (normalized in want) print $0
       }
     ' "$expected_inventory" "$state_listing" >>"$combined_raw_list"
-    if [[ -s $combined_raw_list ]]; then
+    single_pass_extracted=false
+    if [[ -n $extract_pid && $(cat "$extract_rc_file" 2>/dev/null) == 0 ]]; then
+      if [[ -z $(find "$combined_extract_dir" -type l -print -quit 2>/dev/null) ]]; then
+        single_pass_complete=true
+        while IFS= read -r raw_member; do
+          [[ -n $raw_member ]] || continue
+          norm_member=${raw_member#./}
+          if [[ ! -e "$combined_extract_dir/$norm_member" ]]; then
+            single_pass_complete=false
+            break
+          fi
+        done <"$combined_raw_list"
+        if $single_pass_complete; then
+          single_pass_extracted=true
+        fi
+      fi
+    fi
+    if [[ -s $combined_raw_list ]] && ! $single_pass_extracted; then
+      rm -rf -- "$combined_extract_dir"
+      mkdir -p "$combined_extract_dir"
       if command -v pigz >/dev/null 2>&1; then
         tar -I "pigz -dc" -C "$combined_extract_dir" --no-same-owner -xf "$root/oscar-state.tar.gz" --files-from="$combined_raw_list"
       else
