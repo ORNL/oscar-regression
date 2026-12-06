@@ -1,6 +1,9 @@
 import {existsSync, mkdirSync, readFileSync, statSync} from "node:fs";
 import {isAbsolute, posix, resolve} from "node:path";
-import {parseExpectedOnlineLanes} from "./hardening-oracles.js";
+import {
+  parseExpectedOnlineLanes,
+  resolveConcurrencySearchBudgetMs,
+} from "./hardening-oracles.js";
 import {assertCanonicalOperationalViewOracle, loadLaneConfigOracle} from "./lane-config.js";
 import {publicObservationId} from "./public-observation-id.js";
 import type {BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
@@ -398,6 +401,11 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   if (legacyEventId) publicObservationId(legacyEventId, "STORAGE_LEGACY_EVENT_ID");
 
   const expectedOnlineLanes = parseExpectedOnlineLanes(process.env.EXPECTED_ONLINE_LANES);
+  const concurrencySearchMaxMs = integer(
+    "CONCURRENCY_SEARCH_MAX_MS",
+    resolveConcurrencySearchBudgetMs({expectedOnlineLanes}),
+    1_000,
+  );
   const tenYearScaleWorkflow = capabilityMode("TEN_YEAR_SCALE_WORKFLOW", "auto");
   const tenYearVehicleSearchMaxMs = integer("TEN_YEAR_VEHICLE_SEARCH_MAX_MS", 25_000, 1_000);
   const tenYearReportPollTimeoutMs = integer("TEN_YEAR_REPORT_POLL_TIMEOUT_MS", 320_000, 10_000);
@@ -500,6 +508,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     ),
     tenYearScaleWorkflow,
     tenYearVehicleSearchMaxMs,
+    concurrencySearchMaxMs,
     tenYearReportPollTimeoutMs,
     tenYearExpectUffMin,
     tenYearOfflineLaneName,

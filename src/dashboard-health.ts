@@ -169,6 +169,137 @@ export function expectedDashboardConnectionIds(
   ]);
 }
 
+/** Extract the lane label from a `lane-health-<lane>-rpm` or `lane-health-<lane>-camera` test ID. */
+export function laneNameFromDashboardConnectionTestId(testId: string): string {
+  return testId.replace(/^lane-health-/, "").replace(/-(?:rpm|camera)$/, "");
+}
+
+/**
+ * Scope Dashboard connection snapshots to `expectedOnlineLanes` when configured,
+ * returning all snapshots unchanged on unscoped hosts.
+ */
+export function filterDashboardSnapshotsByLanes<T extends {testId: string}>(
+  snapshots: readonly T[],
+  expectedOnlineLanes: readonly string[],
+): T[] {
+  if (expectedOnlineLanes.length === 0) return [...snapshots];
+  const scopedSet = new Set(expectedOnlineLanes);
+  return snapshots.filter((item) => scopedSet.has(laneNameFromDashboardConnectionTestId(item.testId)));
+}
+
+export interface DashboardConnectionPlan {
+  laneNames: string[];
+  expectedIds: string[];
+  expectedCameraCount: number;
+  expectedTotalCount: number;
+  perLaneCameraCounts: Record<string, number>;
+}
+
+/**
+ * Resolve the exact expected Dashboard connection indicators and camera counts for
+ * both full-site runs and `EXPECTED_ONLINE_LANES`-scoped runs (such as Windows 11 +
+ * WSL 2 deployments where a multi-camera lane like Lane03 makes total cameras > total
+ * lanes while active lanes like Lane45..Lane50 each have 1 configured camera).
+ */
+export function resolveExpectedDashboardConnections(options: {
+  allLaneNames: readonly string[];
+  expectedLaneCount: number;
+  expectedCameraCount: number;
+  expectedOnlineLanes: readonly string[];
+  laneConfigLanes?: ReadonlyArray<{name: string; cameraCount?: number}>;
+  renderedCameraCountsByLane?: ReadonlyMap<string, number>;
+}): DashboardConnectionPlan {
+  const csvCameraCountByLane = new Map<string, number>();
+  for (const lane of options.laneConfigLanes ?? []) {
+    if (typeof lane.cameraCount === "number" && Number.isInteger(lane.cameraCount) && lane.cameraCount >= 0) {
+      csvCameraCountByLane.set(lane.name, lane.cameraCount);
+    }
+  }
+
+  const resolveCameraCount = (laneName: string): number => {
+    const csvCount = csvCameraCountByLane.get(laneName);
+    if (csvCount !== undefined) return csvCount;
+    const renderedCount = options.renderedCameraCountsByLane?.get(laneName);
+    if (renderedCount !== undefined && Number.isInteger(renderedCount) && renderedCount >= 0) {
+      return renderedCount;
+    }
+    if (options.expectedCameraCount === 0) return 0;
+    if (options.expectedLaneCount > 0 && options.expectedCameraCount >= options.expectedLaneCount) {
+      return 1;
+    }
+    return 0;
+  };
+
+  if (options.expectedOnlineLanes.length === 0) {
+    const laneNames = [...options.allLaneNames];
+    const requireOneCamPerLane = options.expectedCameraCount === options.expectedLaneCount;
+    const perLaneCameraCounts: Record<string, number> = {};
+    for (const laneName of laneNames) {
+      perLaneCameraCounts[laneName] = resolveCameraCount(laneName);
+    }
+    return {
+      laneNames,
+      expectedIds: expectedDashboardConnectionIds(laneNames, requireOneCamPerLane),
+      expectedCameraCount: options.expectedCameraCount,
+      expectedTotalCount: options.expectedLaneCount + options.expectedCameraCount,
+      perLaneCameraCounts,
+    };
+  }
+
+  const laneNames = [...options.expectedOnlineLanes];
+  const perLaneCameraCounts: Record<string, number> = {};
+  let expectedCameraCount = 0;
+  for (const laneName of laneNames) {
+    const camCount = resolveCameraCount(laneName);
+    perLaneCameraCounts[laneName] = camCount;
+    expectedCameraCount += camCount;
+  }
+
+  const hasMultiCameraScopedLane = laneNames.some((laneName) => (perLaneCameraCounts[laneName] ?? 0) > 1);
+  const expectedIds = hasMultiCameraScopedLane
+    ? expectedDashboardConnectionIds(laneNames, false)
+    : laneNames.flatMap((laneName) => [
+      `lane-health-${laneName}-rpm`,
+      ...((perLaneCameraCounts[laneName] ?? 0) === 1 ? [`lane-health-${laneName}-camera`] : []),
+    ]);
+
+  return {
+    laneNames,
+    expectedIds,
+    expectedCameraCount,
+    expectedTotalCount: laneNames.length + expectedCameraCount,
+    perLaneCameraCounts,
+  };
+}
+
+/**
+ * Pick the active lane used for browser-only Dashboard offline/unknown fixture probes.
+ * On unscoped hosts this is always `testLaneLabel`; when `expectedOnlineLanes` is set
+ * it selects from `expectedOnlineLanes` (preferring `testLaneLabel` when present with a camera).
+ */
+export function selectDashboardFixtureLane(options: {
+  testLaneLabel: string;
+  expectedOnlineLanes: readonly string[];
+  perLaneCameraCounts?: Readonly<Record<string, number>>;
+}): string {
+  if (options.expectedOnlineLanes.length === 0) {
+    return options.testLaneLabel;
+  }
+  const hasCamera = (lane: string): boolean => {
+    const count = options.perLaneCameraCounts?.[lane];
+    return count === undefined || count > 0;
+  };
+  if (options.expectedOnlineLanes.includes(options.testLaneLabel) && hasCamera(options.testLaneLabel)) {
+    return options.testLaneLabel;
+  }
+  const withCamera = options.expectedOnlineLanes.find((lane) => hasCamera(lane));
+  if (withCamera) return withCamera;
+  if (options.expectedOnlineLanes.includes(options.testLaneLabel)) {
+    return options.testLaneLabel;
+  }
+  return options.expectedOnlineLanes[0] ?? options.testLaneLabel;
+}
+
 /**
  * Require every expected chip, and only those chips, to resolve to an
  * accessible Online state. The scenario applies this oracle inside a bounded

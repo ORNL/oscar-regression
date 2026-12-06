@@ -222,6 +222,10 @@ import {
   runTenYearScaleScenario,
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
+import {
+  selectCandidateOccupancyDatastreamIds,
+  type OccupancyDatastreamItem,
+} from "../hardening-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -2081,42 +2085,58 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
       scenario: "adjudication",
       category: "adjudication",
       action: "adjudicate and re-adjudicate an old unadjudicated alarm",
-      target: "oldest unadjudicated alarm",
+      target: this.config.expectedOnlineLanes.length > 0
+        ? `oldest unadjudicated alarm (${this.config.expectedOnlineLanes.join(",")})`
+        : "oldest unadjudicated alarm",
       expected: "oldest unadjudicated alarm (including cold Parquet history) adjudicates (Code 6 -> removed from unadjudicated filter) and re-adjudicates (Code 3 -> both log entries persist and code:3 replaces code:6)",
     }, async () => {
-      const dsRes = await page.context().request.get(
-        this.viewerUrl("/sensorhub/api/datastreams?limit=1000"),
-        {headers: {Accept: "application/json"}},
-      );
-      const occupancyStreamIds: string[] = [];
-      try {
-        if (dsRes.ok()) {
-          const configuredUids = this.config.laneConfigOracle?.lanes?.length
-            ? new Set(this.config.laneConfigOracle.lanes.map((l) => l.uniqueId.trim().toLowerCase()))
-            : null;
+      const allDatastreams: OccupancyDatastreamItem[] = [];
+      const seenDsPaths = new Set<string>();
+      let nextDsPath: string | null = "/sensorhub/api/datastreams?limit=1000";
+      for (let pageIdx = 0; pageIdx < 10 && nextDsPath; pageIdx++) {
+        if (seenDsPaths.has(nextDsPath)) break;
+        seenDsPaths.add(nextDsPath);
+        const dsRes = await page.context().request.get(
+          this.viewerUrl(nextDsPath),
+          {headers: {Accept: "application/json"}},
+        );
+        try {
+          if (!dsRes.ok()) break;
           const dsJson = await dsRes.json() as {
-            items?: Array<{
-              id?: unknown;
-              outputName?: unknown;
-              "system@link"?: {uid?: unknown};
-              system?: {uid?: unknown};
-            }>;
+            items?: OccupancyDatastreamItem[];
+            links?: Array<{rel?: unknown; href?: unknown}>;
           };
-          for (const item of dsJson.items ?? []) {
-            if (String(item.outputName ?? "").trim() !== "occupancy" || !item.id) continue;
-            if (configuredUids && configuredUids.size > 0) {
-              const sysUid = String(item["system@link"]?.uid ?? item.system?.uid ?? "").trim().toLowerCase();
-              const tail = sysUid.split(":").pop() ?? "";
-              if (!tail || !configuredUids.has(tail)) continue;
+          allDatastreams.push(...(dsJson.items ?? []));
+          const nextLink = Array.isArray(dsJson.links)
+            ? dsJson.links.find((l) => l?.rel === "next" && typeof l.href === "string")
+            : undefined;
+          if (typeof nextLink?.href === "string" && nextLink.href.length > 0) {
+            try {
+              const parsedNext = new URL(nextLink.href, this.viewerUrl("/"));
+              nextDsPath = parsedNext.pathname.startsWith("/sensorhub/api/")
+                ? `${parsedNext.pathname}${parsedNext.search}`
+                : null;
+            } catch {
+              nextDsPath = null;
             }
-            occupancyStreamIds.push(String(item.id).trim());
+          } else {
+            nextDsPath = null;
           }
+        } finally {
+          await dsRes.dispose();
         }
-      } finally {
-        await dsRes.dispose();
       }
+      const occupancyStreamIds = selectCandidateOccupancyDatastreamIds(allDatastreams, {
+        expectedOnlineLanes: this.config.expectedOnlineLanes,
+        ...(this.config.laneConfigOracle?.lanes ? {laneConfigLanes: this.config.laneConfigOracle.lanes} : {}),
+      });
       if (occupancyStreamIds.length === 0) {
-        return {passed: false, observed: "no occupancy datastreams found"};
+        return {
+          passed: false,
+          observed: this.config.expectedOnlineLanes.length > 0
+            ? `no occupancy datastreams found for EXPECTED_ONLINE_LANES (${this.config.expectedOnlineLanes.join(",")})`
+            : "no occupancy datastreams found",
+        };
       }
 
       const findOldestUnadjudicated = async (): Promise<{

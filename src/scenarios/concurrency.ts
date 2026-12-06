@@ -7,6 +7,7 @@ import {
   assessAdversarialVehicleSearchResponse,
   assessConcurrencyStressRun,
   CONCURRENCY_STRESS_MIN_DURATION_MS,
+  resolveConcurrencySearchBudgetMs,
   type ConcurrencyWorkerMetrics,
 } from "../hardening-oracles.js";
 import {OPERATOR_ASSESSMENT_ENDPOINTS} from "../operator-assessment.js";
@@ -96,6 +97,12 @@ export async function concurrencyStress(this: ScenarioRunnerHost): Promise<void>
     this.browser.oscarPage(),
   ]);
   const v420Enabled = isV420Release(this.config.storageExpectedRelease);
+  const searchBudgetMs = resolveConcurrencySearchBudgetMs({
+    expectedOnlineLanes: this.config.expectedOnlineLanes,
+    ...(this.config.concurrencySearchMaxMs !== undefined
+      ? {concurrencySearchMaxMs: this.config.concurrencySearchMaxMs}
+      : {}),
+  });
   const viewerId = `reg-conc-hls-${randomUUID().slice(0, 12)}`;
   let observedM3u8Url = "";
 
@@ -228,6 +235,7 @@ export async function concurrencyStress(this: ScenarioRunnerHost): Promise<void>
                   matchMode: probe.mode,
                   expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
                   durationMs: dur,
+                  maxMs: searchBudgetMs,
                   requireNonEmpty: false,
                 });
                 if (!assessment.passed && t2.workerErrors.length < 5) {
@@ -386,6 +394,7 @@ export async function concurrencyStress(this: ScenarioRunnerHost): Promise<void>
         workers: [t1.metrics, t2.metrics, t3.metrics, t4.metrics],
         hlsLeaseVerified,
         hlsLeaseClosedCleanly,
+        p95Budgets: {eventLogAndVehicleSearchMs: searchBudgetMs},
       });
       return {
         passed: assessment.passed,

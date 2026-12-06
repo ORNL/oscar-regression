@@ -229,6 +229,7 @@ import {
   runTenYearScaleScenario,
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
+import {selectMultiCameraLaneCandidate} from "../hardening-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -444,21 +445,19 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         await this.ensureDashboardLaneStatusExpanded(page);
         const cards = page.locator('[data-testid^="lane-health-card-"]');
         await cards.first().waitFor({timeout: this.config.uiTimeoutMs});
-        const multiLane = await cards.evaluateAll((nodes) => {
-          const candidates: Array<{name: string; cameraCount: number}> = [];
-          for (const node of nodes) {
-            const cameraCount = node.querySelectorAll('[data-testid$="-camera"]').length;
-            if (cameraCount >= 2) {
-              candidates.push({
-                name: (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""),
-                cameraCount,
-              });
-            }
-          }
-          return candidates.find((c) => c.name === "Lane03") ?? candidates[0] ?? {name: "", cameraCount: 0};
-        });
-        if (!multiLane.name || multiLane.cameraCount < 2) {
-          return {passed: false, observed: "no lane card with >=2 camera indicators found on Dashboard"};
+        const allCards = await cards.evaluateAll((nodes) =>
+          nodes.map((node) => ({
+            name: (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""),
+            cameraCount: node.querySelectorAll('[data-testid$="-camera"]').length,
+          })),
+        );
+        const selection = selectMultiCameraLaneCandidate(allCards, this.config.expectedOnlineLanes);
+        if (selection.scopedWithoutMultiCamera) {
+          return {passed: true, observed: selection.reason};
+        }
+        const multiLane = selection.selected;
+        if (!multiLane || multiLane.cameraCount < 2) {
+          return {passed: false, observed: selection.reason};
         }
         observedM3u8Url = "";
         await page.getByTestId(`lane-health-card-${multiLane.name}`).getByRole("link").click();

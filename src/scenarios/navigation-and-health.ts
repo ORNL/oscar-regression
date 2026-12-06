@@ -32,11 +32,14 @@ import {
   DASHBOARD_HEALTH_MAX_BATCH_STREAMS,
   DASHBOARD_HEALTH_MAX_IN_FLIGHT,
   expectedDashboardConnectionIds,
+  filterDashboardSnapshotsByLanes,
   healthRowHasRpmConnectionState,
   forceConnectionObservationsOffline,
   forceSingleConnectionObservationOffline,
   guardDashboardHealthFixtureRoute,
   parseHealthObservationBatch,
+  resolveExpectedDashboardConnections,
+  selectDashboardFixtureLane,
 } from "../dashboard-health.js";
 import {
   ADVANCED_DATE_FILTER_MAX_BYTES,
@@ -2601,6 +2604,7 @@ export async function statusOfHealthBaseline(this: ScenarioRunnerHost): Promise<
         expectedLaneCount: this.config.expectedLaneCount,
         expectedCameraCount: this.config.expectedCameraCount,
         expectedOnlineLanes: this.config.expectedOnlineLanes,
+        ...(this.config.laneConfigOracle?.lanes ? {laneConfigLanes: this.config.laneConfigOracle.lanes} : {}),
       });
       const evidence = assessment.passed ? "" : await this.screenshotOnFailure(page, "health-unresolved-connections");
       return {
@@ -2845,7 +2849,9 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
       };
     });
 
-    const card = await this.openDashboard(page);
+    await this.openDashboard(page);
+    const renderedCameraCountsByLane = new Map<string, number>();
+    const renderedLaneNamesFromInventory: string[] = [];
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "enumerate compact lane health indicators",
       target: "Dashboard Lane Status", expected: `${this.config.expectedLaneCount} cards, one RPM per lane, and ${this.config.expectedCameraCount} independently identified cameras`,
@@ -2864,6 +2870,12 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
           cameras: node.querySelectorAll('[data-testid$="-camera"]').length,
         }))),
       ]);
+      for (const entry of perCard) {
+        if (entry.lane) {
+          renderedLaneNamesFromInventory.push(entry.lane);
+          renderedCameraCountsByLane.set(entry.lane, entry.cameras);
+        }
+      }
       const uniqueCameraIds = new Set(cameraIds.filter(Boolean));
       const invalidRpmMappings = perCard.filter((lane) => lane.rpms !== 1);
       const requireOneCameraPerLane = this.config.expectedCameraCount === this.config.expectedLaneCount;
@@ -2883,6 +2895,30 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
       };
     });
 
+    const fixtureLaneNames = this.config.laneConfigOracle?.lanes.map((lane) => lane.name) ?? [];
+    const renderedLaneNames = renderedLaneNamesFromInventory.length > 0
+      ? renderedLaneNamesFromInventory
+      : await page.locator('[data-testid^="lane-health-card-"]').evaluateAll((nodes) => nodes
+        .map((node) => (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""))
+        .filter(Boolean));
+    const allLaneNames = fixtureLaneNames.length === this.config.expectedLaneCount
+      ? fixtureLaneNames
+      : renderedLaneNames;
+    const connectionPlan = resolveExpectedDashboardConnections({
+      allLaneNames,
+      expectedLaneCount: this.config.expectedLaneCount,
+      expectedCameraCount: this.config.expectedCameraCount,
+      expectedOnlineLanes: scopedOnlineLanes,
+      ...(this.config.laneConfigOracle?.lanes ? {laneConfigLanes: this.config.laneConfigOracle.lanes} : {}),
+      renderedCameraCountsByLane,
+    });
+    const fixtureLaneLabel = selectDashboardFixtureLane({
+      testLaneLabel: this.config.testLaneLabel,
+      expectedOnlineLanes: scopedOnlineLanes,
+      perLaneCameraCounts: connectionPlan.perLaneCameraCounts,
+    });
+    const fixtureCard = this.dashboardCard(page, fixtureLaneLabel);
+
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "resolve dashboard connection indicators",
       target: scopedOnlineLanes.length > 0
@@ -2893,43 +2929,30 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
         : "every exact expected RPM and configured camera indicator resolves independently to Online within 45 seconds",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
-      const fixtureLaneNames = this.config.laneConfigOracle?.lanes.map((lane) => lane.name) ?? [];
-      const renderedLaneNames = await page.locator('[data-testid^="lane-health-card-"]').evaluateAll((nodes) => nodes
-        .map((node) => (node.getAttribute("data-testid") ?? "").replace(/^lane-health-card-/, ""))
-        .filter(Boolean));
-      const allLaneNames = fixtureLaneNames.length === this.config.expectedLaneCount
-        ? fixtureLaneNames
-        : renderedLaneNames;
-      const laneNames = scopedOnlineLanes.length > 0 ? scopedOnlineLanes : allLaneNames;
-      const requireOneCamPerLane = this.config.expectedCameraCount === this.config.expectedLaneCount;
-      const expectedIds = expectedDashboardConnectionIds(laneNames, requireOneCamPerLane);
-      const expectedCamerasForCheck = scopedOnlineLanes.length > 0
-        ? (requireOneCamPerLane ? scopedOnlineLanes.length : 0)
-        : this.config.expectedCameraCount;
       const snapshot = () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
         testId: node.getAttribute("data-testid") ?? "",
         componentId: node.getAttribute("data-component-id"),
         state: node.getAttribute("data-state"),
         label: node.getAttribute("aria-label") ?? "",
-      }))).then((items) => scopedOnlineLaneSet.size > 0
-        ? items.filter((item) => {
-          const lane = item.testId.replace(/^lane-health-/, "").replace(/-(?:rpm|camera)$/, "");
-          return scopedOnlineLaneSet.has(lane);
-        })
-        : items);
-      const expectedTotal = scopedOnlineLanes.length > 0
-        ? scopedOnlineLanes.length + expectedCamerasForCheck
-        : this.config.expectedLaneCount + this.config.expectedCameraCount;
+      }))).then((items) => filterDashboardSnapshotsByLanes(items, scopedOnlineLanes));
       const states = await poll(
         snapshot,
-        (values) => assessDashboardConnectionResolution(values, expectedIds, expectedCamerasForCheck).passed,
+        (values) => assessDashboardConnectionResolution(
+          values,
+          connectionPlan.expectedIds,
+          connectionPlan.expectedCameraCount,
+        ).passed,
         {timeoutMs: 45_000, intervalMs: 1_000, description: "every exact dashboard RPM and camera indicator to resolve online"},
       ).catch(snapshot);
-      const assessment = assessDashboardConnectionResolution(states, expectedIds, expectedCamerasForCheck);
+      const assessment = assessDashboardConnectionResolution(
+        states,
+        connectionPlan.expectedIds,
+        connectionPlan.expectedCameraCount,
+      );
       const evidence = assessment.passed ? "" : await this.screenshotOnFailure(page, "dashboard-health-live-connections");
       return {
         passed: assessment.passed,
-        observed: `${assessment.online}/${expectedTotal} exact indicators Online; missing=${assessment.missing.join("|") || "none"}; unexpected=${assessment.unexpected.join("|") || "none"}; duplicates=${assessment.duplicates.join("|") || "none"}; unresolved=${assessment.unresolved.join("|") || "none"}`,
+        observed: `${assessment.online}/${connectionPlan.expectedTotalCount} exact indicators Online; missing=${assessment.missing.join("|") || "none"}; unexpected=${assessment.unexpected.join("|") || "none"}; duplicates=${assessment.duplicates.join("|") || "none"}; unresolved=${assessment.unresolved.join("|") || "none"}`,
         evidence,
       };
     });
@@ -3021,28 +3044,32 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
     });
 
     const requestedHealthStreamIds = new Set(batches.flatMap((batch) => batch.streamIds));
-    const mixedTarget = await this.dashboardCameraConnectionTarget(page, requestedHealthStreamIds);
+    const mixedTarget = await this.dashboardCameraConnectionTarget(page, requestedHealthStreamIds, fixtureLaneLabel);
     mixedTargetStreamId = mixedTarget.streamId;
     mixedConnectionObservations = 0;
     mixedOfflineObservations = 0;
     fixtureMode = "mixed";
     await page.reload({waitUntil: "domcontentloaded"});
     await this.ensureDashboardLaneStatusExpanded(page);
-    await card.waitFor({timeout: this.config.uiTimeoutMs});
+    await fixtureCard.waitFor({timeout: this.config.uiTimeoutMs});
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "render one camera Offline independently",
-      target: this.config.testLaneLabel,
-      expected: "exactly the selected camera is Offline while every RPM and every other camera remain Online",
+      target: fixtureLaneLabel,
+      expected: scopedOnlineLanes.length > 0
+        ? `exactly the selected camera on ${fixtureLaneLabel} is Offline while every RPM and every other camera on EXPECTED_ONLINE_LANES (${scopedOnlineLanes.join(",")}) remain Online`
+        : "exactly the selected camera is Offline while every RPM and every other camera remain Online",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
-      const expected = this.config.expectedLaneCount + this.config.expectedCameraCount;
+      const expected = connectionPlan.expectedTotalCount;
+      const readMixedStates = () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
+        testId: node.getAttribute("data-testid") ?? "",
+        kind: node.getAttribute("data-testid")?.endsWith("-camera") ? "camera" : "rpm",
+        componentId: node.getAttribute("data-component-id") ?? "",
+        state: node.getAttribute("data-state"),
+        label: node.getAttribute("aria-label") ?? "",
+      }))).then((items) => filterDashboardSnapshotsByLanes(items, scopedOnlineLanes));
       const states = await poll(
-        () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
-          kind: node.getAttribute("data-testid")?.endsWith("-camera") ? "camera" : "rpm",
-          componentId: node.getAttribute("data-component-id") ?? "",
-          state: node.getAttribute("data-state"),
-          label: node.getAttribute("aria-label") ?? "",
-        }))),
+        readMixedStates,
         (values) => {
           const offline = values.filter(({state}) => state === "offline");
           return values.length === expected && offline.length === 1 &&
@@ -3052,13 +3079,17 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
               .every(({state}) => state === "online");
         },
         {timeoutMs: 45_000, intervalMs: 1_000, description: "one selected camera to render Offline independently"},
-      );
+      ).catch(readMixedStates);
       const offline = states.filter(({state}) => state === "offline");
       const labelsCorrect = states.every(({state, label}) =>
         state === "offline" ? /offline/i.test(label) : /online/i.test(label));
       const passed = mixedConnectionObservations >= expected && mixedOfflineObservations >= 1 &&
+        states.length === expected &&
         offline.length === 1 && offline[0]?.kind === "camera" &&
-        offline[0]?.componentId === mixedTarget.componentId && labelsCorrect;
+        offline[0]?.componentId === mixedTarget.componentId &&
+        states.filter(({componentId}) => componentId !== mixedTarget.componentId)
+          .every(({state}) => state === "online") &&
+        labelsCorrect;
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "dashboard-health-one-camera-offline");
       return {
         passed,
@@ -3071,27 +3102,36 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
     forcedConnectionObservations = 0;
     await page.reload({waitUntil: "domcontentloaded"});
     await this.ensureDashboardLaneStatusExpanded(page);
-    await card.waitFor({timeout: this.config.uiTimeoutMs});
+    await fixtureCard.waitFor({timeout: this.config.uiTimeoutMs});
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "render independent Offline connection states",
-      target: "Dashboard Lane Status", expected: "browser fixture drives every RPM and camera indicator to an accessible Offline state",
+      target: scopedOnlineLanes.length > 0
+        ? `Dashboard Lane Status (${scopedOnlineLanes.join(",")})`
+        : "Dashboard Lane Status",
+      expected: scopedOnlineLanes.length > 0
+        ? `browser fixture drives every RPM and camera indicator on EXPECTED_ONLINE_LANES (${scopedOnlineLanes.join(",")}) to an accessible Offline state`
+        : "browser fixture drives every RPM and camera indicator to an accessible Offline state",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
-      const expected = this.config.expectedLaneCount + this.config.expectedCameraCount;
+      const expected = connectionPlan.expectedTotalCount;
+      const readOfflineStates = () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
+        testId: node.getAttribute("data-testid") ?? "",
+        state: node.getAttribute("data-state"),
+        label: node.getAttribute("aria-label") ?? "",
+      }))).then((items) => filterDashboardSnapshotsByLanes(items, scopedOnlineLanes));
       const states = await poll(
-        () => indicators.evaluateAll((nodes) => nodes.map((node) => ({
-          state: node.getAttribute("data-state"),
-          label: node.getAttribute("aria-label") ?? "",
-        }))),
+        readOfflineStates,
         (values) => values.length === expected && values.every(({state}) => state === "offline"),
         {timeoutMs: 45_000, intervalMs: 1_000, description: "dashboard connection indicators to render fixture Offline"},
-      );
+      ).catch(readOfflineStates);
+      const offlineCount = states.filter(({state}) => state === "offline").length;
       const passed = forcedConnectionObservations >= expected &&
+        states.length === expected &&
         states.every(({state, label}) => state === "offline" && /offline/i.test(label));
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "dashboard-health-offline-fixture");
       return {
         passed,
-        observed: `${states.length}/${expected} Offline; rewritten connection observations=${forcedConnectionObservations}`,
+        observed: `${offlineCount}/${expected} Offline; rewritten connection observations=${forcedConnectionObservations}`,
         evidence,
       };
     });
@@ -3101,15 +3141,15 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
     unknownHealthStreamIds.clear();
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "render unknown connection and fault states",
-      target: this.config.testLaneLabel, expected: "a completed missing-observation reconciliation changes RPM, every camera, and all five fault indicators to their exact accessible Unknown states",
+      target: fixtureLaneLabel, expected: "a completed missing-observation reconciliation changes RPM, every camera, and all five fault indicators to their exact accessible Unknown states",
     }, async () => {
-      const connections = this.dashboardCard(page).locator('[data-testid$="-rpm"], [data-testid$="-camera"]');
+      const connections = fixtureCard.locator('[data-testid$="-rpm"], [data-testid$="-camera"]');
       const state = await poll(async () => ({
         connections: await connections.evaluateAll((nodes) => nodes.map((node) => ({
           state: node.getAttribute("data-state"), label: node.getAttribute("aria-label") ?? "",
         }))),
         faults: await Promise.all(DASHBOARD_FAULT_KINDS.map(async (kind) => {
-          const indicator = this.dashboardFault(page, kind);
+          const indicator = this.dashboardFault(page, kind, fixtureLaneLabel);
           return {
             kind,
             count: await indicator.count(),
@@ -3126,7 +3166,7 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
         value.faults.every((fault) => fault.count === 1 && fault.state === "unknown"), {
         timeoutMs: 45_000,
         intervalMs: 1_000,
-        description: `${this.config.testLaneLabel} dashboard indicators to transition to Unknown after a completed empty reconciliation`,
+        description: `${fixtureLaneLabel} dashboard indicators to transition to Unknown after a completed empty reconciliation`,
       });
       const connectionLabelsCorrect = state.connections.every(({label}) => /unknown/i.test(label));
       const faultLabelsCorrect = state.faults.every(({kind, label}) =>
@@ -3144,7 +3184,7 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
     fixtureMode = "live";
     await page.reload({waitUntil: "domcontentloaded"});
     await this.ensureDashboardLaneStatusExpanded(page);
-    await card.waitFor({timeout: this.config.uiTimeoutMs});
+    await fixtureCard.waitFor({timeout: this.config.uiTimeoutMs});
     await this.check({
       scenario: "dashboard-health", category: "dashboard-health", action: "recover live dashboard health after fixtures",
       target: scopedOnlineLanes.length > 0
@@ -3155,34 +3195,46 @@ export async function dashboardHealthBaseline(this: ScenarioRunnerHost): Promise
         : "every RPM and camera returns Online and all five reserved-lane fault indicators resolve Clear",
     }, async () => {
       const indicators = page.locator('[data-testid^="lane-health-"][data-testid$="-rpm"], [data-testid^="lane-health-"][data-testid$="-camera"]');
-      const requireOneCamPerLane = this.config.expectedCameraCount === this.config.expectedLaneCount;
-      const expected = scopedOnlineLanes.length > 0
-        ? scopedOnlineLanes.length * (requireOneCamPerLane ? 2 : 1)
-        : this.config.expectedLaneCount + this.config.expectedCameraCount;
-      const recovered = await poll(async () => ({
-        connections: (await indicators.evaluateAll((nodes) => nodes.map((node) => ({
-          testId: node.getAttribute("data-testid") ?? "",
-          state: node.getAttribute("data-state"), label: node.getAttribute("aria-label") ?? "",
-        })))).filter((item) => {
-          if (scopedOnlineLaneSet.size === 0) return true;
-          const lane = item.testId.replace(/^lane-health-/, "").replace(/-(?:rpm|camera)$/, "");
-          return scopedOnlineLaneSet.has(lane);
-        }),
-        faultCounts: await Promise.all(DASHBOARD_FAULT_KINDS.map((kind) => this.dashboardFault(page, kind).count())),
-      }), (value) => value.connections.length === expected &&
-        value.connections.every(({state, label}) => state === "online" && /online/i.test(label)) &&
-        value.faultCounts.every((count) => count === 0), {
-        timeoutMs: 45_000,
-        intervalMs: 1_000,
-        description: "dashboard live connection and clear fault state to recover after fixtures",
+      const expected = connectionPlan.expectedTotalCount;
+      const readRecovered = async () => ({
+        connections: filterDashboardSnapshotsByLanes(
+          await indicators.evaluateAll((nodes) => nodes.map((node) => ({
+            testId: node.getAttribute("data-testid") ?? "",
+            componentId: node.getAttribute("data-component-id"),
+            state: node.getAttribute("data-state"),
+            label: node.getAttribute("aria-label") ?? "",
+          }))),
+          scopedOnlineLanes,
+        ),
+        faultCounts: await Promise.all(
+          DASHBOARD_FAULT_KINDS.map((kind) => this.dashboardFault(page, kind, fixtureLaneLabel).count()),
+        ),
       });
-      const passed = recovered.connections.length === expected &&
-        recovered.connections.every(({state, label}) => state === "online" && /online/i.test(label)) &&
-        recovered.faultCounts.every((count) => count === 0);
+      const recovered = await poll(
+        readRecovered,
+        (value) =>
+          assessDashboardConnectionResolution(
+            value.connections,
+            connectionPlan.expectedIds,
+            connectionPlan.expectedCameraCount,
+          ).passed &&
+          value.faultCounts.every((count) => count === 0),
+        {
+          timeoutMs: 45_000,
+          intervalMs: 1_000,
+          description: "dashboard live connection and clear fault state to recover after fixtures",
+        },
+      ).catch(readRecovered);
+      const connectionAssessment = assessDashboardConnectionResolution(
+        recovered.connections,
+        connectionPlan.expectedIds,
+        connectionPlan.expectedCameraCount,
+      );
+      const passed = connectionAssessment.passed && recovered.faultCounts.every((count) => count === 0);
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "dashboard-health-live-recovery");
       return {
         passed,
-        observed: `Online connections=${recovered.connections.length}/${expected}; reserved-lane remaining fault indicators=${recovered.faultCounts.reduce((sum, count) => sum + count, 0)}`,
+        observed: `Online connections=${connectionAssessment.online}/${expected}; missing=${connectionAssessment.missing.join("|") || "none"}; unexpected=${connectionAssessment.unexpected.join("|") || "none"}; unresolved=${connectionAssessment.unresolved.join("|") || "none"}; reserved-lane remaining fault indicators=${recovered.faultCounts.reduce((sum, count) => sum + count, 0)}`,
         evidence,
       };
     });
