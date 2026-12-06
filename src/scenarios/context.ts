@@ -405,45 +405,58 @@ export class RegressionScenariosBase {
   }
 
 
-  dashboardCard(page: Page): Locator {
-    return page.getByTestId(`lane-health-card-${this.config.testLaneLabel}`);
+  dashboardCard(page: Page, laneLabel = this.config.testLaneLabel): Locator {
+    return page.getByTestId(`lane-health-card-${laneLabel}`);
   }
 
 
-  dashboardConnection(page: Page, kind: DashboardConnectionKind): Locator {
-    return page.getByTestId(`lane-health-${this.config.testLaneLabel}-${kind}`);
+  dashboardConnection(
+    page: Page,
+    kind: DashboardConnectionKind,
+    laneLabel = this.config.testLaneLabel,
+  ): Locator {
+    return page.getByTestId(`lane-health-${laneLabel}-${kind}`);
   }
 
 
-  dashboardFault(page: Page, kind: DashboardFaultKind): Locator {
-    return page.getByTestId(`lane-health-${this.config.testLaneLabel}-${kind}`);
+  dashboardFault(
+    page: Page,
+    kind: DashboardFaultKind,
+    laneLabel = this.config.testLaneLabel,
+  ): Locator {
+    return page.getByTestId(`lane-health-${laneLabel}-${kind}`);
   }
 
 
   async dashboardCameraConnectionTarget(
     page: Page,
     requestedHealthStreamIds: ReadonlySet<string>,
+    laneLabel = this.config.testLaneLabel,
   ): Promise<{componentId: string; streamId: string}> {
-    const camera = this.dashboardConnection(page, "camera").first();
+    const camera = this.dashboardConnection(page, "camera", laneLabel).first();
     const componentId = await camera.getAttribute("data-component-id");
     if (!componentId) {
-      throw new Error(`${this.config.testLaneLabel} has no camera component identity`);
+      throw new Error(`${laneLabel} has no camera component identity`);
     }
 
     const response = await page.context().request.get(this.viewerUrl(
       `/sensorhub/api/systems/${encodeURIComponent(componentId)}/datastreams?validTime=latest&limit=100`,
     ));
-    if (!response.ok()) {
-      throw new Error(`Camera datastream discovery returned HTTP ${response.status()}`);
+    try {
+      if (!response.ok()) {
+        throw new Error(`Camera datastream discovery returned HTTP ${response.status()}`);
+      }
+      const candidates = connectionDataStreamIds(await response.json())
+        .filter((streamId) => requestedHealthStreamIds.has(streamId));
+      if (candidates.length !== 1) {
+        throw new Error(
+          `Expected exactly one requested connection datastream for the selected camera (${laneLabel}); found ${candidates.length}`,
+        );
+      }
+      return {componentId, streamId: candidates[0] ?? ""};
+    } finally {
+      await response.dispose();
     }
-    const candidates = connectionDataStreamIds(await response.json())
-      .filter((streamId) => requestedHealthStreamIds.has(streamId));
-    if (candidates.length !== 1) {
-      throw new Error(
-        `Expected exactly one requested connection datastream for the selected camera; found ${candidates.length}`,
-      );
-    }
-    return {componentId, streamId: candidates[0] ?? ""};
   }
 
 

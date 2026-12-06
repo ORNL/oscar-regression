@@ -217,6 +217,93 @@ import type {ScenarioRunnerHost} from "./index.js";
 
 
 
+export interface VaadinLocatorLike {
+  filter(options: {hasText: RegExp}): VaadinLocatorLike;
+  first(): VaadinLocatorLike;
+  isVisible(): Promise<boolean>;
+  click(options?: {timeout?: number}): Promise<void>;
+  waitFor(options?: {state?: "visible" | "hidden" | "attached" | "detached"; timeout?: number}): Promise<void>;
+}
+
+export interface VaadinPageLike {
+  locator(selector: string): VaadinLocatorLike;
+}
+
+export interface ClickVaadinSaveAndConfirmOptions {
+  /** Per-attempt timeout waiting for the confirmation dialog's Yes button (default 5_000 ms). */
+  confirmTimeoutMs?: number;
+  /** Maximum number of Save click attempts (default 3). */
+  maxAttempts?: number;
+  /** Delay between notification dismissal / retries in ms (default 300 ms). */
+  retryDelayMs?: number;
+  /** Settling delay after clicking Yes in ms (default 500 ms). */
+  postConfirmDelayMs?: number;
+  /** Injectable wait helper for deterministic unit tests. */
+  wait?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Click Vaadin 8's Admin UI `Save` button and confirm its `Yes` modal dialog with
+ * bounded retry resilience against transient `.v-Notification` overlays and post-`Apply Changes`
+ * UI busy states.
+ */
+export async function clickVaadinSaveAndConfirm(
+  page: VaadinPageLike,
+  options: ClickVaadinSaveAndConfirmOptions = {},
+): Promise<{clicked: boolean; attempts: number}> {
+  const confirmTimeoutMs = options.confirmTimeoutMs ?? 5_000;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+  const retryDelayMs = options.retryDelayMs ?? 300;
+  const postConfirmDelayMs = options.postConfirmDelayMs ?? 500;
+  const wait = options.wait ?? sleep;
+
+  const dismissNotifications = async (): Promise<void> => {
+    const notif = page.locator(".v-Notification").first();
+    for (let i = 0; i < 3; i++) {
+      if (!(await notif.isVisible().catch(() => false))) break;
+      await notif.click({timeout: 1_500}).catch(() => undefined);
+      await wait(150);
+    }
+  };
+
+  await dismissNotifications();
+
+  const saveBtn = page.locator(".v-button").filter({hasText: /\bSave\b/i}).first();
+  if (!(await saveBtn.isVisible().catch(() => false))) {
+    return {clicked: false, attempts: 0};
+  }
+
+  const confirmYes = page.locator(".v-window .v-button").filter({hasText: /\bYes\b/i}).first();
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await dismissNotifications();
+    const alreadyOpen = await confirmYes.isVisible().catch(() => false);
+    if (!alreadyOpen) {
+      await saveBtn.click({timeout: confirmTimeoutMs}).catch(() => undefined);
+    }
+    const confirmAppeared = await confirmYes
+      .waitFor({state: "visible", timeout: confirmTimeoutMs})
+      .then(() => true)
+      .catch(() => false);
+    if (confirmAppeared) {
+      await confirmYes.click({timeout: confirmTimeoutMs});
+      if (postConfirmDelayMs > 0) {
+        await wait(postConfirmDelayMs);
+      }
+      return {clicked: true, attempts: attempt};
+    }
+    if (attempt < maxAttempts) {
+      await dismissNotifications();
+      await wait(retryDelayMs);
+    }
+  }
+
+  throw new Error(
+    `Vaadin Save confirmation dialog ("Yes") did not appear after ${maxAttempts} Save click attempt(s)`,
+  );
+}
+
+
 export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<void> {
   if (!this.originalRpmConfig) throw new Error("Original RPM configuration is unavailable");
   const detectMeta: CheckMetadata = {
@@ -299,14 +386,7 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
           await applyBtn.click();
           await sleep(500);
         }
-        const saveBtn = page.locator(".v-button").filter({hasText: /Save/i}).first();
-        if (await saveBtn.isVisible().catch(() => false)) {
-          await saveBtn.click();
-          const confirmYes = page.locator(".v-window .v-button").filter({hasText: /Yes/i}).first();
-          await confirmYes.waitFor({timeout: 10_000});
-          await confirmYes.click();
-          await sleep(500);
-        }
+        await clickVaadinSaveAndConfirm(page, {postConfirmDelayMs: 500});
       }
 
       const updatedRowText = (await emlRow.innerText()).replace(/\s+/g, " ").trim();
@@ -1138,19 +1218,7 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
       await sleep(3_000);
     }
 
-    const notifMid = page.locator(".v-Notification").first();
-    if (await notifMid.isVisible().catch(() => false)) {
-      await notifMid.click().catch(() => undefined);
-    }
-
-    const saveBtn = page.locator(".v-button").filter({hasText: /\bSave\b/i}).first();
-    if (await saveBtn.isVisible().catch(() => false)) {
-      await saveBtn.click();
-      const confirmYes = page.locator(".v-window .v-button").filter({hasText: /\bYes\b/i}).first();
-      await confirmYes.waitFor({timeout: 10_000});
-      await confirmYes.click();
-      await sleep(1_000);
-    }
+    await clickVaadinSaveAndConfirm(page, {postConfirmDelayMs: 1_000});
 
     let checkedAfterSave: boolean | null = null;
     const ocrReloadDeadline = Date.now() + 20_000;

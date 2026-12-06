@@ -106,6 +106,7 @@ export interface SuiteConfig {
   storageRestoreProbeTimeoutMs: number;
   tenYearScaleWorkflow: CapabilityMode;
   tenYearVehicleSearchMaxMs: number;
+  concurrencySearchMaxMs?: number;
   tenYearReportPollTimeoutMs: number;
   tenYearExpectUffMin: number;
   tenYearOfflineLaneName: string;
