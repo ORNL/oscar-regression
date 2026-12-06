@@ -212,6 +212,15 @@ import {
   runTenYearScaleScenario,
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
+import {
+  assessPresenceSecurityChecks,
+  assessSharedPresenceTeardown,
+  assessSharedSandboxPresenceSnapshot,
+  hasSandboxPresenceFeature,
+  isV430Release,
+  type SandboxActiveStatusPayload,
+  type SandboxPresenceSnapshot,
+} from "../academy-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -520,6 +529,271 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             evidence,
           };
         });
+      }
+
+      // v4.3.0+ Built-In Shared Sandbox 2-Browser Presence Awareness (ORNL/oscar#187 Part A).
+      // Feature-detected from GET /sensorhub/oscar/sandbox/active so v4.2.0 deployments without
+      // /sensorhub/oscar/sandbox/presence never break.
+      let presenceProbePayload: SandboxActiveStatusPayload | undefined;
+      const presenceProbeRes = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`, {
+        headers: {Accept: "application/json"},
+      });
+      if (presenceProbeRes.ok()) {
+        presenceProbePayload = (await presenceProbeRes.json()) as SandboxActiveStatusPayload;
+      }
+      await presenceProbeRes.dispose();
+
+      const presenceSupported = hasSandboxPresenceFeature(presenceProbePayload);
+      if (!presenceSupported && isV430Release(this.config.storageExpectedRelease)) {
+        await this.check({
+          scenario: "training-sandbox",
+          category: "shared-presence-capability",
+          action: "verify OSCAR 4.3.0+ Training Sandbox exposes presence snapshot on /sensorhub/oscar/sandbox/active",
+          target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`,
+          expected: "GET /sensorhub/oscar/sandbox/active includes presence object on v4.3.0+ builds",
+        }, async () => ({
+          passed: false,
+          observed: `presencePresent=false; release=${this.config.storageExpectedRelease}`,
+        }));
+      } else if (presenceSupported) {
+        await sbPage.goto(`${sandboxBaseUrl}/`, {waitUntil: "domcontentloaded", timeout: this.config.uiTimeoutMs});
+        await sbPage.getByTestId("navbar-sandbox-indicator").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        if (!(await sbPage.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+          await sbPage.getByTestId("navbar-training-coach-toggle").click();
+        }
+        await sbPage.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
+
+        const sbCtx2 = await browserInstance.newContext({
+          viewport: {width: 1920, height: 1080},
+          ignoreHTTPSErrors: true,
+          httpCredentials: {
+            username: this.config.oscarUsername,
+            password: this.config.oscarPassword,
+          },
+        });
+        let sbCtx2Closed = false;
+        const sbPage2 = await sbCtx2.newPage();
+        try {
+          await sbPage2.goto(`${sandboxBaseUrl}/`, {waitUntil: "domcontentloaded", timeout: this.config.uiTimeoutMs});
+          const loginUser2 = sbPage2.getByLabel("Username");
+          if (await loginUser2.isVisible({timeout: 4_000}).catch(() => false)) {
+            await loginUser2.fill(this.config.oscarUsername);
+            await sbPage2.getByLabel("Password").fill(this.config.oscarPassword);
+            await Promise.all([
+              sbPage2.waitForURL((u) => !u.pathname.startsWith("/login"), {timeout: 25_000}),
+              sbPage2.getByRole("button", {name: "Sign in", exact: true}).click(),
+            ]);
+          }
+          await sbPage2.getByTestId("navbar-sandbox-indicator").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+
+          await this.check({
+            scenario: "training-sandbox",
+            category: "shared-presence-two-browsers",
+            action: "verify 2 isolated sandbox contexts trigger shared presence snapshot (activeBrowsers>=2), navbar badge, and Training Coach shared-presence alert",
+            target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`,
+            expected: "presence.activeBrowsers>=2, presence.sessionMode='shared', navbar-sandbox-presence-badge visible, and coach-shared-presence-alert visible",
+          }, async () => {
+            let latestStatus: SandboxActiveStatusPayload = {};
+            const deadline = Date.now() + 20_000;
+            while (Date.now() < deadline) {
+              const r = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`, {
+                headers: {Accept: "application/json"},
+              });
+              if (r.ok()) {
+                latestStatus = (await r.json()) as SandboxActiveStatusPayload;
+              }
+              await r.dispose();
+              if ((latestStatus.presence?.activeBrowsers ?? 0) >= 2) {
+                break;
+              }
+              await sbPage.waitForTimeout(750);
+            }
+
+            const snapAssessment = assessSharedSandboxPresenceSnapshot(latestStatus, {
+              expectedMinBrowsers: 2,
+              expectedUsername: this.config.oscarUsername,
+              expectSessionMode: "shared",
+            });
+
+            const badgeVisible = await sbPage
+              .getByTestId("navbar-sandbox-presence-badge")
+              .waitFor({state: "visible", timeout: 15_000})
+              .then(() => true)
+              .catch(() => false);
+            if (!(await sbPage.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+              await sbPage.getByTestId("navbar-training-coach-toggle").click().catch(() => {});
+            }
+            const alertVisible = await sbPage
+              .getByTestId("coach-shared-presence-alert")
+              .waitFor({state: "visible", timeout: 10_000})
+              .then(() => true)
+              .catch(() => false);
+
+            const passed = snapAssessment.passed && badgeVisible && alertVisible;
+            const evidence = passed
+              ? ""
+              : await this.screenshotOnFailure(sbPage, "training-sandbox-shared-presence-failed");
+            return {
+              passed,
+              observed: `${snapAssessment.summary}; badgeVisible=${badgeVisible}; coachAlertVisible=${alertVisible}`,
+              evidence,
+            };
+          });
+
+          await this.check({
+            scenario: "training-sandbox",
+            category: "shared-presence-security-and-operational-isolation",
+            action: "verify POST /sensorhub/oscar/sandbox/presence enforces CSRF (403), tabId validation (400), server-derived username, and operational :443 isolation (403)",
+            target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/presence`,
+            expected: "missing CSRF -> 403, invalid tabId -> 400, spoofed username ignored, live :443 GET /active -> sandboxMode=false without presence, live :443 POST /presence -> 403",
+          }, async () => {
+            const spoofedUsername = "spoofed-evil-admin";
+            const spoofTabId = "regression-spoof-probe-01";
+
+            const noCsrfRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/presence`, {
+              headers: {"Content-Type": "application/json", Accept: "application/json"},
+              data: {tabId: "regression-csrf-probe-01", activeTrack: "operator"},
+            });
+            const missingCsrfStatus = noCsrfRes.status();
+            await noCsrfRes.dispose();
+
+            const badTabRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/presence`, {
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+              },
+              data: {tabId: "bad!", activeTrack: "operator"},
+            });
+            const invalidTabIdStatus = badTabRes.status();
+            await badTabRes.dispose();
+
+            const spoofRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/presence`, {
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+              },
+              data: {tabId: spoofTabId, username: spoofedUsername, activeTrack: "operator"},
+            });
+            const spoofPostStatus = spoofRes.status();
+            const spoofSnapshot = spoofRes.ok()
+              ? ((await spoofRes.json()) as SandboxPresenceSnapshot)
+              : null;
+            await spoofRes.dispose();
+
+            // Clean up synthetic probe tab immediately so activeBrowsers reflects only real browser contexts.
+            const leaveProbeRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/presence`, {
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+                "X-Requested-With": "XMLHttpRequest",
+              },
+              data: {tabId: spoofTabId, activeTrack: "operator", leaving: true},
+            });
+            await leaveProbeRes.dispose();
+
+            const opActiveRes = await opPage.context().request.get(
+              this.viewerUrl("/sensorhub/oscar/sandbox/active"),
+              {headers: {Accept: "application/json"}},
+            );
+            const operationalActiveStatus = opActiveRes.status();
+            const operationalActiveBody = opActiveRes.ok()
+              ? ((await opActiveRes.json()) as Record<string, unknown>)
+              : null;
+            await opActiveRes.dispose();
+
+            const opPresenceRes = await opPage.context().request.post(
+              this.viewerUrl("/sensorhub/oscar/sandbox/presence"),
+              {
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json",
+                  "X-Requested-With": "XMLHttpRequest",
+                },
+                data: {tabId: "regression-op-probe-01", activeTrack: "operator"},
+              },
+            );
+            const operationalPresencePostStatus = opPresenceRes.status();
+            await opPresenceRes.dispose();
+
+            const secAssessment = assessPresenceSecurityChecks({
+              missingCsrfStatus,
+              invalidTabIdStatus,
+              spoofPostStatus,
+              spoofSnapshot,
+              expectedUsername: this.config.oscarUsername,
+              spoofedUsername,
+              operationalActiveStatus,
+              operationalActiveBody,
+              operationalPresencePostStatus,
+            });
+            return {
+              passed: secAssessment.passed,
+              observed: secAssessment.summary,
+            };
+          });
+
+          await this.check({
+            scenario: "training-sandbox",
+            category: "shared-presence-teardown",
+            action: "close second sandbox context and verify activeBrowsers drops to 1 and navbar-sandbox-presence-badge hides cleanly",
+            target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`,
+            expected: "activeBrowsers drops back to 1 and navbar-sandbox-presence-badge & coach-shared-presence-alert hide cleanly",
+          }, async () => {
+            // Navigate away first so pagehide keepalive leave beacon fires reliably before context teardown.
+            await sbPage2.goto("about:blank", {waitUntil: "load", timeout: 5_000}).catch(() => {});
+            await sbPage2.waitForTimeout(350);
+            await sbCtx2.close();
+            sbCtx2Closed = true;
+
+            let activeBrowsersAfterClose = -1;
+            const dropDeadline = Date.now() + 55_000;
+            while (Date.now() < dropDeadline) {
+              const r = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`, {
+                headers: {Accept: "application/json"},
+              });
+              if (r.ok()) {
+                const payload = (await r.json()) as SandboxActiveStatusPayload;
+                activeBrowsersAfterClose = payload.presence?.activeBrowsers ?? -1;
+              }
+              await r.dispose();
+              if (activeBrowsersAfterClose === 1) {
+                break;
+              }
+              await sbPage.waitForTimeout(1_000);
+            }
+
+            const badgeHiddenAfterClose = await sbPage
+              .getByTestId("navbar-sandbox-presence-badge")
+              .waitFor({state: "hidden", timeout: 15_000})
+              .then(() => true)
+              .catch(() => false);
+            const alertHiddenAfterClose = await sbPage
+              .getByTestId("coach-shared-presence-alert")
+              .waitFor({state: "hidden", timeout: 5_000})
+              .then(() => true)
+              .catch(() => false);
+
+            const teardownAssessment = assessSharedPresenceTeardown({
+              activeBrowsersAfterClose,
+              badgeHiddenAfterClose,
+              alertHiddenAfterClose,
+            });
+            const evidence = teardownAssessment.passed
+              ? ""
+              : await this.screenshotOnFailure(sbPage, "training-sandbox-presence-teardown-failed");
+            return {
+              passed: teardownAssessment.passed,
+              observed: teardownAssessment.summary,
+              evidence,
+            };
+          });
+        } finally {
+          if (!sbCtx2Closed) {
+            await sbCtx2.close().catch(() => {});
+          }
+        }
       }
     } finally {
       await sbCtx.close().catch(() => {});

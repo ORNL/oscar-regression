@@ -112,6 +112,9 @@ async function main(): Promise<number> {
     cargoUffWorkflow: config.cargoUffWorkflow,
     cargoUffSmbConfigured: Boolean(config.cargoUffSmbShare),
     subsystemDiagnosticsWorkflow: config.subsystemDiagnosticsWorkflow,
+    academyWorkflow: config.academyWorkflow,
+    ...(config.academyBaseUrl ? {academyBaseUrl: config.academyBaseUrl} : {}),
+    academyMaxSessions: config.academyMaxSessions,
     federationWorkflow: config.federationWorkflow,
     federationPeerConfigured: Boolean(config.oscarFederatedPeerBaseUrl),
     ...(config.oscarFederatedPeerBaseUrl

@@ -458,6 +458,11 @@ export class BrowserHarness {
     return page;
   }
 
+  playwrightBrowser(): Browser {
+    if (!this.browser) throw new Error("Browser harness is not started");
+    return this.browser;
+  }
+
   async emulatorPage(): Promise<Page> {
     if (!this.emulatorContext) throw new Error("Browser harness is not started");
     const page = await this.emulatorContext.newPage();

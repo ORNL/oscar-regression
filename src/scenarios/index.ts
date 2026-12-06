@@ -295,6 +295,9 @@ import {
   multiNodeFederation as _multiNodeFederation,
 } from "./sandbox-webrelay-federation.js";
 import {
+  academyMultiTenant as _academyMultiTenant,
+} from "./academy-multi-tenant.js";
+import {
   concurrencyStress as _concurrencyStress,
 } from "./concurrency.js";
 
@@ -369,6 +372,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
   async runtimeExtensions(): Promise<void> { return _runtimeExtensions.call(this); }
   async cargoUffAdjudication(): Promise<void> { return _cargoUffAdjudication.call(this); }
   async trainingSandbox(): Promise<void> { return _trainingSandbox.call(this); }
+  async academyMultiTenant(): Promise<void> { return _academyMultiTenant.call(this); }
   async resolveRunnerOutboundIp(targetHost: string): Promise<string> { return _resolveRunnerOutboundIp.call(this, targetHost); }
   async laneWebRelay(): Promise<void> { return _laneWebRelay.call(this); }
   async clickSpaNavItem(page: Page, testId: string, expectedPathname: string): Promise<void> { return _clickSpaNavItem.call(this, page, testId, expectedPathname); }
@@ -432,6 +436,9 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await this.scenario("storage-health", () => this.storageHealth());
     await this.scenario("ten-year-scale", () => this.tenYearScale());
     await this.scenario("concurrency-stress", () => this.concurrencyStress());
+    if (this.config.profile === "smoke" && this.config.scenarioFilter.has("academy-multi-tenant")) {
+      await this.scenario("academy-multi-tenant", () => this.academyMultiTenant());
+    }
   }
 
   /** Windows 11 + WSL 2 acceptance profile: cross-platform UI, API, diagnostics, extensions, Cargo UFF, 10-year scale, concurrency & optional live adjudication parity. */
@@ -539,10 +546,14 @@ export class RegressionScenarios extends RegressionScenariosBase {
           },
         ]));
 
-        // Phase 3: isolated ephemeral Training Sandbox (:8444)
+        // Phase 3: isolated ephemeral Training Sandbox (:8444) and opt-in Multi-Tenant Academy
         const beforePhase3 = this.reporter.functional.filter((item) => item.status === "incorrect").length;
         if (!this.phaseFailedGate("mutating-no-restart", "ephemeral-sandbox", beforePhase2)) {
           await this.scenario("training-sandbox", () => this.trainingSandbox());
+          if (this.config.academyWorkflow === "enabled" ||
+              this.config.scenarioFilter.has("academy-multi-tenant")) {
+            await this.scenario("academy-multi-tenant", () => this.academyMultiTenant());
+          }
         }
 
         // Phase 4: whole-deployment restart & storage lifecycle (always last)
