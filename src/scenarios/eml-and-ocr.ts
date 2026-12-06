@@ -220,6 +220,8 @@ import type {ScenarioRunnerHost} from "./index.js";
 export interface VaadinLocatorLike {
   filter(options: {hasText: RegExp}): VaadinLocatorLike;
   first(): VaadinLocatorLike;
+  last?(): VaadinLocatorLike;
+  count?(): Promise<number>;
   isVisible(): Promise<boolean>;
   click(options?: {timeout?: number}): Promise<void>;
   waitFor(options?: {state?: "visible" | "hidden" | "attached" | "detached"; timeout?: number}): Promise<void>;
@@ -273,7 +275,10 @@ export async function clickVaadinSaveAndConfirm(
     return {clicked: false, attempts: 0};
   }
 
-  const confirmYes = page.locator(".v-window .v-button").filter({hasText: /\bYes\b/i}).first();
+  const confirmButtons = page.locator(".v-window .v-button").filter({hasText: /\bYes\b/i});
+  const confirmYes = typeof confirmButtons.last === "function"
+    ? confirmButtons.last()
+    : confirmButtons.first();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     await dismissNotifications();
@@ -286,7 +291,16 @@ export async function clickVaadinSaveAndConfirm(
       .then(() => true)
       .catch(() => false);
     if (confirmAppeared) {
+      const stackedCount = typeof confirmButtons.count === "function"
+        ? Math.min(3, Math.max(1, await confirmButtons.count().catch(() => 1)))
+        : 1;
       await confirmYes.click({timeout: confirmTimeoutMs});
+      // Drain any stacked Vaadin confirmation modals behind the topmost window.
+      for (let extra = 1; extra < stackedCount; extra++) {
+        await wait(200);
+        if (!(await confirmYes.isVisible().catch(() => false))) break;
+        await confirmYes.click({timeout: confirmTimeoutMs}).catch(() => undefined);
+      }
       if (postConfirmDelayMs > 0) {
         await wait(postConfirmDelayMs);
       }
