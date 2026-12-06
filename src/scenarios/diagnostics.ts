@@ -2215,10 +2215,31 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         }> => {
           await this.goto(page, route);
           const tab = page.getByTestId(tabTestId);
-          const visible = await tab
-            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          let visible = await tab
+            .waitFor({state: "visible", timeout: Math.min(this.config.uiTimeoutMs, 5_000)})
             .then(() => true)
             .catch(() => false);
+          let overflowItemTestId: string | null = null;
+          let moreBtnTestId: string | null = null;
+          if (!visible && route === "/users" && tabTestId === OPERATOR_ASSESSMENT_UI_TESTIDS.usersTab) {
+            moreBtnTestId = "users-tabs-more-btn";
+            overflowItemTestId = "users-more-item-6";
+          } else if (!visible && route === "/national-view" && tabTestId === OPERATOR_ASSESSMENT_UI_TESTIDS.nationalTab) {
+            moreBtnTestId = "national-tabs-more-btn";
+            overflowItemTestId = "national-more-item-oversight";
+          }
+
+          if (!visible && moreBtnTestId && overflowItemTestId) {
+            const moreBtn = page.getByTestId(moreBtnTestId);
+            if (await moreBtn.isVisible().catch(() => false)) {
+              await moreBtn.click().catch(() => undefined);
+              visible = await page
+                .getByTestId(overflowItemTestId)
+                .waitFor({state: "visible", timeout: 5_000})
+                .then(() => true)
+                .catch(() => false);
+            }
+          }
           if (!visible) return {visible: false, clicked: false, rendered: false};
 
           const oaResponsePromise = page
@@ -2227,7 +2248,11 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
               {timeout: 15_000},
             )
             .catch(() => null);
-          await tab.click();
+          if (overflowItemTestId) {
+            await page.getByTestId(overflowItemTestId).click();
+          } else {
+            await tab.click();
+          }
           const clicked = await poll(
             async () => {
               const selected = await tab.getAttribute("aria-selected").catch(() => null);
