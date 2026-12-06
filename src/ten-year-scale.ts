@@ -1935,15 +1935,27 @@ async function runOfflineLaneBulkDialogResilienceCheck(
     let hasRow = false;
     let primaryFilterErr: unknown;
 
+    const gridLoadingOverlay = page.locator(".MuiDataGrid-overlay").first();
+    const waitForGridSettled = async (timeoutMs = 8_000): Promise<void> => {
+      await gridLoadingOverlay.waitFor({state: "hidden", timeout: timeoutMs}).catch(() => undefined);
+    };
+
     // Pass 1: Fast check on primary offline lane without additional filter conditions.
     if (candidateLanes.length > 0) {
       const primary = candidateLanes[0]!;
       try {
         await ctx.applyLaneEventFilter(page, undefined, primary);
-        const found = await selectableCheckbox.waitFor({state: "visible", timeout: 6_000})
+        await waitForGridSettled();
+        const primarySelectable = page
+          .locator(".MuiDataGrid-row")
+          .filter({hasText: primary})
+          .locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])')
+          .first();
+        const found = await primarySelectable.waitFor({state: "visible", timeout: 4_000})
           .then(() => true)
           .catch(() => false);
         if (found) {
+          chosenCheckbox = primarySelectable;
           activeLaneLabel = primary;
           hasRow = true;
         }
@@ -1963,14 +1975,21 @@ async function runOfflineLaneBulkDialogResilienceCheck(
             operator: "Equals",
             laneLabel: candidate,
           });
+          await waitForGridSettled();
         } catch {
           continue;
         }
-        const found = await selectableCheckbox.waitFor({
+        const candidateSelectable = page
+          .locator(".MuiDataGrid-row")
+          .filter({hasText: candidate})
+          .locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])')
+          .first();
+        const found = await candidateSelectable.waitFor({
           state: "visible",
           timeout: candidate === laneLabel ? 8_000 : 4_000,
         }).then(() => true).catch(() => false);
         if (found) {
+          chosenCheckbox = candidateSelectable;
           activeLaneLabel = candidate;
           hasRow = true;
           break;
@@ -1992,10 +2011,12 @@ async function runOfflineLaneBulkDialogResilienceCheck(
         excludedReservedApplied = false;
       }
       if (excludedReservedApplied) {
+        await waitForGridSettled();
         const found = await selectableCheckbox.waitFor({state: "visible", timeout: 8_000})
           .then(() => true)
           .catch(() => false);
         if (found) {
+          chosenCheckbox = selectableCheckbox;
           activeLaneLabel = `non-${ctx.config.testLaneLabel} (unadjudicated)`;
           hasRow = true;
         }
@@ -2003,6 +2024,7 @@ async function runOfflineLaneBulkDialogResilienceCheck(
       if (!hasRow) {
         try {
           await applyUnadjudicatedAlarmEventFilter(page, ctx.config.uiTimeoutMs);
+          await waitForGridSettled();
           const anyFound = await selectableCheckbox.waitFor({state: "visible", timeout: 8_000})
             .then(() => true)
             .catch(() => false);
