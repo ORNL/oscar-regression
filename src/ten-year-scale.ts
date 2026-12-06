@@ -1939,6 +1939,16 @@ async function runOfflineLaneBulkDialogResilienceCheck(
     const waitForGridSettled = async (timeoutMs = 8_000): Promise<void> => {
       await gridLoadingOverlay.waitFor({state: "hidden", timeout: timeoutMs}).catch(() => undefined);
     };
+    const selectableCheckboxForLane = (targetLane: string) => {
+      const rows = page.locator(".MuiDataGrid-row");
+      if (typeof rows.filter === "function") {
+        return rows
+          .filter({hasText: targetLane})
+          .locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])')
+          .first();
+      }
+      return selectableCheckbox;
+    };
 
     // Pass 1: Fast check on primary offline lane without additional filter conditions.
     if (candidateLanes.length > 0) {
@@ -1946,11 +1956,7 @@ async function runOfflineLaneBulkDialogResilienceCheck(
       try {
         await ctx.applyLaneEventFilter(page, undefined, primary);
         await waitForGridSettled();
-        const primarySelectable = page
-          .locator(".MuiDataGrid-row")
-          .filter({hasText: primary})
-          .locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])')
-          .first();
+        const primarySelectable = selectableCheckboxForLane(primary);
         const found = await primarySelectable.waitFor({state: "visible", timeout: 4_000})
           .then(() => true)
           .catch(() => false);
@@ -1979,11 +1985,7 @@ async function runOfflineLaneBulkDialogResilienceCheck(
         } catch {
           continue;
         }
-        const candidateSelectable = page
-          .locator(".MuiDataGrid-row")
-          .filter({hasText: candidate})
-          .locator('[data-field="__check__"] input[type="checkbox"]:not([disabled])')
-          .first();
+        const candidateSelectable = selectableCheckboxForLane(candidate);
         const found = await candidateSelectable.waitFor({
           state: "visible",
           timeout: candidate === laneLabel ? 8_000 : 4_000,
