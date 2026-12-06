@@ -2967,7 +2967,11 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
                 return null;
               },
               (v): v is {status: number; body: unknown} => v !== null,
-              {timeoutMs: 60_000, intervalMs: 1_000, description: `host-admin ${action} completion`},
+              {
+                timeoutMs: action === "archive-status" || action === "archive-verify" ? 180_000 : 60_000,
+                intervalMs: 1_000,
+                description: `host-admin ${action} completion`,
+              },
             ).catch(() => null);
             if (polled) {
               resultStatus = polled.status;
