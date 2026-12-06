@@ -276,11 +276,26 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         .then(() => true)
         .catch(() => false);
       const tabCount = await page.locator('[role="tablist"] [role="tab"]').count();
-      const uffTabVisible = await page.getByTestId("ext-tab-uff").isVisible().catch(() => false);
-      const diagnosticsTabVisible = !requireDiagnosticsExtension || await page
+      let uffTabVisible = await page.getByTestId("ext-tab-uff").isVisible().catch(() => false);
+      let diagnosticsTabVisible = !requireDiagnosticsExtension || await page
         .getByTestId("extensions-tab-diagnostics")
         .isVisible()
         .catch(() => false);
+      // v4.3.0+ uses <OverflowTabs>: at standard desktop widths, trailing tabs (#7 UFF, #8 Diagnostics)
+      // move into the accessible "⋯" overflow popover (ext-tabs-more-btn -> ext-more-item-<domain>).
+      if (!uffTabVisible || !diagnosticsTabVisible) {
+        const moreBtn = page.getByTestId("ext-tabs-more-btn");
+        if (await moreBtn.isVisible().catch(() => false)) {
+          await moreBtn.click().catch(() => undefined);
+          if (!uffTabVisible) {
+            uffTabVisible = await page.getByTestId("ext-more-item-uff").isVisible().catch(() => false);
+          }
+          if (!diagnosticsTabVisible) {
+            diagnosticsTabVisible = await page.getByTestId("ext-more-item-diagnostics").isVisible().catch(() => false);
+          }
+          await page.keyboard.press("Escape").catch(() => undefined);
+        }
+      }
       const tplRes = await page.context().request.get(
         this.viewerUrl("/sensorhub/oscar/extensions/templates/ocr-pack.zip"),
       );
@@ -1720,8 +1735,16 @@ export async function cargoUffAdjudication(this: ScenarioRunnerHost): Promise<vo
       }, async () => {
         await this.goto(page, "/extensions");
         const uffTab = page.getByTestId("ext-tab-uff");
-        await uffTab.waitFor({timeout: this.config.uiTimeoutMs});
-        await uffTab.click();
+        if (await uffTab.isVisible().catch(() => false)) {
+          await uffTab.click();
+        } else {
+          const moreBtn = page.getByTestId("ext-tabs-more-btn");
+          await moreBtn.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          await moreBtn.click();
+          const moreItem = page.getByTestId("ext-more-item-uff");
+          await moreItem.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          await moreItem.click();
+        }
 
         const enabledInput = page.getByTestId("uff-ext-enabled-checkbox").locator('input[type="checkbox"]');
         if (!(await enabledInput.isChecked())) {
