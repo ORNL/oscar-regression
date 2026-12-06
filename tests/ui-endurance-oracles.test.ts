@@ -325,6 +325,7 @@ test("parseUiEnduranceCliArgs defaults to 4 bounded cycles and supports continuo
   assert.equal(boundedDefault.scopedHoldCycles, 1);
   assert.equal(boundedDefault.operatorRecycleCycles, DEFAULT_OPERATOR_RECYCLE_CYCLES);
   assert.equal(boundedDefault.readOnlyWallboard, false);
+  assert.equal(boundedDefault.includeReservedLane, false);
 
   const daemon = parseUiEnduranceCliArgs(
     [
@@ -1114,4 +1115,135 @@ test("ten-year seeder EventAndBucketsGenerator emits yellowLightMessage between 
     generatorSource,
     /\\"vehicleLength\\":%\.2f," \+\s*\n\s*"\\"yellowLightMessage\\":\\"\\",\\"sourceCount\\":0,\\"sources\\":\[\],/,
   );
+});
+
+test("includeReservedLane CLI flag and OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE opt-in enable all-lanes adjudication safely", () => {
+  // Default remains false so reserved-lane exclusion safety is unchanged
+  assert.equal(parseUiEnduranceCliArgs([], {}).includeReservedLane, false);
+  assert.equal(
+    parseUiEnduranceCliArgs([], {OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE: "false"}).includeReservedLane,
+    false,
+  );
+  assert.equal(
+    parseUiEnduranceCliArgs([], {OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE: "0"}).includeReservedLane,
+    false,
+  );
+  assert.equal(
+    parseUiEnduranceCliArgs([], {OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE: ""}).includeReservedLane,
+    false,
+  );
+
+  // Explicit CLI switch enables includeReservedLane and rejects duplicates
+  assert.equal(parseUiEnduranceCliArgs(["--include-reserved-lane"], {}).includeReservedLane, true);
+  assert.throws(
+    () => parseUiEnduranceCliArgs(["--include-reserved-lane", "--include-reserved-lane"], {}),
+    /Duplicate argument --include-reserved-lane/,
+  );
+
+  // Environment variable accepts 1/true/yes/on (case-insensitive)
+  for (const truthy of ["1", "true", "TRUE", "yes", "Yes", "on"]) {
+    assert.equal(
+      parseUiEnduranceCliArgs([], {OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE: truthy}).includeReservedLane,
+      true,
+      `Expected OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE=${truthy} to enable includeReservedLane`,
+    );
+  }
+  assert.equal(
+    parseUiEnduranceCliArgs([], {UI_ENDURANCE_INCLUDE_RESERVED_LANE: "yes"}).includeReservedLane,
+    true,
+  );
+  assert.equal(
+    parseUiEnduranceCliArgs([], {
+      OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE: "false",
+      UI_ENDURANCE_INCLUDE_RESERVED_LANE: "true",
+    }).includeReservedLane,
+    false,
+  );
+
+  // selectAdjudicationCandidates with reservedLaneLabel: "" includes Lane50 for single and bulk selection
+  const rowsWithLane50First = [
+    makeRow("Lane50", "501"),
+    makeRow("Lane50", "502"),
+    makeRow("Lane48", "481"),
+  ];
+  const singleAllLanes = selectAdjudicationCandidates({
+    rows: rowsWithLane50First,
+    reservedLaneLabel: "",
+    count: 1,
+  });
+  assert.equal(singleAllLanes.length, 1);
+  assert.equal(singleAllLanes[0]?.laneId, "Lane50");
+  assert.equal(singleAllLanes[0]?.occupancyCount, "501");
+
+  const bulkAllLanes = selectAdjudicationCandidates({
+    rows: rowsWithLane50First,
+    reservedLaneLabel: "",
+    count: MAX_BULK_ADJUDICATION_ROWS,
+  });
+  assert.deepEqual(
+    bulkAllLanes.map((r) => `${r.laneId}#${r.occupancyCount}`),
+    ["Lane50#501", "Lane50#502"],
+  );
+
+  // Default reservedLaneLabel: "Lane50" still strictly excludes Lane50
+  const singleExcluded = selectAdjudicationCandidates({
+    rows: rowsWithLane50First,
+    reservedLaneLabel: "Lane50",
+    count: 1,
+  });
+  assert.deepEqual(
+    singleExcluded.map((r) => `${r.laneId}#${r.occupancyCount}`),
+    ["Lane48#481"],
+  );
+  const bulkExcluded = selectAdjudicationCandidates({
+    rows: rowsWithLane50First,
+    reservedLaneLabel: "Lane50",
+    count: MAX_BULK_ADJUDICATION_ROWS,
+  });
+  assert.deepEqual(
+    bulkExcluded.map((r) => `${r.laneId}#${r.occupancyCount}`),
+    ["Lane48#481"],
+  );
+
+  // shouldEnableNewestFirstFallback treats Lane50 as eligible when reservedLaneLabel is ""
+  const fifteenLane50 = Array.from({length: 15}, (_, idx) => makeRow("Lane50", String(idx + 1), "Neutron"));
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fifteenLane50,
+      reservedLaneLabel: "",
+      requiredCount: 2,
+      totalRowCount: 185,
+      newestFirstActive: false,
+    }),
+    false,
+  );
+  // Empty laneId rows do not falsely count as reserved-lane crowding when reservedLaneLabel is ""
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: [makeRow("", "1", "Gamma")],
+      reservedLaneLabel: "",
+      requiredCount: 1,
+      totalRowCount: 50,
+      newestFirstActive: false,
+    }),
+    false,
+  );
+
+  // filterOperatorViewsForAdjudicateLanes keeps Lane50-only views when reservedLaneLabel is ""
+  const onlyLane45And50 = new Set(["Lane45", "Lane50"]);
+  const allActiveViews = filterOperatorViewsForAdjudicateLanes({
+    configuredViews: REQUIRED_OPERATIONAL_VIEW_KEYS,
+    lanesByView: canonicalOracle.lanesByView,
+    adjudicateLanes: onlyLane45And50,
+    reservedLaneLabel: "",
+  });
+  assert.deepEqual(allActiveViews, ["pedestrian", "entrance", "exit"]);
+
+  // Static wiring guard: ui-endurance.ts routes every reserved-lane check through getEffectiveReservedLaneLabel()
+  const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
+  assert.match(runnerSrc, /getEffectiveReservedLaneLabel\(\)/);
+  assert.doesNotMatch(runnerSrc, /reservedLaneLabel:\s*this\.config\.testLaneLabel/);
+  assert.doesNotMatch(runnerSrc, /!==\s*this\.config\.testLaneLabel/);
+  assert.match(runnerSrc, /reservedLaneExcluded:\s*effectiveReservedLaneLabel \|\| "none"/);
+  assert.match(runnerSrc, /all lanes enabled \(including \\`\$\{this\.config\.testLaneLabel\}\\`\)/);
 });

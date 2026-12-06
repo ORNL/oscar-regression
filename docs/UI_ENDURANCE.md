@@ -12,7 +12,7 @@ Two isolated browser contexts run concurrently:
    - **Tab 1 — Unscoped Dashboard (`/`)**: Never reloads across the entire run (`window.__oscarUnscopedMountId` verified every cycle). Validates all configured `LaneStatus` cards, `/manifest.json`, `/sw.js` activation, live MQTT `EventTable` Page-0 population (`assessPageZeroAlarmVisibility`), live `alarm-notification-*` emission, and Chrome DevTools Protocol memory/DOM/listener metrics (`JSHeapUsedSize`, `Nodes`, `JSEventListeners`).
    - **Tab 2 — Scoped Operational View (`/?view=<viewKey>`)**: Holds long-lived WebSocket subscriptions across multi-cycle view epochs rotating through all 7 canonical operational views (`east-gate`, `west-gate`, `north-gate`, `south-gate`, `pedestrian`, `entrance`, `exit`). Enforces fail-closed scope isolation (`assessScopedViewIsolation`) across `LaneStatus` cards, `EventTable` rows, and Service Worker notification payloads (`data.viewKey`).
 
-2. **Operator Workstation Context (`operatorContext`)** — continuously exercises every adjudication surface across both unscoped and scoped views while strictly excluding `TEST_LANE_LABEL` (`Lane50`), recycling only the operator page tab every `--operator-recycle-cycles` (default `12`) so native Chromium `<video>` media buffers stay flat across multi-day runs while `wallboardContext` and `operatorContext` cookies/Service Worker remain untouched, and yielding automatically whenever `/run/lock/oscar-regression-suite/suite.lock` is held by a regression run:
+2. **Operator Workstation Context (`operatorContext`)** — continuously exercises every adjudication surface across both unscoped and scoped views while strictly excluding `TEST_LANE_LABEL` (`Lane50`) by default (opt in to all-lanes adjudication with `--include-reserved-lane` or `OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE=true`), recycling only the operator page tab every `--operator-recycle-cycles` (default `12`) so native Chromium `<video>` media buffers stay flat across multi-day runs while `wallboardContext` and `operatorContext` cookies/Service Worker remain untouched, and yielding automatically whenever `/run/lock/oscar-regression-suite/suite.lock` is held by a regression run:
    - **`pwa-notification-detail`**: Inspects live Service Worker `alarm-notification-*` notifications, verifies `dismiss` handling, triggers real `sw.js` `NotificationEvent('notificationclick', { action: 'view-alarm' })` routing into `/event-details?eventId=<obsId>`, and exercises the complete `AdjudicationDetail` form:
      - Empty-code (`Code 0`) submission guard,
      - `Spectroscopic QR Code Scanner` dialog with deterministic camera preview/scan, `Clear All` / `Delete scanned code`, and `MediaStreamTrack` release verification (`activeTrackCount === 0`),
@@ -63,6 +63,14 @@ Mixed live + historical deployments (for example 6 active lanes on top of a 50-l
 ```bash
 OSCAR_UI_ENDURANCE_ADJUDICATE_LANES=Lane45,Lane46,Lane47,Lane48,Lane49,Lane50 \
   ./scripts/run-ui-endurance.sh --continuous
+```
+
+All-lanes adjudication mode (opt in to adjudicating alarms on the reserved `TEST_LANE_LABEL` lane such as `Lane50` alongside all other lanes when no concurrent reserved-lane fault-injection run is active):
+
+```bash
+./scripts/run-ui-endurance.sh --continuous --include-reserved-lane
+# or:
+OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE=true ./scripts/run-ui-endurance.sh --continuous
 ```
 
 ## Output Artifacts

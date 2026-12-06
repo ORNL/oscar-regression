@@ -595,6 +595,10 @@ class UiEnduranceRunner {
     return resolveAdjudicationLanes(viewAllowedLanes, this.options.adjudicateLanes);
   }
 
+  private getEffectiveReservedLaneLabel(): string {
+    return this.options.includeReservedLane ? "" : this.config.testLaneLabel;
+  }
+
   private rememberNotificationTag(tag: string): void {
     if (!this.seenWallboardNotificationTags.has(tag)) {
       this.uniqueNotificationTagCount += 1;
@@ -1615,9 +1619,10 @@ class UiEnduranceRunner {
     if (!btnVisible) return [...params.rows];
     const newestFirstActive = (await newestFirstBtn.getAttribute("aria-pressed").catch(() => null)) === "true";
     const totalRowCount = await this.readTotalRowCount(page);
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
     const shouldToggle = shouldEnableNewestFirstFallback({
       rows: params.rows,
-      reservedLaneLabel: this.config.testLaneLabel,
+      reservedLaneLabel: effectiveReservedLaneLabel,
       ...(params.allowedLanes ? {allowedLanes: params.allowedLanes} : {}),
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
       requiredCount: params.requiredCount,
@@ -2495,6 +2500,7 @@ class UiEnduranceRunner {
           }
 
           let linkedAdjTag = "linkedAdj=none";
+          const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
           const openCorrelatedCandidate = inScopePasses.find((p) => {
             const pLane = String(p.laneName ?? "").trim();
             const pObsId = String(p.occupancyObsId ?? "").trim();
@@ -2505,7 +2511,7 @@ class UiEnduranceRunner {
               pObsId.length > 0 &&
               pObsId !== observationId &&
               pLane.length > 0 &&
-              pLane !== this.config.testLaneLabel &&
+              (!effectiveReservedLaneLabel || pLane !== effectiveReservedLaneLabel) &&
               (!this.options.adjudicateLanes || this.options.adjudicateLanes.has(pLane))
             );
           });
@@ -2701,6 +2707,11 @@ class UiEnduranceRunner {
       for (const n of await reg.getNotifications()) n.close();
     });
 
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
+    const candidateScopeDesc = effectiveReservedLaneLabel
+      ? "non-reserved unadjudicated"
+      : "eligible unadjudicated";
+
     let targetNotification: PwaNotificationSnapshot;
     try {
       const found = await poll(
@@ -2711,7 +2722,7 @@ class UiEnduranceRunner {
               n.tag.startsWith("alarm-notification-") &&
               Boolean(n.eventId) &&
               Boolean(n.laneId) &&
-              n.laneId !== this.config.testLaneLabel &&
+              (!effectiveReservedLaneLabel || n.laneId !== effectiveReservedLaneLabel) &&
               (!candidateAllowedLanes || candidateAllowedLanes.has(n.laneId)) &&
               !this.recentlyAdjudicatedKeys.has(`obs:${n.eventId}`) &&
               !this.recentlyAdjudicatedKeys.has(n.eventId) &&
@@ -2724,7 +2735,7 @@ class UiEnduranceRunner {
       if (!found) throw new Error("Live PWA notification was not found");
       targetNotification = found;
     } catch {
-      // Fallback: pick a live non-reserved row on the page, resolve its observationId, and
+      // Fallback: pick a live eligible row on the page, resolve its observationId, and
       // emit via NotificationTemplates-compatible ServiceWorker registration so sw.js's
       // notificationclick handler is still exercised end-to-end.
       const initialRows = await poll(
@@ -2739,13 +2750,13 @@ class UiEnduranceRunner {
       });
       const candidates = selectAdjudicationCandidates({
         rows,
-        reservedLaneLabel: this.config.testLaneLabel,
+        reservedLaneLabel: effectiveReservedLaneLabel,
         ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
         recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
         count: 1,
       });
       const chosen = candidates[0];
-      if (!chosen) throw new Error("No non-reserved unadjudicated alarm available for PWA routing");
+      if (!chosen) throw new Error(`No ${candidateScopeDesc} alarm available for PWA routing`);
       const obsId = await this.resolveObservationIdForLaneOccupancy(
         this.operatorContext.request,
         chosen.laneId,
@@ -2924,6 +2935,11 @@ class UiEnduranceRunner {
       }
     }
 
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
+    const candidateScopeDesc = effectiveReservedLaneLabel
+      ? "non-reserved unadjudicated"
+      : "eligible unadjudicated";
+
     const candidateRows = await this.maybeEnableNewestFirstForCandidates(page, {
       rows,
       ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
@@ -2931,14 +2947,14 @@ class UiEnduranceRunner {
     });
     const candidates = selectAdjudicationCandidates({
       rows: candidateRows,
-      reservedLaneLabel: this.config.testLaneLabel,
+      reservedLaneLabel: effectiveReservedLaneLabel,
       ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
       count: 1,
     });
     const initialTarget = candidates[0];
     if (!initialTarget) {
-      throw new Error(`No non-reserved unadjudicated alarm found on Page 0 of view=${viewKey}`);
+      throw new Error(`No ${candidateScopeDesc} alarm found on Page 0 of view=${viewKey}`);
     }
     let target = initialTarget;
 
@@ -2972,14 +2988,14 @@ class UiEnduranceRunner {
       const freshRows = await this.readRenderedRows(page);
       const freshCandidates = selectAdjudicationCandidates({
         rows: freshRows,
-        reservedLaneLabel: this.config.testLaneLabel,
+        reservedLaneLabel: effectiveReservedLaneLabel,
         ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
         recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
         count: 1,
       });
       const nextTarget = freshCandidates[0];
       if (!nextTarget) {
-        throw new Error(`No non-reserved unadjudicated alarm visible after refresh on Page 0 of view=${viewKey}`);
+        throw new Error(`No ${candidateScopeDesc} alarm visible after refresh on Page 0 of view=${viewKey}`);
       }
       target = nextTarget;
       observationId = await this.resolveObservationIdForLaneOccupancy(
@@ -3134,24 +3150,29 @@ class UiEnduranceRunner {
       : undefined;
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
-    // Pick a fresh non-reserved unadjudicated alarm from ConSys (excluding reserved lane from
-    // early tier-saturation cutoff so reserved Neutron alarms never hide non-reserved Gamma alarms)
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
+    const candidateScopeDesc = effectiveReservedLaneLabel
+      ? "non-reserved unadjudicated"
+      : "eligible unadjudicated";
+
+    // Pick a fresh eligible unadjudicated alarm from ConSys (excluding reserved lane from
+    // early tier-saturation cutoff when reserved-lane exclusion is active)
     const topCandidates = await this.fetchTopPrioritySnapshot(
       this.operatorContext.request,
       candidateAllowedLanes,
       undefined,
-      this.config.testLaneLabel,
+      effectiveReservedLaneLabel,
     );
     const chosenList = selectAdjudicationCandidates({
       rows: topCandidates,
-      reservedLaneLabel: this.config.testLaneLabel,
+      reservedLaneLabel: effectiveReservedLaneLabel,
       ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
       recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
       count: 1,
     });
     const target = chosenList[0];
     if (!target) {
-      throw new Error("No non-reserved unadjudicated alarm available in ConSys for event-log workflow");
+      throw new Error(`No ${candidateScopeDesc} alarm available in ConSys for event-log workflow`);
     }
 
     const eventLogPath = viewKey
@@ -3526,6 +3547,11 @@ class UiEnduranceRunner {
     let obsId2 = "";
     let clearSelectionVerified = false;
 
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
+    const candidateScopeDesc = effectiveReservedLaneLabel
+      ? "non-reserved unadjudicated"
+      : "eligible unadjudicated";
+
     for (let attempt = 1; attempt <= MAX_BULK_SELECTION_ATTEMPTS; attempt++) {
       const candidates = await poll(
         async () => {
@@ -3538,7 +3564,7 @@ class UiEnduranceRunner {
           });
           return selectAdjudicationCandidates({
             rows,
-            reservedLaneLabel: this.config.testLaneLabel,
+            reservedLaneLabel: effectiveReservedLaneLabel,
             ...(candidateAllowedLanes ? {allowedLanes: candidateAllowedLanes} : {}),
             recentlyAdjudicatedKeys: this.recentlyAdjudicatedKeys,
             count: MAX_BULK_ADJUDICATION_ROWS,
@@ -3548,7 +3574,7 @@ class UiEnduranceRunner {
         {
           timeoutMs: 45_000,
           intervalMs: 750,
-          description: `${MAX_BULK_ADJUDICATION_ROWS} non-reserved unadjudicated rows for bounded bulk adjudication`,
+          description: `${MAX_BULK_ADJUDICATION_ROWS} ${candidateScopeDesc} rows for bounded bulk adjudication`,
         },
       );
 
@@ -3696,6 +3722,10 @@ class UiEnduranceRunner {
     const lastHeap = this.latestUnscopedHeapMb;
     const viewsCovered = [...this.scopedViewsVerified];
     const workflowsCovered = [...this.workflowsVerified];
+    const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
+    const laneScopeSummary = effectiveReservedLaneLabel
+      ? `reserved lane \`${effectiveReservedLaneLabel}\` excluded`
+      : `all lanes enabled (including \`${this.config.testLaneLabel}\`)`;
 
     const summary = {
       runId: this.runId,
@@ -3723,7 +3753,8 @@ class UiEnduranceRunner {
         failed: failedCycles,
         skipped: skippedCycles,
         workflowsVerified: workflowsCovered,
-        reservedLaneExcluded: this.config.testLaneLabel,
+        includeReservedLane: this.options.includeReservedLane,
+        reservedLaneExcluded: effectiveReservedLaneLabel || "none",
         ...(this.options.adjudicateLanes && this.options.adjudicateLanes.size > 0
           ? {adjudicateLanesFilter: [...this.options.adjudicateLanes]}
           : {}),
@@ -3752,7 +3783,7 @@ class UiEnduranceRunner {
       `- **PWA Service Worker (\`/sw.js\` + SPKI TLS Pinning):** \`${this.pwaManifestVerified ? "ACTIVATED" : "NOT_READY"}\` (\`${this.spkiCount}\` SPKI pin(s), \`${this.uniqueNotificationTagCount}\` unique live alarm notification tags)`,
       `- **Wallboard Samples:** \`${this.totalWallboardSamples - failedWallboards}/${this.totalWallboardSamples} PASS\` (unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\`)`,
       `- **Scoped Views Verified:** \`${viewsCovered.join(", ") || "none"}\``,
-      `- **Adjudication Workflows:** \`${passedCycles} passed\`, \`${failedCycles} failed\`, \`${skippedCycles} skipped\` (workflows: \`${workflowsCovered.join(", ") || "none"}\`; reserved lane \`${this.config.testLaneLabel}\` excluded)`,
+      `- **Adjudication Workflows:** \`${passedCycles} passed\`, \`${failedCycles} failed\`, \`${skippedCycles} skipped\` (workflows: \`${workflowsCovered.join(", ") || "none"}\`; ${laneScopeSummary})`,
       `- **Secondary-Inspection Spectra:** \`${this.spectroscopicCatalog.samples.length}\` sample(s) in \`${this.spectroscopicCatalog.directory}\` (\`${this.spectroscopicUploadsCompleted}\` uploaded; spectroscopic secondaries completed: \`${this.spectroscopicSecondariesCompleted}\`; WebID selections: \`${this.webIdIsotopeSelections}\`; OSCAR N42 device selections: \`${this.deviceIsotopeSelections}\`; nuisance/background Code 7: \`${this.nuisanceBackgroundSelections}\`)`,
       `- **Browser/HTTP Errors:** \`${hardErrors}\` error(s), \`${summary.errors.warningCount}\` warning(s)`,
       ``,
@@ -3843,11 +3874,12 @@ class UiEnduranceRunner {
       const configuredViews = nonEmptyOracleViews.length > 0
         ? nonEmptyOracleViews
         : ["east-gate"];
+      const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
       const operatorViews = filterOperatorViewsForAdjudicateLanes({
         configuredViews,
         lanesByView: this.config.laneConfigOracle?.lanesByView,
         adjudicateLanes: this.options.adjudicateLanes,
-        reservedLaneLabel: this.config.testLaneLabel,
+        reservedLaneLabel: effectiveReservedLaneLabel,
       });
 
       for (let cycleIndex = 0; !this.stopRequested; cycleIndex++) {
@@ -3936,7 +3968,7 @@ class UiEnduranceRunner {
             } catch (error) {
               const message = describeError(error);
               const isIdleEmptyQueue =
-                /No non-reserved unadjudicated alarm|Timed out waiting for \d+ non-reserved unadjudicated rows/i.test(
+                /No (?:non-reserved |eligible )?unadjudicated alarm|Timed out waiting for \d+ (?:non-reserved |eligible )?unadjudicated rows/i.test(
                   message,
                 );
               if (isIdleEmptyQueue) {

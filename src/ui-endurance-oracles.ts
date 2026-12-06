@@ -181,6 +181,7 @@ export interface UiEnduranceCliOptions {
   readonly operatorRecycleCycles: number;
   readonly wallboardSettleMs: number;
   readonly readOnlyWallboard: boolean;
+  readonly includeReservedLane: boolean;
   readonly spectraDir?: string;
   readonly adjudicateLanes?: ReadonlySet<string>;
 }
@@ -454,7 +455,7 @@ export function filterOperatorViewsForAdjudicateLanes(params: {
   const reserved = params.reservedLaneLabel?.trim() ?? "";
   const nonReservedActive = params.configuredViews.filter((viewKey) => {
     const lanes = params.lanesByView!.get(viewKey) ?? [];
-    return lanes.some((lane) => params.adjudicateLanes!.has(lane) && lane !== reserved);
+    return lanes.some((lane) => params.adjudicateLanes!.has(lane) && (!reserved || lane !== reserved));
   });
   if (nonReservedActive.length > 0) {
     return nonReservedActive;
@@ -731,8 +732,9 @@ export function assessScopedViewIsolation(params: {
 }
 
 /**
- * Selects non-reserved unadjudicated alarm candidates for operator adjudication,
- * strictly excluding `reservedLaneLabel` (`Lane50`) and bounding bulk selection to `<= 2`.
+ * Selects unadjudicated alarm candidates for operator adjudication, excluding
+ * `reservedLaneLabel` when non-empty (default `Lane50`; pass `""` to include all lanes)
+ * and bounding bulk selection to `<= 2`.
  */
 export function selectAdjudicationCandidates<
   T extends {laneId: string; occupancyCount: string; observationId?: string; rowKey?: string},
@@ -752,7 +754,7 @@ export function selectAdjudicationCandidates<
 
   for (const row of params.rows) {
     const lane = row.laneId.trim();
-    if (!lane || lane === reserved) continue;
+    if (!lane || (reserved.length > 0 && lane === reserved)) continue;
     if (params.allowedLanes && !params.allowedLanes.has(lane)) continue;
     const laneOccKey = `${lane}#${String(row.occupancyCount).trim()}`;
     const obsId = (row.observationId ?? "").trim() || extractDurableObservationIdFromRowKey(row.rowKey);
@@ -874,7 +876,7 @@ export function parseUiEnduranceCliArgs(
     "--spectra-dir",
     "--adjudicate-lanes",
   ]);
-  const switchFlags = new Set(["--continuous", "--read-only-wallboard"]);
+  const switchFlags = new Set(["--continuous", "--read-only-wallboard", "--include-reserved-lane"]);
 
   for (let index = 0; index < args.length; index++) {
     const token = args[index] ?? "";
@@ -927,6 +929,12 @@ export function parseUiEnduranceCliArgs(
     ["1", "true", "yes", "on"].includes((env.UI_ENDURANCE_CONTINUOUS ?? "").trim().toLowerCase());
   const readOnlyWallboard = booleanFlags.has("--read-only-wallboard") ||
     ["1", "true", "yes", "on"].includes((env.UI_ENDURANCE_READ_ONLY ?? "").trim().toLowerCase());
+  const includeReservedLane = booleanFlags.has("--include-reserved-lane") ||
+    ["1", "true", "yes", "on"].includes(
+      (env.OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE ?? env.UI_ENDURANCE_INCLUDE_RESERVED_LANE ?? "")
+        .trim()
+        .toLowerCase(),
+    );
 
   const effectiveMaxCycles = !continuous && maxCycles === undefined && durationSeconds === undefined
     ? 4
@@ -964,6 +972,7 @@ export function parseUiEnduranceCliArgs(
     operatorRecycleCycles,
     wallboardSettleMs,
     readOnlyWallboard,
+    includeReservedLane,
     ...(rawSpectraDir ? {spectraDir: rawSpectraDir} : {}),
     ...(adjudicateLanes ? {adjudicateLanes} : {}),
   };
@@ -1327,7 +1336,7 @@ export function shouldEnableNewestFirstFallback(params: {
   const reserved = params.reservedLaneLabel.trim();
   const hasCrowdingRowsOnPage = params.rows.some((row) => {
     const lane = row.laneId.trim();
-    if (lane === reserved) return true;
+    if (reserved.length > 0 && lane === reserved) return true;
     if (params.allowedLanes && !params.allowedLanes.has(lane)) return true;
     return false;
   });
