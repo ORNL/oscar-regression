@@ -11,6 +11,8 @@ export type Profile =
 
 export type CapabilityMode = "auto" | "required" | "disabled";
 
+export type AcademyWorkflowMode = "disabled" | "enabled";
+
 export type BackupMode = "disabled" | "single";
 
 export type StorageExpectedRelease =
@@ -77,6 +79,12 @@ export interface SuiteConfig {
   cargoUffSmbUsername?: string;
   cargoUffSmbPassword?: string;
   trainingSandboxWorkflow: CapabilityMode;
+  academyWorkflow: AcademyWorkflowMode;
+  academyBaseUrl?: string;
+  academyAccessCode?: string;
+  academyMaxSessions: number;
+  academySshTarget?: string;
+  academyAgentCheck: boolean;
   laneWebRelayWorkflow: CapabilityMode;
   subsystemDiagnosticsWorkflow: CapabilityMode;
   federationWorkflow: CapabilityMode;
@@ -269,6 +277,9 @@ export interface RunMetadata {
   cargoUffWorkflow?: CapabilityMode;
   cargoUffSmbConfigured?: boolean;
   subsystemDiagnosticsWorkflow?: CapabilityMode;
+  academyWorkflow?: AcademyWorkflowMode;
+  academyBaseUrl?: string;
+  academyMaxSessions?: number;
   federationWorkflow?: CapabilityMode;
   federationPeerConfigured?: boolean;
   oscarFederatedPeerBaseUrl?: string;

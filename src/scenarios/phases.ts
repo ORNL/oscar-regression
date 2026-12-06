@@ -63,8 +63,8 @@ export const EXECUTION_PHASES: readonly ExecutionPhaseDefinition[] = [
   },
   {
     phase: "ephemeral-sandbox",
-    description: "Isolated ephemeral Training Sandbox (:8444) and 23-lab 4-language Academy verification",
-    scenarios: ["training-sandbox"],
+    description: "Isolated ephemeral Training Sandbox (:8444) and opt-in Multi-Tenant OSCAR Academy verification",
+    scenarios: ["training-sandbox", "academy-multi-tenant"],
   },
   {
     phase: "storage-lifecycle",

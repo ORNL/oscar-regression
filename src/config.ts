@@ -6,13 +6,13 @@ import {
 } from "./hardening-oracles.js";
 import {assertCanonicalOperationalViewOracle, loadLaneConfigOracle} from "./lane-config.js";
 import {publicObservationId} from "./public-observation-id.js";
-import type {BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
+import type {AcademyWorkflowMode, BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
 
 export const ALL_SCENARIOS = [
   "preflight", "viewer-navigation", "map-national-servers", "sensorhub-admin",
   "status-of-health", "dashboard-health", "subsystem-diagnostics", "lane-video", "event-filtering", "operational-views",
   "reporting", "alarm-transfer", "alarm-transfer-camera", "rpm-connection", "rpm-faults", "rpm-alarms",
-  "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
+  "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "academy-multi-tenant", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
   "runtime-extensions",
   "storage-health", "storage-lifecycle",
   "ten-year-scale",
@@ -117,6 +117,15 @@ function capabilityMode(name: string, fallback: CapabilityMode): CapabilityMode 
     return raw as CapabilityMode;
   }
   throw new Error(`${name} must be auto, required, or disabled`);
+}
+
+function academyWorkflowMode(name: string, fallback: AcademyWorkflowMode): AcademyWorkflowMode {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (raw === "disabled" || raw === "enabled") {
+    return raw;
+  }
+  throw new Error(`${name} must be disabled or enabled`);
 }
 
 function backupMode(name: string, fallback: BackupMode): BackupMode {
@@ -341,6 +350,29 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     throw new Error("CARGO_UFF_SMB_SHARE must not contain control characters");
   }
   const trainingSandboxWorkflow = capabilityMode("TRAINING_SANDBOX_WORKFLOW", "auto");
+  const academyWorkflow = academyWorkflowMode("ACADEMY_WORKFLOW", "disabled");
+  const academyBaseUrlRaw = process.env.ACADEMY_BASE_URL?.trim();
+  let academyBaseUrl: string | undefined;
+  if (academyBaseUrlRaw) {
+    const {value: academyValue, parsed: academyParsed} = serviceUrl("ACADEMY_BASE_URL", true);
+    if (academyParsed.origin === parsed.origin) {
+      throw new Error("ACADEMY_BASE_URL must not have the same origin as OSCAR_BASE_URL");
+    }
+    academyBaseUrl = academyValue;
+  }
+  if (academyWorkflow === "enabled" && !academyBaseUrl) {
+    throw new Error("ACADEMY_WORKFLOW=enabled requires ACADEMY_BASE_URL");
+  }
+  const academyAccessCode = process.env.ACADEMY_ACCESS_CODE?.trim() || undefined;
+  if (academyAccessCode && /[\0\r\n]/.test(academyAccessCode)) {
+    throw new Error("ACADEMY_ACCESS_CODE must not contain control characters");
+  }
+  const academyMaxSessions = boundedInteger("ACADEMY_MAX_SESSIONS", 2, 1, 64);
+  const academySshTarget = process.env.ACADEMY_SSH_TARGET?.trim() || undefined;
+  if (academySshTarget && (/[\0\r\n]/.test(academySshTarget) || academySshTarget.startsWith("-"))) {
+    throw new Error("ACADEMY_SSH_TARGET must be a valid SSH target without control characters or leading '-'");
+  }
+  const academyAgentCheck = boolean("ACADEMY_AGENT_CHECK", Boolean(academySshTarget));
   const laneWebRelayWorkflow = capabilityMode("LANE_WEBRELAY_WORKFLOW", "auto");
   const subsystemDiagnosticsWorkflow = capabilityMode("SUBSYSTEM_DIAGNOSTICS_WORKFLOW", "auto");
   const federationWorkflow = capabilityMode("FEDERATION_WORKFLOW", "auto");
@@ -473,6 +505,12 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     ...(cargoUffSmbUsername ? {cargoUffSmbUsername} : {}),
     ...(cargoUffSmbPassword ? {cargoUffSmbPassword} : {}),
     trainingSandboxWorkflow,
+    academyWorkflow,
+    ...(academyBaseUrl ? {academyBaseUrl} : {}),
+    ...(academyAccessCode ? {academyAccessCode} : {}),
+    academyMaxSessions,
+    ...(academySshTarget ? {academySshTarget} : {}),
+    academyAgentCheck,
     laneWebRelayWorkflow,
     subsystemDiagnosticsWorkflow,
     federationWorkflow,
@@ -672,11 +710,15 @@ export function requiresRemoteSuiteLease(config: SuiteConfig): boolean {
 }
 
 export function suiteReporterSecrets(
-  config: Pick<SuiteConfig, "oscarPassword" | "oscarFederatedPeerPassword" | "cargoUffSmbPassword">,
+  config: Pick<
+    SuiteConfig,
+    "oscarPassword" | "oscarFederatedPeerPassword" | "cargoUffSmbPassword" | "academyAccessCode"
+  >,
 ): string[] {
   return [
     config.oscarPassword,
     ...(config.oscarFederatedPeerPassword ? [config.oscarFederatedPeerPassword] : []),
     ...(config.cargoUffSmbPassword ? [config.cargoUffSmbPassword] : []),
+    ...(config.academyAccessCode ? [config.academyAccessCode] : []),
   ];
 }
