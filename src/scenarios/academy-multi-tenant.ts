@@ -120,6 +120,32 @@ function fingerprintKey(fp: TenantObservationFingerprint): string {
   return `${fp.id}|${fp.phenomenonTime}`;
 }
 
+async function gotoWithNetworkRetry(
+  page: Page,
+  url: string,
+  timeoutMs: number,
+  maxAttempts = 4,
+): Promise<Awaited<ReturnType<Page["goto"]>>> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await page.goto(url, {
+        waitUntil: "domcontentloaded",
+        timeout: timeoutMs,
+      });
+    } catch (error) {
+      lastError = error;
+      const msg = error instanceof Error ? error.message : String(error);
+      const isTransientNetlink = /ERR_NETWORK_CHANGED|ERR_ABORTED|ERR_CONNECTION_RESET/i.test(msg);
+      if (!isTransientNetlink || attempt === maxAttempts) {
+        throw error;
+      }
+      await page.waitForTimeout(450 * attempt);
+    }
+  }
+  throw lastError;
+}
+
 async function createAndAuthenticateAcademySession(options: {
   browser: Browser;
   academyBaseUrl: string;
@@ -149,10 +175,7 @@ async function createAndAuthenticateAcademySession(options: {
       .catch(() => {});
   });
 
-  const initialRes = await page.goto(`${options.academyBaseUrl}/`, {
-    waitUntil: "domcontentloaded",
-    timeout: options.uiTimeoutMs,
-  });
+  const initialRes = await gotoWithNetworkRetry(page, `${options.academyBaseUrl}/`, options.uiTimeoutMs);
   let postLoginHttpStatus = initialRes?.status() ?? 0;
   let postLoginRetryAfter = initialRes?.headers()["retry-after"] ?? null;
 
@@ -166,12 +189,29 @@ async function createAndAuthenticateAcademySession(options: {
     }
     await page.locator("#trainee_id").fill(options.traineeId);
     await page.locator("#access_code").fill(options.accessCode);
-    const [submitResponse] = await Promise.all([
-      page.waitForNavigation({waitUntil: "domcontentloaded", timeout: options.uiTimeoutMs}),
-      page.locator('button[type="submit"]').click(),
-    ]);
-    postLoginHttpStatus = submitResponse?.status() ?? postLoginHttpStatus;
-    postLoginRetryAfter = submitResponse?.headers()["retry-after"] ?? postLoginRetryAfter;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const [submitResponse] = await Promise.all([
+          page.waitForNavigation({waitUntil: "domcontentloaded", timeout: options.uiTimeoutMs}),
+          page.locator('button[type="submit"]').click(),
+        ]);
+        postLoginHttpStatus = submitResponse?.status() ?? postLoginHttpStatus;
+        postLoginRetryAfter = submitResponse?.headers()["retry-after"] ?? postLoginRetryAfter;
+        break;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!/ERR_NETWORK_CHANGED|ERR_ABORTED/i.test(msg) || attempt === 3) {
+          throw error;
+        }
+        await page.waitForTimeout(500 * attempt);
+        if (new URL(page.url()).pathname.startsWith("/_academy/login")) {
+          await page.locator("#trainee_id").fill(options.traineeId);
+          await page.locator("#access_code").fill(options.accessCode);
+        } else {
+          break;
+        }
+      }
+    }
   }
 
   return {
@@ -496,12 +536,17 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
         const res = await fetchSandboxActive(sessionA!.ctx.request, academyBaseUrl);
         if (res.status === 200 && res.payload) {
           afterStageA = res.payload;
-          if (afterStageA.activeTrack === "supervisor" && !afterStageA.stagingInProgress) {
+          if (
+            afterStageA.activeTrack === "supervisor" &&
+            !afterStageA.stagingInProgress &&
+            !afterStageA.busyOccupancy
+          ) {
             break;
           }
         }
         await sessionA!.page.waitForTimeout(750);
       }
+      afterStageA = (await waitForSandboxIdle(sessionA!.ctx.request, academyBaseUrl)) ?? afterStageA;
       const beforeInjectAGamma = afterStageA?.verification?.gammaAlarmCount ?? 0;
       const beforeInjectAOcc = afterStageA?.verification?.totalOccupancies ?? 0;
       const beforeInjectAKeys = new Set(
@@ -509,17 +554,25 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       );
 
       // Inject gamma_alarm on DemoLane01 (laneSlot=1) strictly inside User A's session.
-      const injectRes = await sessionA!.ctx.request.post(`${academyBaseUrl}/sensorhub/oscar/sandbox/inject`, {
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "X-Requested-With": "XMLHttpRequest",
-          Origin: new URL(academyBaseUrl).origin,
-        },
-        data: {scenario: "gamma_alarm", laneSlot: 1},
-      });
-      const injectStatus = injectRes.status();
-      await injectRes.dispose();
+      // Retry transiently if a freshly-staged sample occupancy starts right at the boundary (HTTP 409).
+      let injectStatus = 0;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const injectRes = await sessionA!.ctx.request.post(`${academyBaseUrl}/sensorhub/oscar/sandbox/inject`, {
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            Origin: new URL(academyBaseUrl).origin,
+          },
+          data: {scenario: "gamma_alarm", laneSlot: 1},
+        });
+        injectStatus = injectRes.status();
+        await injectRes.dispose();
+        if (injectStatus === 200 || injectStatus !== 409) {
+          break;
+        }
+        await waitForSandboxIdle(sessionA!.ctx.request, academyBaseUrl, {timeoutMs: 15_000});
+      }
       if (injectStatus !== 200) {
         return {
           passed: false,
@@ -543,10 +596,7 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       }
 
       // Open /event-log for both User A and User B and compare.
-      await sessionA!.page.goto(`${academyBaseUrl}/event-log/`, {
-        waitUntil: "domcontentloaded",
-        timeout: this.config.uiTimeoutMs,
-      });
+      await gotoWithNetworkRetry(sessionA!.page, `${academyBaseUrl}/event-log/`, this.config.uiTimeoutMs);
       await sessionA!.page.waitForFunction(
         () => {
           const text = document.body?.innerText || "";
@@ -557,10 +607,7 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       const userAEventLogText = await sessionA!.page.evaluate(() => document.body?.innerText || "");
       const userAEventLogHasAlarm = /DemoLane01/i.test(userAEventLogText) && /Gamma/i.test(userAEventLogText);
 
-      await sessionB!.page.goto(`${academyBaseUrl}/event-log/`, {
-        waitUntil: "domcontentloaded",
-        timeout: this.config.uiTimeoutMs,
-      });
+      await gotoWithNetworkRetry(sessionB!.page, `${academyBaseUrl}/event-log/`, this.config.uiTimeoutMs);
       await sessionB!.page.waitForTimeout(2_000);
 
       const afterInjectB = (await fetchSandboxActive(sessionB!.ctx.request, academyBaseUrl)).payload;
@@ -637,10 +684,7 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
         let capPageText = await sessionC.page.evaluate(() => document.body?.innerText || "");
 
         // Explicitly verify /_academy/starting capacity status + /_academy/api/status?ensure=1 JSON.
-        const startingRes = await sessionC.page.goto(`${academyBaseUrl}/_academy/starting`, {
-          waitUntil: "domcontentloaded",
-          timeout: this.config.uiTimeoutMs,
-        });
+        const startingRes = await gotoWithNetworkRetry(sessionC.page, `${academyBaseUrl}/_academy/starting`, this.config.uiTimeoutMs);
         if (startingRes && startingRes.status() === 503) {
           capHttpStatus = 503;
           capRetryAfter = startingRes.headers()["retry-after"] ?? capRetryAfter;

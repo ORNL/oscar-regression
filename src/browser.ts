@@ -121,7 +121,13 @@ export class BrowserHarness {
     }
     this.attachContext(this.oscarContext, "viewer");
     this.attachContext(this.emulatorContext, "emulator");
-    await this.authenticateOscar();
+    const academyOnlyRun =
+      this.config.profile === "smoke" &&
+      this.config.scenarioFilter.size === 1 &&
+      this.config.scenarioFilter.has("academy-multi-tenant");
+    if (!academyOnlyRun) {
+      await this.authenticateOscar();
+    }
   }
 
   private async installAlarmTransferCamera(
