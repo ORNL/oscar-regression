@@ -9,7 +9,7 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "../browser.js";
 import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
-import {sshMuxOptions} from "../ssh-mux.js";
+import {isLocalSshTarget, sshMuxOptions} from "../ssh-mux.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -287,6 +287,17 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
     if (!this.config.oscarSshTarget || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(sinceIso)) {
       return null;
     }
+    const logCommand = `docker logs --since '${sinceIso}' oscar-oscar-1 2>&1 || docker logs --since '${sinceIso}' oscar 2>&1`;
+    if (isLocalSshTarget(this.config.oscarSshTarget)) {
+      try {
+        const {stdout} = await execFileAsync("bash", ["-c", logCommand], {
+          maxBuffer: 8 * 1024 * 1024, timeout: 15_000,
+        });
+        return stdout;
+      } catch {
+        return null;
+      }
+    }
     const sshArgs = [
       "-o", "BatchMode=yes",
       "-o", "StrictHostKeyChecking=yes",
@@ -296,7 +307,7 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
         : []),
       this.config.oscarSshTarget,
-      `docker logs --since '${sinceIso}' oscar-oscar-1 2>&1 || docker logs --since '${sinceIso}' oscar 2>&1`,
+      logCommand,
     ];
     try {
       const {stdout} = await execFileAsync("ssh", sshArgs, {maxBuffer: 8 * 1024 * 1024, timeout: 15_000});

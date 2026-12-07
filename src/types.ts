@@ -54,6 +54,7 @@ export interface SuiteConfig {
   oscarLaneConfigPath: string;
   laneConfigOracle?: LaneConfigOracle;
   oscarSshTarget?: string;
+  localLoopbackAcknowledgement?: string;
   sshIdentityFile?: string;
   browserExecutablePath?: string;
   oscarBuildLabel?: string;

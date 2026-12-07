@@ -8,7 +8,7 @@ import {
 } from "./types.js";
 import {isWindowsReleasePath} from "./config.js";
 import {RunReporter} from "./reporter.js";
-import {sshMuxOptions} from "./ssh-mux.js";
+import {isLocalSshTarget, sshMuxOptions} from "./ssh-mux.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -464,6 +464,12 @@ export class MetricsSampler {
   private async ssh(command: string): Promise<string> {
     if (this.executeSsh) return this.executeSsh(command);
     if (!this.config.oscarSshTarget) return "";
+    if (isLocalSshTarget(this.config.oscarSshTarget)) {
+      const {stdout} = await execFileAsync("bash", ["-c", command], {
+        timeout: 20_000, maxBuffer: 4 * 1024 * 1024,
+      });
+      return stdout;
+    }
     const args = [
       "-o", "BatchMode=yes",
       "-o", "StrictHostKeyChecking=yes",

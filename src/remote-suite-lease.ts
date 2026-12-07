@@ -1,6 +1,6 @@
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {randomBytes} from "node:crypto";
-import {sshNoMuxOptions} from "./ssh-mux.js";
+import {isLocalSshTarget, sshNoMuxOptions} from "./ssh-mux.js";
 
 const TARGET_PATTERN = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\])$/;
 const RELEASE_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
@@ -168,11 +168,16 @@ export class RemoteSuiteLease {
         "sudo", "-n", "bash", "-ceu", remoteLeaseShell(), "oscar-regression-lease",
         this.config.oscarReleaseDirectory, this.token,
       ].map(shellQuote).join(" ");
-    const child = spawn("ssh", [
-      ...sshOptions(this.config.sshIdentityFile),
-      this.config.oscarSshTarget,
-      command,
-    ], {stdio: ["pipe", "pipe", "pipe"]});
+    const child = isLocalSshTarget(this.config.oscarSshTarget) && !this.windowsHost
+      ? spawn("sudo", [
+        "-n", "bash", "-ceu", remoteLeaseShell(), "oscar-regression-lease",
+        this.config.oscarReleaseDirectory, this.token,
+      ], {stdio: ["pipe", "pipe", "pipe"]})
+      : spawn("ssh", [
+        ...sshOptions(this.config.sshIdentityFile),
+        this.config.oscarSshTarget,
+        command,
+      ], {stdio: ["pipe", "pipe", "pipe"]});
     this.child = child;
 
     let stdout = "";

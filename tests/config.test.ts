@@ -984,3 +984,24 @@ test("configuration supports ten-year-scale scenario and TEN_YEAR_* options with
     assert.throws(() => loadConfig([]), /TEN_YEAR_RUN_MULTI_YEAR_REPORTS must be true or false/);
   });
 });
+
+test("loopback full regression remains refused unless OSCAR_SSH_TARGET=local and exact OSCAR_LOCAL_LOOPBACK_ACK are provided", () => {
+  const loopbackEnv = {
+    ...baseEnvironment,
+    OSCAR_BASE_URL: "https://127.0.0.1:18443",
+    OSCAR_TEST_TARGET_ACK: "127.0.0.1",
+    RPM_EMULATOR_URL: "http://127.0.0.1:18000",
+    RPM_EMULATOR_TARGET_ACK: "127.0.0.1",
+    OSCAR_SSH_TARGET: "local",
+    OSCAR_RELEASE_DIR: "/tmp/oscar-local-cert/release/oscar-4.3.1",
+    STORAGE_WORKFLOW: "disabled",
+  };
+  withEnvironment(loopbackEnv, () => {
+    const config = loadConfig(["--profile", "full"]);
+    assert.throws(() => assertMutationAllowed(config), /Full regression refused for a loopback target/);
+  });
+  withEnvironment({...loopbackEnv, OSCAR_LOCAL_LOOPBACK_ACK: "127.0.0.1|DISPOSABLE-LOCAL-CERT"}, () => {
+    const config = loadConfig(["--profile", "full"]);
+    assert.doesNotThrow(() => assertMutationAllowed(config));
+  });
+});

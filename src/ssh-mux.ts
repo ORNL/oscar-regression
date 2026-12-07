@@ -6,6 +6,14 @@ import {join} from "node:path";
 
 const TARGET_PATTERN = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\])$/;
 
+/**
+ * Returns true when `OSCAR_SSH_TARGET=local` selects direct local host
+ * execution (no SSH round-trip) for isolated loopback certification hosts.
+ */
+export function isLocalSshTarget(target?: string): boolean {
+  return target?.trim() === "local";
+}
+
 let managedControlDir: string | undefined;
 let ownedControlDir = false;
 const trackedTargets = new Map<string, string | undefined>();
@@ -64,6 +72,7 @@ export function sshControlPathPattern(): string | undefined {
  * Returns an empty array when disabled (`OSCAR_SSH_MUX=0`) or on Windows.
  */
 export function sshMuxOptions(target?: string, identityFile?: string): string[] {
+  if (isLocalSshTarget(target)) return [];
   const controlPath = sshControlPathPattern();
   if (!controlPath) return [];
   if (target && TARGET_PATTERN.test(target)) {
