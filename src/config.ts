@@ -18,6 +18,7 @@ export const ALL_SCENARIOS = [
   "storage-health", "storage-lifecycle",
   "ten-year-scale",
   "concurrency-stress",
+  "operator-journey-wan",
   "storage-restore-drill",
 ] as const;
 

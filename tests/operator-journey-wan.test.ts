@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  analyzeHlsSegmentContinuity,
+  assessClickDrivenMapJourney,
+  assessSustainedWanHlsPlayback,
+  assessViewportSweep,
+  findRenderedUiCorruptionTokens,
+  parseHlsSegmentSequence,
+  resolveWanEmulationProfile,
+} from "../src/operator-journey-wan-oracle.js";
+
+test("resolveWanEmulationProfile supports defaults, custom bounds, and real-WAN bypass", () => {
+  const defaults = resolveWanEmulationProfile({});
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.latencyMs, 150);
+  assert.equal(defaults.downloadBytesPerSec, 1_500_000);
+
+  const custom = resolveWanEmulationProfile({
+    OSCAR_WAN_LATENCY_MS: "250",
+    OSCAR_WAN_DOWN_MBPS: "8",
+    OSCAR_WAN_UP_MBPS: "2",
+  });
+  assert.equal(custom.latencyMs, 250);
+  assert.equal(custom.downloadBytesPerSec, 1_000_000);
+  assert.equal(custom.uploadBytesPerSec, 250_000);
+
+  const direct = resolveWanEmulationProfile({OSCAR_WAN_EMULATE: "false"});
+  assert.equal(direct.enabled, false);
+});
+
+test("parseHlsSegmentSequence and analyzeHlsSegmentContinuity detect WAN segment skips like Drew's live28->30 trace", () => {
+  assert.equal(parseHlsSegmentSequence("https://hub.example/sensorhub/video-files/lane02/live42.ts?v=1"), 42);
+  assert.equal(parseHlsSegmentSequence("https://hub.example/sensorhub/video-files/lane02/live.m3u8"), null);
+
+  const clean = analyzeHlsSegmentContinuity([10, 11, 12, 13, 14, 15]);
+  assert.equal(clean.skippedSegmentGaps, 0);
+  assert.equal(clean.uniqueCount, 6);
+
+  // Reproduces the exact pre-v4.3.2 WAN skip signature when hls_list_size=2
+  const starved = analyzeHlsSegmentContinuity([28, 30, 39, 41, 42, 44]);
+  assert.ok(starved.skippedSegmentGaps >= 3);
+  assert.ok(starved.skippedTransitions.includes("28->30"));
+  assert.ok(starved.skippedTransitions.includes("42->44"));
+});
+
+test("assessSustainedWanHlsPlayback passes clean 50s WAN playback and rejects stalls, skips, shallow playlists, or missing no-store", () => {
+  const healthy = {
+    auditDurationMs: 50_100,
+    netPlaybackAdvanceSec: 47.2,
+    tsRequestsObserved: 48,
+    tsHttpErrorCount: 0,
+    manifestHttpErrorCount: 0,
+    skippedSegmentGaps: 0,
+    postStartPreparingOverlayCount: 0,
+    postStartErrorOverlayCount: 0,
+    manifestNoStoreObserved: true,
+    segmentNoStoreObserved: true,
+    maxObservedPlaylistDepth: 6,
+    pageErrorCount: 0,
+  };
+  assert.equal(assessSustainedWanHlsPlayback(healthy).passed, true);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, skippedSegmentGaps: 1}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, postStartPreparingOverlayCount: 1}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, postStartErrorOverlayCount: 1}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, maxObservedPlaylistDepth: 2}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, segmentNoStoreObserved: false}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, auditDurationMs: 20_000}).passed, false);
+});
+
+test("findRenderedUiCorruptionTokens catches NaN, undefined, raw URN IDs, and untranslated i18n keys", () => {
+  assert.deepEqual(findRenderedUiCorruptionTokens("Lane02 Status: Background · 99.8% uptime"), []);
+  assert.deepEqual(
+    findRenderedUiCorruptionTokens("Lane urn:ornl:oscar:system:lane02 wear NaN% liveVideoPreparing"),
+    ["NaN", "raw-urn", "raw-i18n-key"],
+  );
+});
+
+test("assessClickDrivenMapJourney and assessViewportSweep enforce live dwell survival and 360px tap targets", () => {
+  assert.equal(assessClickDrivenMapJourney({
+    dwellMs: 3_010,
+    popupSurvivedDwell: true,
+    clickedHref: "/lane-view/?name=Lane02",
+    clickedLaneName: "Lane02",
+    finalUrl: "https://oscar.example/lane-view/?name=Lane02",
+  }).passed, true);
+
+  assert.equal(assessClickDrivenMapJourney({
+    dwellMs: 3_010,
+    popupSurvivedDwell: false,
+    clickedHref: null,
+    clickedLaneName: null,
+    finalUrl: "https://oscar.example/map/",
+  }).passed, false);
+
+  assert.equal(assessViewportSweep([
+    {label: "phone", width: 360, height: 800, horizontalOverflowPx: 0, mobileLanguageSelectorVisible: true, mobileLanguageSelectorWidth: 44, mobileLanguageSelectorHeight: 44},
+    {label: "tablet", width: 768, height: 1024, horizontalOverflowPx: 0},
+    {label: "desktop", width: 1280, height: 800, horizontalOverflowPx: 0},
+  ]).passed, true);
+
+  assert.equal(assessViewportSweep([
+    {label: "phone", width: 360, height: 800, horizontalOverflowPx: 24, mobileLanguageSelectorVisible: false},
+    {label: "tablet", width: 768, height: 1024, horizontalOverflowPx: 0},
+    {label: "desktop", width: 1280, height: 800, horizontalOverflowPx: 0},
+  ]).passed, false);
+});
