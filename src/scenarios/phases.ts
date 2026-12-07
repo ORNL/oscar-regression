@@ -41,6 +41,7 @@ export const EXECUTION_PHASES: readonly ExecutionPhaseDefinition[] = [
       "storage-health",
       "ten-year-scale",
       "concurrency-stress",
+      "operator-journey-wan",
     ],
   },
   {
@@ -96,6 +97,7 @@ export const WINDOWS_ACCEPTANCE_SCENARIOS: ReadonlySet<string> = new Set([
   "cargo-uff",
   "ten-year-scale",
   "concurrency-stress",
+  "operator-journey-wan",
   "adjudication",
 ]);
 

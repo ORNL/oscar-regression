@@ -300,6 +300,9 @@ import {
 import {
   concurrencyStress as _concurrencyStress,
 } from "./concurrency.js";
+import {
+  operatorJourneyWan as _operatorJourneyWan,
+} from "./operator-journey-wan.js";
 
 export * from "./helpers.js";
 export * from "./phases.js";
@@ -388,6 +391,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
   }): Promise<{laneName: string; occupancyObsId: string}> { return _adjudicateRecentOccupancyViaApi.call(this, options); }
   async multiNodeFederation(): Promise<void> { return _multiNodeFederation.call(this); }
   async concurrencyStress(): Promise<void> { return _concurrencyStress.call(this); }
+  async operatorJourneyWan(): Promise<void> { return _operatorJourneyWan.call(this); }
 
   private phaseFailedGate(phaseLabel: string, nextPhaseLabel: string, failureCountBeforePhase: number): boolean {
     if (!this.config.failFastPhase) return false;
@@ -436,6 +440,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await this.scenario("storage-health", () => this.storageHealth());
     await this.scenario("ten-year-scale", () => this.tenYearScale());
     await this.scenario("concurrency-stress", () => this.concurrencyStress());
+    await this.scenario("operator-journey-wan", () => this.operatorJourneyWan());
     if (this.config.profile === "smoke" && this.config.scenarioFilter.has("academy-multi-tenant")) {
       await this.scenario("academy-multi-tenant", () => this.academyMultiTenant());
     }
@@ -469,6 +474,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await runIfWindowsSelected("cargo-uff", () => this.cargoUffAdjudication());
     await runIfWindowsSelected("ten-year-scale", () => this.tenYearScale());
     await runIfWindowsSelected("concurrency-stress", () => this.concurrencyStress());
+    await runIfWindowsSelected("operator-journey-wan", () => this.operatorJourneyWan());
 
     const wantsWindowsAdjudication =
       this.config.scenarioFilter.size === 0
