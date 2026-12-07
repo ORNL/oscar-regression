@@ -7,6 +7,11 @@ export const OPERATOR_JOURNEY_HLS_MIN_AUDIT_MS = 48_000;
 export const OPERATOR_JOURNEY_HLS_MIN_ADVANCE_SEC = 30;
 export const OPERATOR_JOURNEY_POPUP_DWELL_MS = 3_000;
 export const OPERATOR_JOURNEY_HEALTH_DWELL_MS = 2_000;
+export const CELLULAR_ABR_LATENCY_MS = 180;
+export const CELLULAR_ABR_DOWN_MBPS = 1.2;
+export const CELLULAR_ABR_UP_MBPS = 0.5;
+export const CELLULAR_ABR_AUDIT_MS = 20_000;
+export const CELLULAR_ABR_MIN_ADVANCE_SEC = 10;
 
 export interface WanEmulationProfile {
   enabled: boolean;
@@ -34,13 +39,28 @@ export function resolveWanEmulationProfile(env: NodeJS.ProcessEnv = process.env)
   };
 }
 
+export interface HlsSegmentSample {
+  tier: string;
+  seq: number;
+}
+
+/**
+ * Extracts variant tier prefix + trailing numeric sequence index from live HLS transport
+ * segment URLs (e.g. `live42.ts` -> `{tier: "live", seq: 42}`, `low7.ts` -> `{tier: "low", seq: 7}`).
+ */
+export function parseHlsSegmentSample(url: string): HlsSegmentSample | null {
+  const clean = url.split("?")[0] ?? url;
+  const match = clean.match(/(?:^|\/)([a-z0-9_-]*?)(\d+)\.ts$/i);
+  if (!match?.[2]) return null;
+  const seq = Number.parseInt(match[2], 10);
+  if (!Number.isSafeInteger(seq) || seq < 0) return null;
+  const tier = (match[1] ?? "").toLowerCase() || "default";
+  return {tier, seq};
+}
+
 /** Extracts trailing numeric sequence index from live HLS transport segment URLs (e.g. live42.ts -> 42). */
 export function parseHlsSegmentSequence(url: string): number | null {
-  const clean = url.split("?")[0] ?? url;
-  const match = clean.match(/(\d+)\.ts$/i);
-  if (!match?.[1]) return null;
-  const seq = Number.parseInt(match[1], 10);
-  return Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+  return parseHlsSegmentSample(url)?.seq ?? null;
 }
 
 export interface HlsSequenceContinuitySummary {
@@ -53,26 +73,39 @@ export interface HlsSequenceContinuitySummary {
 /**
  * Evaluates consecutive `.ts` segment downloads for dropped/skipped sequence numbers
  * (e.g. live28.ts -> live30.ts, the exact WAN starvation signature when hls_list_size=2).
+ *
+ * When tier-tagged {@link HlsSegmentSample} entries are supplied, transitions across ABR tiers
+ * (e.g. `live15.ts` -> `low0.ts` or `low8.ts` -> `live22.ts`) reset the active-tier cursor so an
+ * intentional ABR quality switch is never miscounted as a dropped segment, while intra-tier skips
+ * (e.g. `live28` -> `live30` or `low4` -> `low6`) are still flagged.
  */
-export function analyzeHlsSegmentContinuity(sequences: readonly number[]): HlsSequenceContinuitySummary {
-  const unique = new Set<number>();
-  let prev: number | null = null;
+export function analyzeHlsSegmentContinuity(
+  sequences: readonly (number | HlsSegmentSample)[],
+): HlsSequenceContinuitySummary {
+  const unique = new Set<string>();
+  let prevTier: string | null = null;
+  let prevSeq: number | null = null;
   let skippedSegmentGaps = 0;
   let maxGap = 0;
   const skippedTransitions: string[] = [];
 
-  for (const seq of sequences) {
+  for (const item of sequences) {
+    const tier = typeof item === "number" ? "default" : (item.tier || "default");
+    const seq = typeof item === "number" ? item : item.seq;
     if (!Number.isSafeInteger(seq) || seq < 0) continue;
-    unique.add(seq);
-    if (prev !== null && seq > prev + 1) {
-      const missed = seq - prev - 1;
+    unique.add(`${tier}:${seq}`);
+    if (prevSeq !== null && prevTier === tier && seq > prevSeq + 1) {
+      const missed = seq - prevSeq - 1;
       skippedSegmentGaps += missed;
       if (missed > maxGap) maxGap = missed;
       if (skippedTransitions.length < 6) {
-        skippedTransitions.push(`${prev}->${seq}`);
+        skippedTransitions.push(
+          tier === "default" ? `${prevSeq}->${seq}` : `${tier}:${prevSeq}->${seq}`,
+        );
       }
     }
-    prev = seq;
+    prevTier = tier;
+    prevSeq = seq;
   }
 
   return {
@@ -152,12 +185,91 @@ export function assessSustainedWanHlsPlayback(obs: SustainedWanHlsObservation): 
   };
 }
 
+export interface CellularAbrObservation {
+  dualStreamAvailable: boolean;
+  masterManifestObserved: boolean;
+  lowPlaylistObserved: boolean;
+  lowPlaylistNoStoreObserved: boolean;
+  lowSegmentsObserved: number;
+  lowSegmentNoStoreObserved: boolean;
+  qualitySelectorVisible: boolean;
+  qualityOptionCount: number;
+  manualSelectLowWorked: boolean;
+  manualRestoreAutoWorked: boolean;
+  netPlaybackAdvanceSec: number;
+  postStartPreparingOverlayCount: number;
+  postStartErrorOverlayCount: number;
+  pageErrorCount: number;
+}
+
+export function assessCellularAbrDowngrade(obs: CellularAbrObservation): OracleAssessment {
+  const failures: string[] = [];
+  if (obs.postStartPreparingOverlayCount > 0) {
+    failures.push(`postStartPreparingOverlayCount=${obs.postStartPreparingOverlayCount} > 0`);
+  }
+  if (obs.postStartErrorOverlayCount > 0) {
+    failures.push(`postStartErrorOverlayCount=${obs.postStartErrorOverlayCount} > 0`);
+  }
+  if (obs.pageErrorCount > 0) {
+    failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
+  }
+  if (!obs.dualStreamAvailable) {
+    return {
+      passed: failures.length === 0,
+      failures,
+      summary: `mode=single-stream; advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; ` +
+        `preparingFlashes=${obs.postStartPreparingOverlayCount}; errOverlays=${obs.postStartErrorOverlayCount}`,
+    };
+  }
+  if (!obs.masterManifestObserved) {
+    failures.push("master.m3u8 multivariant playlist not observed");
+  }
+  if (!obs.lowPlaylistObserved) {
+    failures.push("low.m3u8 substream playlist not loaded under 1.2 Mbps cellular throttle");
+  }
+  if (obs.lowPlaylistObserved && !obs.lowPlaylistNoStoreObserved) {
+    failures.push("missing Cache-Control: no-store on low.m3u8");
+  }
+  if (obs.lowSegmentsObserved < 2) {
+    failures.push(`lowSegmentsObserved=${obs.lowSegmentsObserved} < 2`);
+  }
+  if (obs.lowSegmentsObserved > 0 && !obs.lowSegmentNoStoreObserved) {
+    failures.push("missing Cache-Control: no-store on low*.ts");
+  }
+  if (!obs.qualitySelectorVisible) {
+    failures.push("live-video-quality-select not visible for dual-stream camera");
+  }
+  if (obs.qualityOptionCount < 3) {
+    failures.push(`qualityOptionCount=${obs.qualityOptionCount} < 3`);
+  }
+  if (!obs.manualSelectLowWorked) {
+    failures.push("manual Low quality selection did not update selector value");
+  }
+  if (!obs.manualRestoreAutoWorked) {
+    failures.push("manual Auto quality restore did not return selector to -1");
+  }
+  if (!Number.isFinite(obs.netPlaybackAdvanceSec) || obs.netPlaybackAdvanceSec < CELLULAR_ABR_MIN_ADVANCE_SEC) {
+    failures.push(`netPlaybackAdvanceSec=${obs.netPlaybackAdvanceSec.toFixed(1)} < ${CELLULAR_ABR_MIN_ADVANCE_SEC}`);
+  }
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: `mode=dual-stream-abr; master=${obs.masterManifestObserved}; lowM3u8=${obs.lowPlaylistObserved}; ` +
+      `lowTs=${obs.lowSegmentsObserved}; qualityOpts=${obs.qualityOptionCount}; ` +
+      `advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; preparingFlashes=${obs.postStartPreparingOverlayCount}; ` +
+      `errOverlays=${obs.postStartErrorOverlayCount}`,
+  };
+}
+
 const UI_CORRUPTION_PATTERNS: ReadonlyArray<{readonly label: string; readonly regex: RegExp}> = [
   {label: "NaN", regex: /\bNaN\b/},
   {label: "undefined", regex: /\bundefined\b/},
   {label: "[object Object]", regex: /\[object Object\]/},
   {label: "raw-urn", regex: /\burn:ornl:oscar:/i},
-  {label: "raw-i18n-key", regex: /\b(?:liveVideoPreparing|liveVideoPlaybackError|diagRuleTitle_[a-z0-9_]+)\b/},
+  {
+    label: "raw-i18n-key",
+    regex: /\b(?:liveVideoPreparing|liveVideoBuffering|liveVideoPlaybackError|liveVideoQuality(?:Auto|AutoActive|High|Low)?|diagRuleTitle_[a-z0-9_]+)\b/,
+  },
 ];
 
 /** Scans visible page copy for rendered contract leaks (NaN, undefined, raw URN IDs, raw i18n keys). */

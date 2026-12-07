@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   analyzeHlsSegmentContinuity,
+  assessCellularAbrDowngrade,
   assessClickDrivenMapJourney,
   assessSustainedWanHlsPlayback,
   assessViewportSweep,
   findRenderedUiCorruptionTokens,
+  parseHlsSegmentSample,
   parseHlsSegmentSequence,
   resolveWanEmulationProfile,
 } from "../src/operator-journey-wan-oracle.js";
@@ -107,4 +109,85 @@ test("assessClickDrivenMapJourney and assessViewportSweep enforce live dwell sur
     {label: "tablet", width: 768, height: 1024, horizontalOverflowPx: 0},
     {label: "desktop", width: 1280, height: 800, horizontalOverflowPx: 0},
   ]).passed, false);
+});
+
+test("parseHlsSegmentSample and analyzeHlsSegmentContinuity isolate ABR tier switches from dropped segments", () => {
+  assert.deepEqual(
+    parseHlsSegmentSample("https://oscar.example/sensorhub/video-files/streams/c1/live42.ts?v=1"),
+    {tier: "live", seq: 42},
+  );
+  assert.deepEqual(
+    parseHlsSegmentSample("https://oscar.example/sensorhub/video-files/streams/c1/low7.ts"),
+    {tier: "low", seq: 7},
+  );
+  assert.equal(parseHlsSegmentSample("https://oscar.example/sensorhub/video-files/streams/c1/master.m3u8"), null);
+
+  // Switching live15 -> low0 -> low1 -> low2 -> live22 -> live23 is a clean ABR switch, not a skip
+  const cleanAbr = analyzeHlsSegmentContinuity([
+    {tier: "live", seq: 14},
+    {tier: "live", seq: 15},
+    {tier: "low", seq: 0},
+    {tier: "low", seq: 1},
+    {tier: "low", seq: 2},
+    {tier: "live", seq: 22},
+    {tier: "live", seq: 23},
+  ]);
+  assert.equal(cleanAbr.skippedSegmentGaps, 0);
+  assert.equal(cleanAbr.uniqueCount, 7);
+
+  // Intra-tier skips within either live or low are still caught
+  const skippedLow = analyzeHlsSegmentContinuity([
+    {tier: "live", seq: 15},
+    {tier: "low", seq: 0},
+    {tier: "low", seq: 2},
+  ]);
+  assert.equal(skippedLow.skippedSegmentGaps, 1);
+  assert.deepEqual(skippedLow.skippedTransitions, ["low:0->2"]);
+});
+
+test("assessCellularAbrDowngrade validates dual-stream cellular downgrade and single-stream fallback", () => {
+  const healthyDual = {
+    dualStreamAvailable: true,
+    masterManifestObserved: true,
+    lowPlaylistObserved: true,
+    lowPlaylistNoStoreObserved: true,
+    lowSegmentsObserved: 8,
+    lowSegmentNoStoreObserved: true,
+    qualitySelectorVisible: true,
+    qualityOptionCount: 3,
+    manualSelectLowWorked: true,
+    manualRestoreAutoWorked: true,
+    netPlaybackAdvanceSec: 18.4,
+    postStartPreparingOverlayCount: 0,
+    postStartErrorOverlayCount: 0,
+    pageErrorCount: 0,
+  };
+  assert.equal(assessCellularAbrDowngrade(healthyDual).passed, true);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, lowPlaylistObserved: false}).passed, false);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, lowSegmentsObserved: 1}).passed, false);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, lowSegmentNoStoreObserved: false}).passed, false);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, qualitySelectorVisible: false}).passed, false);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, postStartPreparingOverlayCount: 1}).passed, false);
+  assert.equal(assessCellularAbrDowngrade({...healthyDual, netPlaybackAdvanceSec: 4}).passed, false);
+
+  // Single-stream camera passes cleanly when no error/preparing overlays occur
+  assert.equal(assessCellularAbrDowngrade({
+    ...healthyDual,
+    dualStreamAvailable: false,
+    masterManifestObserved: false,
+    lowPlaylistObserved: false,
+    lowPlaylistNoStoreObserved: false,
+    lowSegmentsObserved: 0,
+    lowSegmentNoStoreObserved: false,
+    qualitySelectorVisible: false,
+    qualityOptionCount: 0,
+    manualSelectLowWorked: false,
+    manualRestoreAutoWorked: false,
+  }).passed, true);
+
+  // New ABR/buffering i18n keys are caught if untranslated
+  assert.deepEqual(
+    findRenderedUiCorruptionTokens("liveVideoBuffering liveVideoQualityAuto"),
+    ["raw-i18n-key"],
+  );
 });

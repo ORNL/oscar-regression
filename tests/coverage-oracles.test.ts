@@ -27,8 +27,10 @@ import {
   LIVE_VIDEO_MAX_STARTUP_MS,
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
+  normalizeHlsStreamKey,
   operationalViewScopePair,
   parseLiveHlsManifestSegments,
+  parseLiveHlsMasterVariants,
   scopedUuidOperationalViewChecksEnabled,
 } from "../src/coverage-oracles.js";
 import {loadLaneConfigOracle, type LaneConfigOracle} from "../src/lane-config.js";
@@ -584,4 +586,31 @@ test("assessMapPopupLaneNavigation validates relative popup hrefs and /lane-view
     clickedLaneName: "Lane02",
     finalUrl: "https://oscar.example/lane-view/?name=Lane02",
   }), false);
+});
+
+test("parseLiveHlsMasterVariants and normalizeHlsStreamKey handle dual-stream ABR manifests", () => {
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-INDEPENDENT-SEGMENTS",
+    '#EXT-X-STREAM-INF:BANDWIDTH=2100000,RESOLUTION=640x480,NAME="High"',
+    "live.m3u8",
+    '#EXT-X-STREAM-INF:BANDWIDTH=360000,RESOLUTION=480x360,NAME="Low"',
+    "low.m3u8",
+  ].join("\n");
+  assert.deepEqual(parseLiveHlsMasterVariants(master), ["live.m3u8", "low.m3u8"]);
+  assert.deepEqual(parseLiveHlsManifestSegments(master), []);
+
+  assert.equal(
+    normalizeHlsStreamKey("https://oscar.example/sensorhub/video-files/streams/cam-1/master.m3u8?t=1"),
+    "https://oscar.example/sensorhub/video-files/streams/cam-1/",
+  );
+  assert.equal(
+    normalizeHlsStreamKey("https://oscar.example/sensorhub/video-files/streams/cam-1/live.m3u8"),
+    normalizeHlsStreamKey("https://oscar.example/sensorhub/video-files/streams/cam-1/low.m3u8"),
+  );
+  assert.notEqual(
+    normalizeHlsStreamKey("https://oscar.example/sensorhub/video-files/streams/cam-1/master.m3u8"),
+    normalizeHlsStreamKey("https://oscar.example/sensorhub/video-files/streams/cam-2/master.m3u8"),
+  );
 });
