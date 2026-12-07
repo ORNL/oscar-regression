@@ -1802,9 +1802,16 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
           if (candidateNorm && playlistStep < 5) {
             await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId2!)}`);
             await page.getByRole("heading", {name: "Event Details"}).waitFor({timeout: this.config.uiTimeoutMs});
+            await page.getByTestId("vehicle-id-ocr-suggestions")
+              .waitFor({state: "visible", timeout: Math.min(this.config.uiTimeoutMs, 15_000)})
+              .catch(() => {});
             const candChip = page.getByTestId(`ocr-chip-${candidateNorm}`);
-            if (await candChip.isVisible().catch(() => false)) {
-              await candChip.click().catch(() => {});
+            const candChipVisible = await candChip
+              .waitFor({state: "visible", timeout: Math.min(this.config.uiTimeoutMs, 10_000)})
+              .then(() => true)
+              .catch(() => false);
+            if (candChipVisible) {
+              await candChip.click();
             }
             const vInput = page.getByRole("textbox", {name: "Vehicle ID", exact: true});
             await poll(

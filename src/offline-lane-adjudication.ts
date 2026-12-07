@@ -314,12 +314,49 @@ export function extractLaneSystemHierarchy(
   if (!laneSystem) return null;
 
   const laneUidPrefix = `${laneSystem.uid.toLowerCase()}:`;
+  const laneSuffix = laneSystem.uid.toLowerCase().split(":").pop() ?? "";
+  const laneMemberToken = laneSuffix ? `:${laneSuffix}` : "";
+  const laneMemberPrefix = laneSuffix ? `:${laneSuffix}:` : "";
   const subsystems = systems.filter((sys) => {
     if (sys.id === laneSystem.id) return false;
-    return sys.parentSystemId === laneSystem.id || sys.uid.toLowerCase().startsWith(laneUidPrefix);
+    const uidLower = sys.uid.toLowerCase();
+    if (sys.parentSystemId === laneSystem.id || uidLower.startsWith(laneUidPrefix)) {
+      return true;
+    }
+    if (laneMemberToken && (uidLower.endsWith(laneMemberToken) || uidLower.includes(laneMemberPrefix))) {
+      return uidLower.includes(":sensor:") || uidLower.includes(":process:");
+    }
+    return false;
   });
 
   return {laneSystem, subsystems};
+}
+
+/**
+ * Normalizes direct child systems returned by `/sensorhub/api/systems/<id>/subsystems`.
+ * ConSys `/subsystems` responses omit `parentSystem@id` and use `urn:osh:sensor:*` child
+ * UIDs, so every distinct item other than the parent lane itself belongs directly to it.
+ */
+export function extractDirectSubsystems(
+  subsystemsPayload: unknown,
+  laneSystem: Pick<ConSysSystemSummary, "id" | "uid">,
+): ConSysSystemSummary[] {
+  if (!subsystemsPayload || typeof subsystemsPayload !== "object") return [];
+  const rawItems = Array.isArray((subsystemsPayload as {items?: unknown[]}).items)
+    ? (subsystemsPayload as {items: unknown[]}).items
+    : [];
+  const seenIds = new Set<string>();
+  const result: ConSysSystemSummary[] = [];
+  for (const raw of rawItems) {
+    const parsed = normalizeSystemEntry(raw);
+    if (!parsed || parsed.id === laneSystem.id || seenIds.has(parsed.id)) continue;
+    seenIds.add(parsed.id);
+    result.push({
+      ...parsed,
+      parentSystemId: parsed.parentSystemId ?? laneSystem.id,
+    });
+  }
+  return result;
 }
 
 /**
@@ -1290,17 +1327,9 @@ export async function discoverLaneControlStreamsAndOccupancy(params: {
       viewerUrl(`/sensorhub/api/systems/${encodeURIComponent(hierarchy.laneSystem.id)}/subsystems?limit=100`),
       "application/geo+json, application/json",
     );
-    if (subJson && typeof subJson === "object" && Array.isArray((subJson as {items?: unknown[]}).items)) {
-      const merged = extractLaneSystemHierarchy(
-        {
-          items: [
-            {id: hierarchy.laneSystem.id, properties: {uid: hierarchy.laneSystem.uid, name: hierarchy.laneSystem.name}},
-            ...((subJson as {items: unknown[]}).items),
-          ],
-        },
-        laneLabel,
-      );
-      if (merged) subsystems = [...merged.subsystems];
+    const directSubs = extractDirectSubsystems(subJson, hierarchy.laneSystem);
+    if (directSubs.length > 0) {
+      subsystems = directSubs;
     }
   }
 
