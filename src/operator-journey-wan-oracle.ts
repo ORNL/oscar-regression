@@ -10,7 +10,7 @@ export const OPERATOR_JOURNEY_HEALTH_DWELL_MS = 2_000;
 export const CELLULAR_ABR_LATENCY_MS = 180;
 export const CELLULAR_ABR_DOWN_MBPS = 1.2;
 export const CELLULAR_ABR_UP_MBPS = 0.5;
-export const CELLULAR_ABR_AUDIT_MS = 20_000;
+export const CELLULAR_ABR_AUDIT_MS = 26_000;
 export const CELLULAR_ABR_MIN_ADVANCE_SEC = 10;
 
 export interface WanEmulationProfile {
