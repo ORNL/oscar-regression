@@ -1,5 +1,8 @@
 # OSCAR Regression Suite
 
+> [!IMPORTANT]
+> **Active Development Notice:** This repository is part of [ORNL/oscar](https://github.com/ORNL/oscar), an open-source research and development project from Oak Ridge National Laboratory (ORNL) that is **still under active development**. Test targets, scenarios, and assertions evolve alongside OSCAR releases; please report issues via [ORNL/oscar Issues](https://github.com/ORNL/oscar/issues).
+
 End-to-end regression testing for an OSCAR test deployment. The suite drives the
 real OSCAR Viewer, SensorHub Admin UI, and RPM emulator; injects controlled
 faults and alarms; validates adjudication and reporting; and emits machine-readable
