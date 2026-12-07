@@ -1463,42 +1463,44 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
     this.reporter.expectRemoteMetricDisruptionPhase(lifecycleRestartPhase);
     this.metrics.setPhase(lifecycleRestartPhase);
     try {
-      await this.check({scenario: "storage-lifecycle", category: "daily-file", action: "recover journal after OSCAR restart",
-        target: this.config.targetHost, expected: "OSCAR becomes healthy with no recovery errors or partial publications"}, async () => {
-      const value = await probe.runJson<{
-        healthy: boolean;
-        segmentsChecked: number;
-        segmentsPreserved: number;
-        segmentFailures: number;
-        partialFiles: number;
-        recoveryErrors: number;
-        shutdownErrors: number;
-        cameraRecordingErrors: number;
-        scratchBeforeRestartCount: number;
-        scratchAfterRestartCount: number;
-        staleScratchAfterRestartCount: number;
-        scratchBeforeRestart: string[];
-        scratchAfterRestart: string[];
-        staleScratchAfterRestart: string[];
-      }>("journal-restart", [directJournalLaneUid!]);
-      const scratchRestart = assessArchiveScratchRestart(value);
-      const lane = await probe.runJson<DirectJournalLaneState>(
-        "journal-lane-state",
-        [directJournalLaneUid!],
-      );
-      const laneDurable = lane.present && directJournalInventoryValid(lane) &&
-        directJournalRestartPreserved(directJournalAfterAppend!, lane) &&
-        lane.files > 0 && lane.openSegments + lane.sealedSegments > 0 &&
-        lane.partialFiles === 0 && lane.unsafeEntries === 0;
-      const exactRestartPreservation = Number.isSafeInteger(value.segmentsChecked) &&
-        value.segmentsChecked > 0 && value.segmentsPreserved === value.segmentsChecked &&
-        value.segmentFailures === 0;
-        return {passed: value.healthy && exactRestartPreservation &&
-          value.partialFiles === 0 && value.recoveryErrors === 0 &&
-          value.shutdownErrors === 0 && value.cameraRecordingErrors === 0 && laneDurable &&
-          archiveScratchRestartIsSafe(scratchRestart),
-        observed: JSON.stringify({restart: value, scratchRestart, lane,
-          preRestart: directJournalAfterAppend})};
+      await this.browser.withExpectedDisruptionPhase(async () => {
+        await this.check({scenario: "storage-lifecycle", category: "daily-file", action: "recover journal after OSCAR restart",
+          target: this.config.targetHost, expected: "OSCAR becomes healthy with no recovery errors or partial publications"}, async () => {
+        const value = await probe.runJson<{
+          healthy: boolean;
+          segmentsChecked: number;
+          segmentsPreserved: number;
+          segmentFailures: number;
+          partialFiles: number;
+          recoveryErrors: number;
+          shutdownErrors: number;
+          cameraRecordingErrors: number;
+          scratchBeforeRestartCount: number;
+          scratchAfterRestartCount: number;
+          staleScratchAfterRestartCount: number;
+          scratchBeforeRestart: string[];
+          scratchAfterRestart: string[];
+          staleScratchAfterRestart: string[];
+        }>("journal-restart", [directJournalLaneUid!]);
+        const scratchRestart = assessArchiveScratchRestart(value);
+        const lane = await probe.runJson<DirectJournalLaneState>(
+          "journal-lane-state",
+          [directJournalLaneUid!],
+        );
+        const laneDurable = lane.present && directJournalInventoryValid(lane) &&
+          directJournalRestartPreserved(directJournalAfterAppend!, lane) &&
+          lane.files > 0 && lane.openSegments + lane.sealedSegments > 0 &&
+          lane.partialFiles === 0 && lane.unsafeEntries === 0;
+        const exactRestartPreservation = Number.isSafeInteger(value.segmentsChecked) &&
+          value.segmentsChecked > 0 && value.segmentsPreserved === value.segmentsChecked &&
+          value.segmentFailures === 0;
+          return {passed: value.healthy && exactRestartPreservation &&
+            value.partialFiles === 0 && value.recoveryErrors === 0 &&
+            value.shutdownErrors === 0 && value.cameraRecordingErrors === 0 && laneDurable &&
+            archiveScratchRestartIsSafe(scratchRestart),
+          observed: JSON.stringify({restart: value, scratchRestart, lane,
+            preRestart: directJournalAfterAppend})};
+        });
       });
     } finally {
       this.metrics.setPhase("storage-lifecycle-post-restart");
@@ -1635,9 +1637,11 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
         this.metrics.setPhase(backupDisruptionPhase);
         let value: Record<string, unknown>;
         try {
-          value = await probe.runJson<Record<string, unknown>>(
-            "backup-check",
-            retainedExpectations,
+          value = await this.browser.withExpectedDisruptionPhase(() =>
+            probe.runJson<Record<string, unknown>>(
+              "backup-check",
+              retainedExpectations,
+            ),
           );
         } finally {
           this.metrics.setPhase("storage-lifecycle-post-backup");
@@ -1830,35 +1834,37 @@ export async function storageRestoreDrill(this: ScenarioRunnerHost): Promise<voi
     this.metrics.setPhase(restoreDisruptionPhase);
     let restoreResult: Record<string, unknown> | undefined;
     try {
-      restoreResult = await this.check<Record<string, unknown>>({
-        scenario: "storage-restore-drill",
-        category: "restore",
-        action: "restore authenticated backup over isolated deployment",
-        target: this.config.targetHost,
-        expected: "the authenticated schema-v2 CURRENT snapshot restores every canary without external WAL, promotes to a fresh timeline, clears recovery state, and retains a durable post-promotion write",
-      }, async () => {
-        const value = await probe.runJson<Record<string, unknown>>(
-          "restore-drill",
-          [
-            fixtureRun,
-            `${fixtureRun}:DESTRUCTIVE-RESTORE`,
-            this.config.restoreArchiveDirectory ?? "missing",
-            this.config.restoreBackupDirectory ?? "missing",
-          ],
-        );
-        const passed = [
-          "databaseRestored", "applicationStateRestored", "archiveRestored",
-          "credentialsRestored", "servicesHealthy", "archiveVerified", "freshTimeline",
-          "recoverySettingsCleared", "verifiedEpochRestored", "currentAuthenticated",
-          "noExternalWalDependency", "walArchiveTarAbsent", "postPromotionWriteDurable",
-          "allCanariesRestored", "authenticatedBackupReverified", "preRestoreSafetyCopyVerified",
-        ].every(field => value[field] === true) &&
-          Number(value.schemaVersion) === 2 &&
-          typeof value.backupId === "string" &&
-          /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/.test(value.backupId) &&
-          typeof value.preRestoreSafetyDirectory === "string";
-        return {passed, ...(passed ? {value} : {}), observed: JSON.stringify(value)};
-      });
+      restoreResult = await this.browser.withExpectedDisruptionPhase(() =>
+        this.check<Record<string, unknown>>({
+          scenario: "storage-restore-drill",
+          category: "restore",
+          action: "restore authenticated backup over isolated deployment",
+          target: this.config.targetHost,
+          expected: "the authenticated schema-v2 CURRENT snapshot restores every canary without external WAL, promotes to a fresh timeline, clears recovery state, and retains a durable post-promotion write",
+        }, async () => {
+          const value = await probe.runJson<Record<string, unknown>>(
+            "restore-drill",
+            [
+              fixtureRun,
+              `${fixtureRun}:DESTRUCTIVE-RESTORE`,
+              this.config.restoreArchiveDirectory ?? "missing",
+              this.config.restoreBackupDirectory ?? "missing",
+            ],
+          );
+          const passed = [
+            "databaseRestored", "applicationStateRestored", "archiveRestored",
+            "credentialsRestored", "servicesHealthy", "archiveVerified", "freshTimeline",
+            "recoverySettingsCleared", "verifiedEpochRestored", "currentAuthenticated",
+            "noExternalWalDependency", "walArchiveTarAbsent", "postPromotionWriteDurable",
+            "allCanariesRestored", "authenticatedBackupReverified", "preRestoreSafetyCopyVerified",
+          ].every(field => value[field] === true) &&
+            Number(value.schemaVersion) === 2 &&
+            typeof value.backupId === "string" &&
+            /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$/.test(value.backupId) &&
+            typeof value.preRestoreSafetyDirectory === "string";
+          return {passed, ...(passed ? {value} : {}), observed: JSON.stringify(value)};
+        }),
+      );
     } finally {
       this.metrics.setPhase("storage-restore-drill-post");
     }

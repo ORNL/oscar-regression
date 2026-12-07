@@ -71,6 +71,87 @@ export function isExpectedHistoricalOcrCropMiss(
   }
 }
 
+/**
+ * Returns true only for transient same-origin `GET /sensorhub/oscar/diagnostics/ups-status`
+ * `404` responses observed strictly during an intentional container restart/disruption phase
+ * (when Jetty is accepting HTTP briefly before `OSCARServiceModule` finishes registering its
+ * diagnostics handler). Outside a disruption phase, returns `false` so missing-endpoint
+ * regressions remain `error`.
+ */
+export function isExpectedDisruptionUpsStatusMiss(
+  baseUrl: string,
+  method: string,
+  status: number,
+  responseUrl: string,
+  inDisruptionPhase: boolean,
+): boolean {
+  if (!inDisruptionPhase || method !== "GET" || status !== 404) return false;
+  try {
+    const expectedOrigin = new URL(baseUrl).origin;
+    const response = new URL(responseUrl);
+    if (response.origin !== expectedOrigin || response.search !== "" || response.hash !== "") return false;
+    return decodeURIComponent(response.pathname) === "/sensorhub/oscar/diagnostics/ups-status";
+  } catch {
+    return false;
+  }
+}
+
+export function classifyViewerHttp404Action(params: {
+  readonly allowedBaseUrls: readonly string[];
+  readonly method: string;
+  readonly status: number;
+  readonly responseUrl: string;
+  readonly expectedMissingObservationIds: ReadonlySet<string>;
+  readonly expectedHistoricalClipDates: ReadonlySet<string>;
+  readonly inDisruptionPhase: boolean;
+  readonly currentUtcDate?: string;
+}): "ignore" | "warning" | "error" {
+  const {
+    allowedBaseUrls,
+    method,
+    status,
+    responseUrl,
+    expectedMissingObservationIds,
+    expectedHistoricalClipDates,
+    inDisruptionPhase,
+    currentUtcDate,
+  } = params;
+  if (status !== 404) return "ignore";
+
+  const expectedPreparingRequest = /(?:\.m3u8|\/hls\/|\/sw\.js(?:\?|$)|\/favicon\.ico(?:\?|$))/i.test(responseUrl);
+  const expectedRetainedMediaMiss = allowedBaseUrls.some((allowedBaseUrl) =>
+    isExpectedRetainedMediaMiss(allowedBaseUrl, method, status, responseUrl),
+  );
+  const expectedMissingObservation = [...expectedMissingObservationIds].some((observationId) => {
+    try {
+      return decodeURIComponent(new URL(responseUrl).pathname)
+        .endsWith(`/observations/${observationId}`);
+    } catch {
+      return false;
+    }
+  });
+  const expectedHistoricalClipMiss = allowedBaseUrls.some((allowedBaseUrl) =>
+    isExpectedHistoricalClipMiss(allowedBaseUrl, method, status, responseUrl, expectedHistoricalClipDates),
+  );
+  const expectedHistoricalOcrCropMiss = allowedBaseUrls.some((allowedBaseUrl) =>
+    isExpectedHistoricalOcrCropMiss(allowedBaseUrl, method, status, responseUrl, currentUtcDate),
+  );
+  if (
+    expectedPreparingRequest ||
+    expectedRetainedMediaMiss ||
+    expectedMissingObservation ||
+    expectedHistoricalClipMiss ||
+    expectedHistoricalOcrCropMiss
+  ) {
+    return "ignore";
+  }
+
+  const expectedDisruptionUpsStatusMiss = allowedBaseUrls.some((allowedBaseUrl) =>
+    isExpectedDisruptionUpsStatusMiss(allowedBaseUrl, method, status, responseUrl, inDisruptionPhase),
+  );
+  return expectedDisruptionUpsStatusMiss ? "warning" : "error";
+}
+
 export class BrowserHarness {
   private browser: Browser | undefined;
   private oscarContext: BrowserContext | undefined;
@@ -79,6 +160,7 @@ export class BrowserHarness {
   private readonly expectedMissingObservationIds = new Set<string>();
   private readonly expectedHistoricalClipDates = new Set<string>();
   private readonly expectedHttpStatuses = new Map<number, number>();
+  private disruptionPhaseDepth = 0;
   private alarmTransferCameraFixtureValue: AlarmTransferCameraFixture | undefined;
 
   constructor(private readonly config: SuiteConfig, private readonly reporter: RunReporter) {}
@@ -383,51 +465,28 @@ export class BrowserHarness {
     page.on("response", (response) => {
       if (response.status() === 404) {
         const url = response.url();
-        const expectedPreparingRequest = /(?:\.m3u8|\/hls\/|\/sw\.js(?:\?|$)|\/favicon\.ico(?:\?|$))/i.test(url);
-        // The Viewer first probes the retained-frame manifest and deliberately
-        // falls back to the legacy MP4 when an event has not been compacted.
-        // Suppress only that exact, same-origin GET miss; other 404s remain
-        // regression errors and every 5xx remains an error below.
         const allowedBaseUrls = [
           this.config.oscarBaseUrl,
           ...(this.config.oscarFederatedPeerBaseUrl ? [this.config.oscarFederatedPeerBaseUrl] : []),
         ];
-        const expectedRetainedMediaMiss = allowedBaseUrls.some((allowedBaseUrl) =>
-          isExpectedRetainedMediaMiss(
-            allowedBaseUrl,
-            response.request().method(),
-            response.status(),
-            url,
-          ),
-        );
-        const expectedMissingObservation = [...this.expectedMissingObservationIds].some((observationId) => {
-          try {
-            return decodeURIComponent(new URL(url).pathname)
-              .endsWith(`/observations/${observationId}`);
-          } catch {
-            return false;
-          }
+        const action = classifyViewerHttp404Action({
+          allowedBaseUrls,
+          method: response.request().method(),
+          status: response.status(),
+          responseUrl: url,
+          expectedMissingObservationIds: this.expectedMissingObservationIds,
+          expectedHistoricalClipDates: this.expectedHistoricalClipDates,
+          inDisruptionPhase: this.disruptionPhaseDepth > 0,
         });
-        const expectedHistoricalClipMiss = allowedBaseUrls.some((allowedBaseUrl) =>
-          isExpectedHistoricalClipMiss(
-            allowedBaseUrl,
-            response.request().method(),
-            response.status(),
-            url,
-            this.expectedHistoricalClipDates,
-          ),
-        );
-        const expectedHistoricalOcrCropMiss = allowedBaseUrls.some((allowedBaseUrl) =>
-          isExpectedHistoricalOcrCropMiss(
-            allowedBaseUrl,
-            response.request().method(),
-            response.status(),
-            url,
-          ),
-        );
-        if (!expectedPreparingRequest && !expectedRetainedMediaMiss &&
-            !expectedMissingObservation && !expectedHistoricalClipMiss &&
-            !expectedHistoricalOcrCropMiss) {
+        if (action === "warning") {
+          this.reporter.error(
+            this.scenario,
+            `${source}-http`,
+            `404 ${response.request().method()} ${url}`,
+            "",
+            "warning",
+          );
+        } else if (action === "error") {
           this.reporter.error(
             this.scenario,
             `${source}-http`,
@@ -674,6 +733,15 @@ export class BrowserHarness {
       return await operation();
     } finally {
       this.expectedHistoricalClipDates.delete(dateKey);
+    }
+  }
+
+  async withExpectedDisruptionPhase<T>(operation: () => Promise<T>): Promise<T> {
+    this.disruptionPhaseDepth += 1;
+    try {
+      return await operation();
+    } finally {
+      this.disruptionPhaseDepth = Math.max(0, this.disruptionPhaseDepth - 1);
     }
   }
 

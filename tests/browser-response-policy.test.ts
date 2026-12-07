@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {resolve} from "node:path";
 import test from "node:test";
 import {
+  BrowserHarness,
+  classifyViewerHttp404Action,
+  isExpectedDisruptionUpsStatusMiss,
   isExpectedHistoricalClipMiss,
   isExpectedHistoricalOcrCropMiss,
   isExpectedRetainedMediaMiss,
@@ -57,4 +62,68 @@ test("accepts only prior-day OCR crop GET 404 fallback probes while failing clos
   assert.equal(isExpectedHistoricalOcrCropMiss(baseUrl, "GET", 500, priorCrop, "2026-11-24"), false);
   assert.equal(isExpectedHistoricalOcrCropMiss(baseUrl, "GET", 404, `${priorCrop}?x=1`, "2026-11-24"), false);
   assert.equal(isExpectedHistoricalOcrCropMiss("https://other.test", "GET", 404, priorCrop, "2026-11-24"), false);
+});
+
+test("downgrades transient ups-status GET 404 to warning strictly during active disruption phases while keeping steady-state 404 as error", () => {
+  const upsUrl = `${baseUrl}/sensorhub/oscar/diagnostics/ups-status`;
+  const otherDiagUrl = `${baseUrl}/sensorhub/oscar/diagnostics/subsystems`;
+
+  // Predicate contract
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "GET", 404, upsUrl, true), true);
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "GET", 404, upsUrl, false), false);
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "POST", 404, upsUrl, true), false);
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "GET", 500, upsUrl, true), false);
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "GET", 404, `${upsUrl}?x=1`, true), false);
+  assert.equal(isExpectedDisruptionUpsStatusMiss(baseUrl, "GET", 404, otherDiagUrl, true), false);
+  assert.equal(isExpectedDisruptionUpsStatusMiss("https://other.test", "GET", 404, upsUrl, true), false);
+
+  // Full 404 severity classifier
+  const baseParams = {
+    allowedBaseUrls: [baseUrl],
+    method: "GET",
+    status: 404,
+    expectedMissingObservationIds: new Set<string>(),
+    expectedHistoricalClipDates: new Set<string>(),
+  };
+  assert.equal(
+    classifyViewerHttp404Action({...baseParams, responseUrl: upsUrl, inDisruptionPhase: true}),
+    "warning",
+  );
+  assert.equal(
+    classifyViewerHttp404Action({...baseParams, responseUrl: upsUrl, inDisruptionPhase: false}),
+    "error",
+  );
+  assert.equal(
+    classifyViewerHttp404Action({...baseParams, responseUrl: otherDiagUrl, inDisruptionPhase: true}),
+    "error",
+  );
+  assert.equal(
+    classifyViewerHttp404Action({
+      ...baseParams,
+      responseUrl: `${baseUrl}/sensorhub/buckets/videos/media/0jss260`,
+      inDisruptionPhase: false,
+    }),
+    "ignore",
+  );
+});
+
+test("BrowserHarness.withExpectedDisruptionPhase unwinds depth on throw and storage.ts wraps restart disruption windows", async () => {
+  const harness = new BrowserHarness({oscarBaseUrl: baseUrl} as never, {} as never);
+  await assert.rejects(
+    () => harness.withExpectedDisruptionPhase(async () => {
+      throw new Error("simulated disruption error");
+    }),
+    /simulated disruption error/,
+  );
+  // After unwind, internal counter is back to 0 and subsequent healthy work succeeds cleanly
+  const value = await harness.withExpectedDisruptionPhase(async () => "ok");
+  assert.equal(value, "ok");
+
+  const storageSrc = readFileSync(resolve(import.meta.dirname, "../src/scenarios/storage.ts"), "utf8");
+  const matches = storageSrc.match(/this\.browser\.withExpectedDisruptionPhase\(/g) ?? [];
+  assert.equal(
+    matches.length,
+    3,
+    "expected storage.ts to wrap restart, backup, and restore-drill disruption phases with withExpectedDisruptionPhase",
+  );
 });
