@@ -12,7 +12,10 @@ import {
   assessLaneViewIsa101Hmi,
   assessMaintenanceHandoffRoundTrip,
   assessMaintenancePopoverRouting,
+  assessMobileLanguageSelectorObservation,
+  assessRenderedDiagnosticsTelemetryFidelity,
   assessSubsystemDiagnosticsRbac,
+  validateDiagnosticsLabelAndMetricIntegrity,
   assessZeroInteractiveDuckDbOpens,
   base45Decode,
   base45Encode,
@@ -2562,4 +2565,123 @@ test("assessLaneViewIsa101Hmi verifies seasonal-yoy-analysis-card visibility whe
   assert.equal(failMissingSeasonal.seasonalCardChecked, true);
   assert.equal(failMissingSeasonal.seasonalCardOk, false);
   assert.ok(failMissingSeasonal.failures.some((f) => f.includes("seasonal-yoy-analysis-card")));
+});
+
+test("v4.3.1 #225/#224 validateDiagnosticsLabelAndMetricIntegrity rejects raw URNs, stripped keys, and zero host rateMetric", () => {
+  const clean = validateDiagnosticsLabelAndMetricIntegrity({
+    indicators: [
+      {
+        indicatorId: "ind-1",
+        dtcCode: "DIAG-HOST-STORAGE-THERMAL",
+        state: "ACTIVE",
+        targetLabel: "OSCAR Host Server",
+        currentRateMetric: 85.9,
+        metrics: {nvmeIssue: false, nvmeWearPct: 0.0, staleBackup: true, backupAgeHours: 85.9},
+      },
+      {
+        indicatorId: "ind-2",
+        dtcCode: "DIAG-GAMMA-DRIFT",
+        state: "ACTIVE",
+        targetLabel: "Lane09",
+        currentRateMetric: 12.4,
+        metrics: {shiftPct: 12.4},
+      },
+    ],
+    fleetMatrix: {
+      rows: [
+        {targetUid: "urn:osh:system:lane:lane-09", label: "Lane09"},
+        {targetUid: "host:server", label: "OSCAR Host Server"},
+      ],
+    },
+    mobileUnits: [{deviceUid: "urn:osh:sensor:rs350:mobile-backpack-01", label: "mobile-backpack-01"}],
+  });
+  assert.equal(clean.valid, true);
+
+  const dirty = validateDiagnosticsLabelAndMetricIntegrity({
+    indicators: [
+      {
+        indicatorId: "ind-bad-host",
+        dtcCode: "DIAG-HOST-STORAGE-THERMAL",
+        state: "ACTIVE",
+        targetLabel: "OSCAR Host Server",
+        currentRateMetric: 0.0,
+        metrics: {smartWear: false, nvmeIssue: false, staleBackup: true},
+      },
+      {
+        indicatorId: "ind-bad-urn",
+        dtcCode: "DIAG-GAMMA-DRIFT",
+        state: "ACTIVE",
+        targetLabel: "urn:osh:system:lane:lane-09",
+        currentRateMetric: 9.8,
+        metrics: {shiftPct: 9.8},
+      },
+    ],
+    fleetMatrix: {
+      rows: [{targetUid: "urn:osh:system:lane:lane-44", label: "urn:osh:system:lane:lane-44"}],
+    },
+    mobileUnits: [{deviceUid: "urn:osh:sensor:rs350:mobile-backpack-01", label: "urn:osh:sensor:rs350:mobile-backpack-01"}],
+  });
+  assert.equal(dirty.valid, false);
+  assert.equal(dirty.violations.length, 5);
+});
+
+test("v4.3.1 #224 assessRenderedDiagnosticsTelemetryFidelity catches false SMART NVMe 0.0% and NIC 0-errors copy", () => {
+  const payload = {
+    indicators: [
+      {
+        indicatorId: "host-1",
+        dtcCode: "DIAG-HOST-STORAGE-THERMAL",
+        metrics: {nvmeIssue: false, nvmeWearPct: 0.0, staleBackup: true, backupAgeHours: 85.9},
+      },
+      {
+        indicatorId: "net-1",
+        dtcCode: "DIAG-NET-CORRELATED-DROP",
+        metrics: {nicIssue: true, nicSpeedMbps: 1000, nicErrors24h: 0, nicDropped24h: 60000},
+      },
+    ],
+  };
+
+  const good = assessRenderedDiagnosticsTelemetryFidelity(payload, [
+    {testId: "dtc-card-host-1", headlineText: "Host Storage", visibleText: "last verified backup is 85.9h old (>48h)."},
+    {testId: "dtc-card-net-1", headlineText: "Network", visibleText: "host NIC issue (60,000 RX packet drops in 24h)."},
+  ]);
+  assert.equal(good.passed, true);
+
+  const bad = assessRenderedDiagnosticsTelemetryFidelity(payload, [
+    {testId: "dtc-card-host-1", headlineText: "Host Storage", visibleText: "SMART health warning: NVMe wear 0.0%, spare —%, 0 media errors; last verified backup is 85.9h old."},
+    {testId: "dtc-card-net-1", headlineText: "Network", visibleText: "Shared network infrastructure anomaly: host NIC link 1000 Mbps with 0 errors in 24h."},
+  ]);
+  assert.equal(bad.passed, false);
+  assert.equal(bad.violations.length, 2);
+});
+
+test("v4.3.1 #223 assessMobileLanguageSelectorObservation enforces 360px visibility, >=44px touch target, 0 overflow, and RTL switching", () => {
+  const pass = assessMobileLanguageSelectorObservation({
+    viewportWidth: 360,
+    selectorVisible: true,
+    selectorRect: {left: 196, right: 256, width: 60, height: 44},
+    appBarScrollWidth: 360,
+    appBarClientWidth: 360,
+    menuOptionCount: 11,
+    rtlDirAfterArabic: "rtl",
+    rtlAppBarScrollWidth: 360,
+    rtlAppBarClientWidth: 360,
+    ltrDirAfterRestore: "ltr",
+  });
+  assert.equal(pass.passed, true);
+
+  const fail = assessMobileLanguageSelectorObservation({
+    viewportWidth: 360,
+    selectorVisible: true,
+    selectorRect: {left: 340, right: 476, width: 32, height: 32},
+    appBarScrollWidth: 623,
+    appBarClientWidth: 360,
+    menuOptionCount: 4,
+    rtlDirAfterArabic: "ltr",
+    rtlAppBarScrollWidth: 500,
+    rtlAppBarClientWidth: 360,
+    ltrDirAfterRestore: "rtl",
+  });
+  assert.equal(fail.passed, false);
+  assert.equal(fail.failures.length, 7);
 });

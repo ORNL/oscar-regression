@@ -137,6 +137,9 @@ import {
   type InteractiveUiRequestRecord,
   type JsonHttpObservation,
   type LaneViewDiurnalProfileObservation,
+  assessMobileLanguageSelectorObservation,
+  assessRenderedDiagnosticsTelemetryFidelity,
+  validateDiagnosticsLabelAndMetricIntegrity,
   type MaintenancePopoverItem,
   type TextHttpObservation,
 } from "../subsystem-diagnostics.js";
@@ -3317,6 +3320,137 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
           observed: assessment.failures.length > 0
             ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
             : assessment.summary,
+          evidence,
+        };
+      });
+    }
+
+    // v4.3.1+ Diagnostics Label/Metric Integrity, Rendered Telemetry Fidelity & Handheld Mobile Language Selector (#223, #224, #225)
+    if (isReleaseAtLeast(this.config.storageExpectedRelease, 4, 3, 1)) {
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "api-contract",
+        action: "verify v4.3.1+ friendly offline/historical lane labels, zero stripped REST metric keys, positive active host rateMetric, and rendered /health telemetry fidelity",
+        target: `${DIAGNOSTICS_ENDPOINTS.subsystems} and /health?tab=issues`,
+        expected: "0 raw urn: labels across indicators/fleetMatrix/mobileUnits, 0 stripped internal metric keys, positive currentRateMetric on active DIAG-HOST-STORAGE-THERMAL, and 0 contradicted SMART/NIC rendered strings",
+      }, async () => {
+        const integrity = validateDiagnosticsLabelAndMetricIntegrity(probeJson);
+        await this.goto(page, "/health?tab=issues");
+        const consoleEl = page.getByTestId("diagnostics-console");
+        await consoleEl.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        const cardLocators = page.locator('[data-testid^="dtc-card-"]');
+        const cardCount = await cardLocators.count();
+        const englishCards: DiagnosticsCardUiSample[] = [];
+        for (let i = 0; i < cardCount; i++) {
+          const card = cardLocators.nth(i);
+          if (!(await card.isVisible().catch(() => false))) continue;
+          const testId = (await card.getAttribute("data-testid").catch(() => null)) ?? `dtc-card-${i}`;
+          const titleLoc = card.getByTestId("dtc-issue-title");
+          const headlineText = (await titleLoc.count()) > 0
+            ? await titleLoc.first().innerText().catch(() => "")
+            : await card.locator("summary").first().innerText().catch(() => "");
+          const visibleText = await card.innerText().catch(() => "");
+          englishCards.push({testId, headlineText, visibleText});
+        }
+        const fidelity = assessRenderedDiagnosticsTelemetryFidelity(probeJson, englishCards);
+        const passed = integrity.valid && fidelity.passed;
+        const evidence = passed ? "" : await this.screenshotOnFailure(page, "subsystem-diagnostics-v431-fidelity");
+        return {
+          passed,
+          observed: `integrity(${integrity.summary}); fidelity(${fidelity.summary})`,
+          evidence,
+        };
+      });
+
+      await this.check({
+        scenario: "subsystem-diagnostics",
+        category: "i18n",
+        action: "verify handheld mobile Android viewport (360x800) LanguageSelector visibility, >=44x44 touch target, zero AppBar overflow, and LTR/RTL switching",
+        target: "/health?tab=issues @ 360x800 (en -> ar -> en)",
+        expected: "navbar-language-selector is visible within 360px viewport with >=44x44px touch target, lists >=11 locales, switches cleanly to Arabic RTL (dir=rtl) with 0 AppBar overflow, and restores English LTR",
+      }, async () => {
+        const originalViewport = page.viewportSize() ?? {width: 1280, height: 720};
+        let obs = {
+          viewportWidth: 360,
+          selectorVisible: false,
+          selectorRect: null as {left: number; right: number; width: number; height: number} | null,
+          appBarScrollWidth: 0,
+          appBarClientWidth: 0,
+          menuOptionCount: 0,
+          rtlDirAfterArabic: "",
+          rtlAppBarScrollWidth: 0,
+          rtlAppBarClientWidth: 0,
+          ltrDirAfterRestore: "",
+        };
+
+        const measureAppBar = () => page.evaluate(() => {
+          const header = document.querySelector("header.MuiAppBar-root") as HTMLElement | null;
+          if (!header) return {scrollWidth: 0, clientWidth: 0};
+          return {scrollWidth: header.scrollWidth, clientWidth: header.clientWidth};
+        });
+
+        try {
+          await page.setViewportSize({width: 360, height: 800});
+          await this.goto(page, "/health?tab=issues");
+          const trigger = page.getByTestId("navbar-language-selector");
+          await trigger.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          obs.selectorVisible = await trigger.isVisible();
+          const box = await trigger.boundingBox();
+          if (box) {
+            obs.selectorRect = {
+              left: box.x,
+              right: box.x + box.width,
+              width: box.width,
+              height: box.height,
+            };
+          }
+          const ltrBar = await measureAppBar();
+          obs.appBarScrollWidth = ltrBar.scrollWidth;
+          obs.appBarClientWidth = ltrBar.clientWidth;
+
+          await trigger.click();
+          const arOption = page.getByTestId("language-option-ar");
+          await arOption.waitFor({state: "visible", timeout: 5_000});
+          obs.menuOptionCount = await page.locator('[data-testid^="language-option-"]').count();
+          await arOption.click();
+
+          await poll(
+            () => page.evaluate(() => document.documentElement.dir).catch(() => ""),
+            (dir) => dir === "rtl",
+            {timeoutMs: 6_000, intervalMs: 100, description: "mobile RTL dir=rtl after selecting Arabic"},
+          ).catch(() => undefined);
+          obs.rtlDirAfterArabic = await page.evaluate(() => document.documentElement.dir).catch(() => "");
+          const rtlBar = await measureAppBar();
+          obs.rtlAppBarScrollWidth = rtlBar.scrollWidth;
+          obs.rtlAppBarClientWidth = rtlBar.clientWidth;
+
+          await trigger.click();
+          const enOption = page.getByTestId("language-option-en");
+          await enOption.waitFor({state: "visible", timeout: 5_000});
+          await enOption.click();
+          await poll(
+            () => page.evaluate(() => document.documentElement.dir).catch(() => ""),
+            (dir) => dir === "ltr",
+            {timeoutMs: 6_000, intervalMs: 100, description: "mobile LTR dir=ltr after restoring English"},
+          ).catch(() => undefined);
+          obs.ltrDirAfterRestore = await page.evaluate(() => document.documentElement.dir).catch(() => "");
+        } finally {
+          await page.evaluate(() => {
+            window.localStorage.setItem("language", "en");
+            document.cookie = "osh-language=en; Path=/; Max-Age=31536000; SameSite=Lax";
+            document.documentElement.lang = "en";
+            document.documentElement.dir = "ltr";
+          }).catch(() => undefined);
+          await page.setViewportSize(originalViewport).catch(() => undefined);
+        }
+
+        const mobileCheck = assessMobileLanguageSelectorObservation(obs);
+        const evidence = mobileCheck.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "mobile-language-selector-360px");
+        return {
+          passed: mobileCheck.passed,
+          observed: mobileCheck.summary,
           evidence,
         };
       });
