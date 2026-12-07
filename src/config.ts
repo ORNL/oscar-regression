@@ -6,6 +6,7 @@ import {
 } from "./hardening-oracles.js";
 import {assertCanonicalOperationalViewOracle, loadLaneConfigOracle} from "./lane-config.js";
 import {publicObservationId} from "./public-observation-id.js";
+import {isLocalSshTarget} from "./ssh-mux.js";
 import type {AcademyWorkflowMode, BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
 
 export const ALL_SCENARIOS = [
@@ -473,6 +474,8 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     ...(laneConfigOracle ? {laneConfigOracle} : {}),
     ...(process.env.OSCAR_SSH_TARGET?.trim()
       ? {oscarSshTarget: process.env.OSCAR_SSH_TARGET.trim()} : {}),
+    ...(process.env.OSCAR_LOCAL_LOOPBACK_ACK?.trim()
+      ? {localLoopbackAcknowledgement: process.env.OSCAR_LOCAL_LOOPBACK_ACK.trim()} : {}),
     ...(process.env.OSCAR_SSH_IDENTITY_FILE?.trim()
       ? {sshIdentityFile: process.env.OSCAR_SSH_IDENTITY_FILE.trim()} : {}),
     ...(process.env.BROWSER_EXECUTABLE_PATH?.trim()
@@ -653,7 +656,11 @@ export function assertMutationAllowed(config: SuiteConfig): void {
 
   if (config.profile !== "candidate-fast" && config.profile !== "full" && config.profile !== "3.9.2-release" && config.profile !== "3.11.0-release") return;
   if (["localhost", "127.0.0.1", "::1"].includes(config.targetHost)) {
-    throw new Error("Full regression refused for a loopback target");
+    const allowLocalCert = isLocalSshTarget(config.oscarSshTarget) &&
+      config.localLoopbackAcknowledgement === `${config.targetHost}|DISPOSABLE-LOCAL-CERT`;
+    if (!allowLocalCert) {
+      throw new Error("Full regression refused for a loopback target");
+    }
   }
   if (!config.oscarSshTarget || !config.oscarReleaseDirectory) {
     throw new Error(

@@ -9,7 +9,7 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "../browser.js";
 import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
-import {sshMuxOptions} from "../ssh-mux.js";
+import {isLocalSshTarget, sshMuxOptions} from "../ssh-mux.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -977,18 +977,21 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
       return null;
     }
     try {
-      const sshArgs = [
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "ConnectTimeout=10",
-        ...sshMuxOptions(sshTarget, this.config.sshIdentityFile),
-        ...(this.config.sshIdentityFile
-          ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
-          : []),
-        sshTarget,
-        "docker exec oscar-oscar-1 sh -c 'cat /var/lib/oscar/config.json 2>/dev/null || cat /var/lib/oscar/config/config.json'",
-      ];
-      const {stdout} = await execFileAsync("ssh", sshArgs, {maxBuffer: 16 * 1024 * 1024, timeout: 15_000});
+      const readCmd =
+        "docker exec oscar-oscar-1 sh -c 'cat /var/lib/oscar/config.json 2>/dev/null || cat /var/lib/oscar/config/config.json'";
+      const {stdout} = isLocalSshTarget(sshTarget)
+        ? await execFileAsync("bash", ["-c", readCmd], {maxBuffer: 16 * 1024 * 1024, timeout: 15_000})
+        : await execFileAsync("ssh", [
+          "-o", "BatchMode=yes",
+          "-o", "StrictHostKeyChecking=yes",
+          "-o", "ConnectTimeout=10",
+          ...sshMuxOptions(sshTarget, this.config.sshIdentityFile),
+          ...(this.config.sshIdentityFile
+            ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
+            : []),
+          sshTarget,
+          readCmd,
+        ], {maxBuffer: 16 * 1024 * 1024, timeout: 15_000});
       const parsed = JSON.parse(stdout) as Array<{
         moduleClass?: unknown;
         name?: unknown;

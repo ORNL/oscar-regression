@@ -10,6 +10,7 @@ import {
   ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
   assessAdversarialVehicleSearchResponse,
   assessConcurrentVehicleSearchBurst,
+  extractNormalizedPassVehicleIds,
 } from "./hardening-oracles.js";
 import {prepareBulkAdjudicationDialogForSubmit} from "./operator-assessment.js";
 import type {ResultStatus, SuiteConfig} from "./types.js";
@@ -1201,21 +1202,63 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
         requireNonEmpty: eligibility.eligible,
       });
 
-      const rContains = await timedJsonGet(request, containsUrl, searchTimeoutMs);
-      const aContains = assessAdversarialVehicleSearchResponse(rContains.status, rContains.json, {
-        label: "contains:OLU0",
+      let effectiveContainsQuery: string = ADVERSARIAL_CONTAINS_QUERY;
+      let effectiveContainsUrl = containsUrl;
+      const rContainsPrimary = await timedJsonGet(request, containsUrl, searchTimeoutMs);
+      let aContains = assessAdversarialVehicleSearchResponse(rContainsPrimary.status, rContainsPrimary.json, {
+        label: `contains:${ADVERSARIAL_CONTAINS_QUERY}`,
         query: ADVERSARIAL_CONTAINS_QUERY,
         matchMode: "contains",
         expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
-        durationMs: rContains.durationMs,
+        durationMs: rContainsPrimary.durationMs,
         maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
         requireNonEmpty: eligibility.eligible,
       });
 
+      // Pristine TenYearTimeline snapshots generate 6-digit serials via 100000 + rng.nextInt(899999)
+      // (so OOLU1..OOLU9 exist while OOLU0 has 0 matches until endurance traffic adds OOLU0586898).
+      // When OLU0 legitimately yields 0 matches with 0 false positives on a populated OOLU dataset,
+      // keep the zero-false-positive check on OLU0 AND test a guaranteed-populated OLU<digit> substring.
+      const primaryZeroClean =
+        rContainsPrimary.status === 200 &&
+        aContains.falsePositiveCount === 0 &&
+        aContains.totalMatched === 0 &&
+        rContainsPrimary.durationMs <= ADVERSARIAL_VEHICLE_SEARCH_MAX_MS;
+      if (eligibility.eligible && primaryZeroClean && aStartsWith.passed && aStartsWith.passCount > 0) {
+        const startsWithPasses =
+          rStartsWith.json && typeof rStartsWith.json === "object" && Array.isArray((rStartsWith.json as {passes?: unknown}).passes)
+            ? ((rStartsWith.json as {passes: unknown[]}).passes)
+            : [];
+        for (const p of startsWithPasses) {
+          if (!p || typeof p !== "object") continue;
+          const ids = extractNormalizedPassVehicleIds(p as Record<string, unknown>);
+          const match = ids.find((id) => id.startsWith(ADVERSARIAL_STARTS_WITH_QUERY) && id.length >= 5);
+          if (match) {
+            effectiveContainsQuery = match.slice(1, 5);
+            break;
+          }
+        }
+        if (effectiveContainsQuery !== ADVERSARIAL_CONTAINS_QUERY) {
+          effectiveContainsUrl = ctx.viewerUrl(
+            `/sensorhub/buckets/adjudication/vehicle-search?vehicleId=${effectiveContainsQuery}&matchMode=contains&limit=${ADVERSARIAL_SEARCH_LIMIT}`,
+          );
+          const rContainsDerived = await timedJsonGet(request, effectiveContainsUrl, searchTimeoutMs);
+          aContains = assessAdversarialVehicleSearchResponse(rContainsDerived.status, rContainsDerived.json, {
+            label: `contains:${effectiveContainsQuery}`,
+            query: effectiveContainsQuery,
+            matchMode: "contains",
+            expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
+            durationMs: rContainsDerived.durationMs,
+            maxMs: ADVERSARIAL_VEHICLE_SEARCH_MAX_MS,
+            requireNonEmpty: eligibility.eligible,
+          });
+        }
+      }
+
       const burstStart = Date.now();
       const [bStartsWith, bContains, bNotEmpty] = await Promise.all([
         timedJsonGet(request, startsWithUrl, searchTimeoutMs),
-        timedJsonGet(request, containsUrl, searchTimeoutMs),
+        timedJsonGet(request, effectiveContainsUrl, searchTimeoutMs),
         timedJsonGet(request, isNotEmptyUrl, searchTimeoutMs),
       ]);
       const burstWallMs = Date.now() - burstStart;
@@ -1231,8 +1274,8 @@ export async function runTenYearScaleScenario(ctx: TenYearScaleContext): Promise
             requireNonEmpty: eligibility.eligible,
           }),
           assessAdversarialVehicleSearchResponse(bContains.status, bContains.json, {
-            label: "burst:contains:OLU0",
-            query: ADVERSARIAL_CONTAINS_QUERY,
+            label: `burst:contains:${effectiveContainsQuery}`,
+            query: effectiveContainsQuery,
             matchMode: "contains",
             expectedLimit: ADVERSARIAL_SEARCH_LIMIT,
             durationMs: bContains.durationMs,
