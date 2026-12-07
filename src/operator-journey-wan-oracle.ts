@@ -112,8 +112,8 @@ export function assessSustainedWanHlsPlayback(obs: SustainedWanHlsObservation): 
   if (!Number.isFinite(obs.netPlaybackAdvanceSec) || obs.netPlaybackAdvanceSec < OPERATOR_JOURNEY_HLS_MIN_ADVANCE_SEC) {
     failures.push(`netPlaybackAdvanceSec=${obs.netPlaybackAdvanceSec.toFixed(1)} < ${OPERATOR_JOURNEY_HLS_MIN_ADVANCE_SEC}`);
   }
-  if (obs.tsRequestsObserved < 5) {
-    failures.push(`tsRequestsObserved=${obs.tsRequestsObserved} < 5`);
+  if (obs.tsRequestsObserved < LIVE_HLS_MIN_PLAYLIST_SEGMENTS) {
+    failures.push(`tsRequestsObserved=${obs.tsRequestsObserved} < ${LIVE_HLS_MIN_PLAYLIST_SEGMENTS}`);
   }
   if (obs.tsHttpErrorCount > 0) {
     failures.push(`tsHttpErrorCount=${obs.tsHttpErrorCount} > 0`);

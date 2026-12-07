@@ -60,6 +60,9 @@ test("assessSustainedWanHlsPlayback passes clean 50s WAN playback and rejects st
     pageErrorCount: 0,
   };
   assert.equal(assessSustainedWanHlsPlayback(healthy).passed, true);
+  // Long-GOP cameras (e.g., 12 s GOP -> 4 segments over 50 s) still pass when playback advances smoothly
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, tsRequestsObserved: 4}).passed, true);
+  assert.equal(assessSustainedWanHlsPlayback({...healthy, tsRequestsObserved: 2}).passed, false);
   assert.equal(assessSustainedWanHlsPlayback({...healthy, skippedSegmentGaps: 1}).passed, false);
   assert.equal(assessSustainedWanHlsPlayback({...healthy, postStartPreparingOverlayCount: 1}).passed, false);
   assert.equal(assessSustainedWanHlsPlayback({...healthy, postStartErrorOverlayCount: 1}).passed, false);

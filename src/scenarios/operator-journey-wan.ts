@@ -281,6 +281,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       expected: "0 horizontal overflow across 360px/768px/1280px viewports and >=40x40px visible navbar-language-selector on 360px phone width",
     }, async () => {
       await this.goto(page, "/");
+      await page.locator("header.MuiAppBar-root").first().waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
       const viewports: ReadonlyArray<{label: string; width: number; height: number}> = [
         {label: "phone", width: 360, height: 800},
         {label: "tablet", width: 768, height: 1024},
@@ -289,7 +290,11 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       const samples: ViewportSweepSample[] = [];
       for (const vp of viewports) {
         await page.setViewportSize({width: vp.width, height: vp.height});
-        await page.waitForTimeout(400);
+        if (vp.width <= 480) {
+          await page.getByTestId("navbar-language-selector").waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+        } else {
+          await page.waitForTimeout(400);
+        }
         const overflow = await page.evaluate(() =>
           Math.max(0, Math.round(document.documentElement.scrollWidth - window.innerWidth)),
         );
