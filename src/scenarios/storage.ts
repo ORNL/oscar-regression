@@ -1252,11 +1252,13 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
     if (!stageSampleAccepted) {
       throw new Error("PARQUET_PRIMARY lifecycle refused an invalid immutable stage sample");
     }
-    const witness = await probe.runJson<PrimaryStageWitness>("stage-lifecycle-witness", [
-      stageSample.childTable, stageSample.storeKey, String(stageSample.idScope),
-      String(stageSample.rowCount), stageSample.coldId,
-      String(Math.min(7_200, Math.ceil(this.config.storageArchiveTimeoutMs / 1_000))),
-    ]);
+    const witness = await this.browser.withExpectedDisruptionPhase(() =>
+      probe.runJson<PrimaryStageWitness>("stage-lifecycle-witness", [
+        stageSample.childTable, stageSample.storeKey, String(stageSample.idScope),
+        String(stageSample.rowCount), stageSample.coldId,
+        String(Math.min(7_200, Math.ceil(this.config.storageArchiveTimeoutMs / 1_000))),
+      ]),
+    );
     const ownershipWitnessAccepted = await this.check({
       scenario: "storage-lifecycle", category: "cold-archive",
       action: "witness exact multi-generation ownership before retirement",
