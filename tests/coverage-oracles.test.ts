@@ -7,7 +7,9 @@ import {
   assessEventLogBackwardPaginationAndScaling,
   assessEventLogOnDemandUpSet,
   assessLaneViewStatusTableFaults,
+  assessLiveHlsWanResilience,
   assessLiveVideoStartupAndAdvance,
+  assessMapPopupLaneNavigation,
   assessMultiCameraFeedCycle,
   assessViewerCachePolicy,
   canonicalAlarmTransferDocumentJson,
@@ -21,10 +23,12 @@ import {
   EVENT_LOG_MAX_DUPLICATE_OFFSET_REQUESTS,
   EVENT_LOG_UPSET_EXPAND_MAX_MS,
   importedAlarmChartsRendered,
+  LIVE_HLS_MIN_PLAYLIST_SEGMENTS,
   LIVE_VIDEO_MAX_STARTUP_MS,
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
   operationalViewScopePair,
+  parseLiveHlsManifestSegments,
   scopedUuidOperationalViewChecksEnabled,
 } from "../src/coverage-oracles.js";
 import {loadLaneConfigOracle, type LaneConfigOracle} from "../src/lane-config.js";
@@ -514,4 +518,70 @@ test("assessEventLogBackwardPaginationAndScaling enforces 10x Previous (<) in Pr
     assessEventLogBackwardPaginationAndScaling({...healthy, errorBannerShown: true}).passed,
     false,
   );
+});
+
+test("parseLiveHlsManifestSegments and assessLiveHlsWanResilience enforce RFC 8216 depth and no-store .ts segments", () => {
+  const manifest = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-MEDIA-SEQUENCE:10",
+    "#EXTINF:1.000000,",
+    "live10.ts",
+    "#EXTINF:1.000000,",
+    "live11.ts",
+    "#EXTINF:1.000000,",
+    "live12.ts",
+    "#EXTINF:1.000000,",
+    "live13.ts",
+  ].join("\n");
+  const segments = parseLiveHlsManifestSegments(manifest);
+  assert.deepEqual(segments, ["live10.ts", "live11.ts", "live12.ts", "live13.ts"]);
+  assert.equal(LIVE_HLS_MIN_PLAYLIST_SEGMENTS, 3);
+  assert.equal(assessLiveHlsWanResilience({
+    manifestStatus: 200,
+    manifestCacheControl: "no-store",
+    segmentUris: segments,
+    segmentStatus: 200,
+    segmentCacheControl: "no-store",
+  }), true);
+  // Regression guard: legacy hls_list_size=2 fails RFC 8216 minimum depth
+  assert.equal(assessLiveHlsWanResilience({
+    manifestStatus: 200,
+    manifestCacheControl: "no-store",
+    segmentUris: segments.slice(0, 2),
+    segmentStatus: 200,
+    segmentCacheControl: "no-store",
+  }), false);
+  // Regression guard: missing Cache-Control: no-store on .ts segments fails
+  assert.equal(assessLiveHlsWanResilience({
+    manifestStatus: 200,
+    manifestCacheControl: "no-store",
+    segmentUris: segments,
+    segmentStatus: 200,
+    segmentCacheControl: "",
+  }), false);
+});
+
+test("assessMapPopupLaneNavigation validates relative popup hrefs and /lane-view/?name= target", () => {
+  assert.equal(assessMapPopupLaneNavigation({
+    clickedHref: "/lane-view/?name=Lane02",
+    clickedLaneName: "Lane02",
+    finalUrl: "https://oscar.example/lane-view/?name=Lane02",
+  }), true);
+  assert.equal(assessMapPopupLaneNavigation({
+    clickedHref: "/lane-view/?view=north&name=Lane%2002",
+    clickedLaneName: "Lane 02",
+    finalUrl: "https://oscar.example/lane-view/?view=north&name=Lane%2002",
+  }), true);
+  assert.equal(assessMapPopupLaneNavigation({
+    clickedHref: "/lane-view/?name=Lane02",
+    clickedLaneName: "Lane02",
+    finalUrl: "https://oscar.example/map/",
+  }), false);
+  assert.equal(assessMapPopupLaneNavigation({
+    clickedHref: "//evil.example/lane-view/?name=Lane02",
+    clickedLaneName: "Lane02",
+    finalUrl: "https://oscar.example/lane-view/?name=Lane02",
+  }), false);
 });

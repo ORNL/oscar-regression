@@ -53,6 +53,7 @@ import {
   assessEventLogBackwardPaginationAndScaling,
   assessEventLogOnDemandUpSet,
   assessLaneViewStatusTableFaults,
+  assessLiveHlsWanResilience,
   assessLiveVideoStartupAndAdvance,
   assessMultiCameraFeedCycle,
   assessViewerCachePolicy,
@@ -72,6 +73,7 @@ import {
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
   operationalViewScopePair,
+  parseLiveHlsManifestSegments,
   scopedUuidOperationalViewChecksEnabled,
   type AlarmChartCanvasSnapshot,
   type AlarmChartSeries,
@@ -430,6 +432,69 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         }).then(r => r.dispose()).catch(() => undefined);
         await request.get(observedM3u8Url, {
           headers: {"X-OSCAR-HLS-Viewer": viewerB, "X-OSCAR-HLS-Viewer-State": "closing"},
+        }).then(r => r.dispose()).catch(() => undefined);
+      }
+    });
+    await this.check({
+      scenario: "lane-video",
+      category: "video",
+      action: "verify live HLS playlist depth and non-cacheable segments",
+      target: this.config.testLaneLabel,
+      expected: "live.m3u8 serves >= 3 #EXTINF segments (RFC 8216) and .ts media segments return HTTP 200 with Cache-Control: no-store",
+    }, async () => {
+      if (!observedM3u8Url) {
+        throw new Error("No live .m3u8 manifest URL was observed during lane video playback");
+      }
+      const request = page.context().request;
+      const probeViewer = `reg-hls-wan-${randomUUID().slice(0, 12)}`;
+      try {
+        let manifestStatus = 0;
+        let manifestCacheControl = "";
+        let segmentUris: string[] = [];
+        const deadline = Date.now() + 8_000;
+        while (Date.now() <= deadline) {
+          const manifestRes = await request.get(observedM3u8Url, {
+            headers: {"X-OSCAR-HLS-Viewer": probeViewer},
+          });
+          manifestStatus = manifestRes.status();
+          manifestCacheControl = manifestRes.headers()["cache-control"] ?? "";
+          const manifestBody = await manifestRes.text();
+          await manifestRes.dispose();
+          segmentUris = parseLiveHlsManifestSegments(manifestBody);
+          if (manifestStatus === 200 && segmentUris.length >= 3) {
+            break;
+          }
+          await page.waitForTimeout(1_000);
+        }
+        let segmentStatus = 0;
+        let segmentCacheControl = "";
+        let probedSegment = "";
+        if (segmentUris.length > 0) {
+          probedSegment = segmentUris[segmentUris.length - 1]!;
+          const segmentUrl = new URL(probedSegment, observedM3u8Url).toString();
+          const segmentRes = await request.get(segmentUrl, {
+            headers: {"X-OSCAR-HLS-Viewer": probeViewer},
+          });
+          segmentStatus = segmentRes.status();
+          segmentCacheControl = segmentRes.headers()["cache-control"] ?? "";
+          await segmentRes.dispose();
+        }
+        const passed = assessLiveHlsWanResilience({
+          manifestStatus,
+          manifestCacheControl,
+          segmentUris,
+          segmentStatus,
+          segmentCacheControl,
+        });
+        return {
+          passed,
+          observed: `manifest=${manifestStatus} (cache=${manifestCacheControl || "missing"}); ` +
+            `segments=${segmentUris.length}; probed=${probedSegment || "none"}; ` +
+            `tsStatus=${segmentStatus} (tsCache=${segmentCacheControl || "missing"})`,
+        };
+      } finally {
+        await request.get(observedM3u8Url, {
+          headers: {"X-OSCAR-HLS-Viewer": probeViewer, "X-OSCAR-HLS-Viewer-State": "closing"},
         }).then(r => r.dispose()).catch(() => undefined);
       }
     });
