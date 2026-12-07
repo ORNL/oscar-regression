@@ -1,8 +1,11 @@
-import {execFileSync} from "node:child_process";
+import {execFile, execFileSync} from "node:child_process";
 import {randomBytes} from "node:crypto";
 import {lstatSync, mkdtempSync, rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+import {promisify} from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const TARGET_PATTERN = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+\])$/;
 
@@ -12,6 +15,42 @@ const TARGET_PATTERN = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:]+
  */
 export function isLocalSshTarget(target?: string): boolean {
   return target?.trim() === "local";
+}
+
+/**
+ * Executes a Linux shell command either locally (when `OSCAR_SSH_TARGET=local`)
+ * or over multiplexed SSH, optionally wrapped in `sudo -n bash -ceu`.
+ */
+export async function execLinuxTargetShell(options: {
+  target: string;
+  identityFile?: string;
+  script: string;
+  sudo?: boolean;
+  timeoutMs?: number;
+  maxBuffer?: number;
+}): Promise<string> {
+  const timeout = options.timeoutMs ?? 15_000;
+  const maxBuffer = options.maxBuffer ?? 256 * 1024;
+  if (isLocalSshTarget(options.target)) {
+    const cmd = options.sudo ? "sudo" : "bash";
+    const args = options.sudo ? ["-n", "bash", "-ceu", options.script] : ["-c", options.script];
+    const {stdout} = await execFileAsync(cmd, args, {timeout, maxBuffer, encoding: "utf8"});
+    return stdout;
+  }
+  const remoteCmd = options.sudo
+    ? `sudo -n bash -ceu '${options.script.replaceAll("'", "'\"'\"'")}'`
+    : options.script;
+  const sshArgs = [
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "ConnectTimeout=10",
+    ...sshMuxOptions(options.target, options.identityFile),
+    ...(options.identityFile ? ["-o", "IdentitiesOnly=yes", "-i", options.identityFile] : []),
+    options.target,
+    remoteCmd,
+  ];
+  const {stdout} = await execFileAsync("ssh", sshArgs, {timeout, maxBuffer, encoding: "utf8"});
+  return stdout;
 }
 
 let managedControlDir: string | undefined;
