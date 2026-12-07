@@ -24,14 +24,17 @@ import {
   EVENT_LOG_UPSET_EXPAND_MAX_MS,
   importedAlarmChartsRendered,
   LIVE_HLS_MIN_PLAYLIST_SEGMENTS,
+  LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
   LIVE_VIDEO_MAX_STARTUP_MS,
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
+  MAX_MASTER_PLAYLIST_404_RETRIES,
   normalizeHlsStreamKey,
   operationalViewScopePair,
   parseLiveHlsManifestSegments,
   parseLiveHlsMasterVariants,
   scopedUuidOperationalViewChecksEnabled,
+  WAN_VIDEO_MAX_STARTUP_MS,
 } from "../src/coverage-oracles.js";
 import {loadLaneConfigOracle, type LaneConfigOracle} from "../src/lane-config.js";
 
@@ -196,7 +199,12 @@ test("liveLaneTelemetryChartsAdvancing requires both Gamma and Neutron canvas di
   );
 });
 
-test("assessLiveVideoStartupAndAdvance enforces bounded cold startup latency and active playback", () => {
+test("assessLiveVideoStartupAndAdvance enforces bounded cold startup latency, master.m3u8 404 budget, and active playback", () => {
+  assert.equal(LIVE_VIDEO_MAX_STARTUP_MS, 5_000);
+  assert.equal(LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS, 8_000);
+  assert.equal(WAN_VIDEO_MAX_STARTUP_MS, 6_000);
+  assert.equal(MAX_MASTER_PLAYLIST_404_RETRIES, 2);
+
   assert.equal(
     assessLiveVideoStartupAndAdvance({
       readyState: 4,
@@ -208,7 +216,20 @@ test("assessLiveVideoStartupAndAdvance enforces bounded cold startup latency and
     }),
     true,
   );
-  // Legacy >30s cold-start delay fails against LIVE_VIDEO_MAX_STARTUP_MS
+  // Exact inclusive startup and master.m3u8 404 retry boundaries pass
+  assert.equal(
+    assessLiveVideoStartupAndAdvance({
+      readyState: 4,
+      width: 640,
+      height: 480,
+      paused: false,
+      advanced: true,
+      startupMs: LIVE_VIDEO_MAX_STARTUP_MS,
+      master404Count: MAX_MASTER_PLAYLIST_404_RETRIES,
+    }),
+    true,
+  );
+  // Startup regression (e.g. liveSyncDurationCount=3 or multi-second holdback) fails against LIVE_VIDEO_MAX_STARTUP_MS
   assert.equal(
     assessLiveVideoStartupAndAdvance({
       readyState: 4,
@@ -218,6 +239,60 @@ test("assessLiveVideoStartupAndAdvance enforces bounded cold startup latency and
       advanced: true,
       startupMs: LIVE_VIDEO_MAX_STARTUP_MS + 1,
     }),
+    false,
+  );
+  // Multi-second master.m3u8 404 holdback storm fails even if playback later starts
+  assert.equal(
+    assessLiveVideoStartupAndAdvance({
+      readyState: 4,
+      width: 640,
+      height: 480,
+      paused: false,
+      advanced: true,
+      startupMs: 1_200,
+      master404Count: MAX_MASTER_PLAYLIST_404_RETRIES + 1,
+    }),
+    false,
+  );
+  assert.equal(
+    assessLiveVideoStartupAndAdvance({
+      readyState: 4,
+      width: 640,
+      height: 480,
+      paused: false,
+      advanced: true,
+      startupMs: 1_200,
+      master404Count: -1,
+    }),
+    false,
+  );
+  // Cold multi-camera / multi-lane switch allows LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS
+  assert.equal(
+    assessLiveVideoStartupAndAdvance(
+      {
+        readyState: 4,
+        width: 640,
+        height: 480,
+        paused: false,
+        advanced: true,
+        startupMs: 7_500,
+      },
+      LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
+    ),
+    true,
+  );
+  assert.equal(
+    assessLiveVideoStartupAndAdvance(
+      {
+        readyState: 4,
+        width: 640,
+        height: 480,
+        paused: false,
+        advanced: true,
+        startupMs: LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS + 1,
+      },
+      LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
+    ),
     false,
   );
   assert.equal(

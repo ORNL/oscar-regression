@@ -175,7 +175,14 @@ export function liveLaneTelemetryChartsAdvancing(
   return gammaAdvanced && neutronAdvanced;
 }
 
-export const LIVE_VIDEO_MAX_STARTUP_MS = 15_000;
+/** Maximum cold-start latency (ms) for primary GOP-seeded LAN/local live HLS playback. */
+export const LIVE_VIDEO_MAX_STARTUP_MS = 5_000;
+/** Maximum startup latency (ms) for cold multi-camera switches and multi-lane online sweeps. */
+export const LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS = 8_000;
+/** Maximum cold-start latency (ms) for live HLS playback under WAN latency/bandwidth profiles. */
+export const WAN_VIDEO_MAX_STARTUP_MS = 6_000;
+/** Maximum transient HTTP 404 retries tolerated on `master.m3u8` before failing as a holdback regression. */
+export const MAX_MASTER_PLAYLIST_404_RETRIES = 2;
 
 export interface LiveVideoStartupObservation {
   readyState: number;
@@ -184,12 +191,19 @@ export interface LiveVideoStartupObservation {
   paused: boolean;
   advanced: boolean;
   startupMs: number;
+  master404Count?: number;
 }
 
 export function assessLiveVideoStartupAndAdvance(
   observation: LiveVideoStartupObservation,
   maxStartupMs = LIVE_VIDEO_MAX_STARTUP_MS,
+  maxMaster404Retries = MAX_MASTER_PLAYLIST_404_RETRIES,
 ): boolean {
+  const master404Ok = observation.master404Count === undefined || (
+    Number.isFinite(observation.master404Count) &&
+    observation.master404Count >= 0 &&
+    observation.master404Count <= maxMaster404Retries
+  );
   return observation.readyState >= 2 &&
     observation.width > 0 &&
     observation.height > 0 &&
@@ -197,7 +211,8 @@ export function assessLiveVideoStartupAndAdvance(
     observation.advanced &&
     Number.isFinite(observation.startupMs) &&
     observation.startupMs >= 0 &&
-    observation.startupMs <= maxStartupMs;
+    observation.startupMs <= maxStartupMs &&
+    master404Ok;
 }
 
 export interface MultiCameraFeedObservation {

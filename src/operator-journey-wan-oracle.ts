@@ -1,4 +1,11 @@
-import {assessMapPopupLaneNavigation, LIVE_HLS_MIN_PLAYLIST_SEGMENTS} from "./coverage-oracles.js";
+import {
+  assessMapPopupLaneNavigation,
+  LIVE_HLS_MIN_PLAYLIST_SEGMENTS,
+  MAX_MASTER_PLAYLIST_404_RETRIES,
+  WAN_VIDEO_MAX_STARTUP_MS,
+} from "./coverage-oracles.js";
+
+export {MAX_MASTER_PLAYLIST_404_RETRIES, WAN_VIDEO_MAX_STARTUP_MS};
 
 export const OPERATOR_JOURNEY_WAN_DEFAULT_LATENCY_MS = 150;
 export const OPERATOR_JOURNEY_WAN_DEFAULT_DOWN_MBPS = 12;
@@ -129,6 +136,10 @@ export interface SustainedWanHlsObservation {
   segmentNoStoreObserved: boolean;
   maxObservedPlaylistDepth: number;
   pageErrorCount: number;
+  /** Optional cold-start latency (ms) from lane video wait start until ready & preparing hidden. */
+  startupMs?: number;
+  /** Optional count of HTTP 404 responses on `master.m3u8` during startup and playback. */
+  master404Count?: number;
 }
 
 export interface OracleAssessment {
@@ -137,8 +148,30 @@ export interface OracleAssessment {
   summary: string;
 }
 
-export function assessSustainedWanHlsPlayback(obs: SustainedWanHlsObservation): OracleAssessment {
+export function assessSustainedWanHlsPlayback(
+  obs: SustainedWanHlsObservation,
+  options?: {
+    maxStartupMs?: number;
+    maxMaster404Retries?: number;
+  },
+): OracleAssessment {
+  const maxStartupMs = options?.maxStartupMs ?? WAN_VIDEO_MAX_STARTUP_MS;
+  const maxMaster404Retries = options?.maxMaster404Retries ?? MAX_MASTER_PLAYLIST_404_RETRIES;
   const failures: string[] = [];
+  if (obs.startupMs !== undefined) {
+    if (!Number.isFinite(obs.startupMs) || obs.startupMs < 0) {
+      failures.push(`startupMs=${obs.startupMs} invalid`);
+    } else if (obs.startupMs > maxStartupMs) {
+      failures.push(`startupMs=${obs.startupMs} > ${maxStartupMs}`);
+    }
+  }
+  if (obs.master404Count !== undefined) {
+    if (!Number.isFinite(obs.master404Count) || obs.master404Count < 0) {
+      failures.push(`master404Count=${obs.master404Count} invalid`);
+    } else if (obs.master404Count > maxMaster404Retries) {
+      failures.push(`master404Count=${obs.master404Count} > ${maxMaster404Retries}`);
+    }
+  }
   if (obs.auditDurationMs < OPERATOR_JOURNEY_HLS_MIN_AUDIT_MS) {
     failures.push(`auditDurationMs=${obs.auditDurationMs} < ${OPERATOR_JOURNEY_HLS_MIN_AUDIT_MS}`);
   }
@@ -175,13 +208,28 @@ export function assessSustainedWanHlsPlayback(obs: SustainedWanHlsObservation): 
   if (obs.pageErrorCount > 0) {
     failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
   }
+  const summaryParts: string[] = [];
+  if (obs.startupMs !== undefined) {
+    summaryParts.push(`startupMs=${Number.isFinite(obs.startupMs) ? Math.round(obs.startupMs) : obs.startupMs}`);
+  }
+  if (obs.master404Count !== undefined) {
+    summaryParts.push(`master404=${obs.master404Count}`);
+  }
+  summaryParts.push(
+    `duration=${Math.round(obs.auditDurationMs / 1000)}s`,
+    `advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s`,
+    `tsReq=${obs.tsRequestsObserved}`,
+    `tsErr=${obs.tsHttpErrorCount}`,
+    `skips=${obs.skippedSegmentGaps}`,
+    `depth=${obs.maxObservedPlaylistDepth}`,
+    `rebufferFlashes=${obs.postStartPreparingOverlayCount}`,
+    `errOverlays=${obs.postStartErrorOverlayCount}`,
+    `noStore=${obs.manifestNoStoreObserved && obs.segmentNoStoreObserved}`,
+  );
   return {
     passed: failures.length === 0,
     failures,
-    summary: `duration=${Math.round(obs.auditDurationMs / 1000)}s; advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; ` +
-      `tsReq=${obs.tsRequestsObserved}; tsErr=${obs.tsHttpErrorCount}; skips=${obs.skippedSegmentGaps}; ` +
-      `depth=${obs.maxObservedPlaylistDepth}; rebufferFlashes=${obs.postStartPreparingOverlayCount}; ` +
-      `errOverlays=${obs.postStartErrorOverlayCount}; noStore=${obs.manifestNoStoreObserved && obs.segmentNoStoreObserved}`,
+    summary: summaryParts.join("; "),
   };
 }
 
@@ -200,10 +248,29 @@ export interface CellularAbrObservation {
   postStartPreparingOverlayCount: number;
   postStartErrorOverlayCount: number;
   pageErrorCount: number;
+  /** Optional count of HTTP 404 responses on `master.m3u8` during the cellular ABR window. */
+  master404Count?: number;
+  /** Optional count of HTTP >= 400 responses on `low.m3u8` during the cellular ABR window. */
+  lowPlaylistHttpErrorCount?: number;
+  /** Optional count of HTTP >= 400 responses on `low*.ts` during the cellular ABR window. */
+  lowSegmentHttpErrorCount?: number;
 }
 
-export function assessCellularAbrDowngrade(obs: CellularAbrObservation): OracleAssessment {
+export function assessCellularAbrDowngrade(
+  obs: CellularAbrObservation,
+  options?: {
+    maxMaster404Retries?: number;
+  },
+): OracleAssessment {
+  const maxMaster404Retries = options?.maxMaster404Retries ?? MAX_MASTER_PLAYLIST_404_RETRIES;
   const failures: string[] = [];
+  if (obs.master404Count !== undefined) {
+    if (!Number.isFinite(obs.master404Count) || obs.master404Count < 0) {
+      failures.push(`master404Count=${obs.master404Count} invalid`);
+    } else if (obs.master404Count > maxMaster404Retries) {
+      failures.push(`master404Count=${obs.master404Count} > ${maxMaster404Retries}`);
+    }
+  }
   if (obs.postStartPreparingOverlayCount > 0) {
     failures.push(`postStartPreparingOverlayCount=${obs.postStartPreparingOverlayCount} > 0`);
   }
@@ -213,11 +280,12 @@ export function assessCellularAbrDowngrade(obs: CellularAbrObservation): OracleA
   if (obs.pageErrorCount > 0) {
     failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
   }
+  const master404Suffix = obs.master404Count !== undefined ? `; master404=${obs.master404Count}` : "";
   if (!obs.dualStreamAvailable) {
     return {
       passed: failures.length === 0,
       failures,
-      summary: `mode=single-stream; advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; ` +
+      summary: `mode=single-stream${master404Suffix}; advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; ` +
         `preparingFlashes=${obs.postStartPreparingOverlayCount}; errOverlays=${obs.postStartErrorOverlayCount}`,
     };
   }
@@ -230,11 +298,25 @@ export function assessCellularAbrDowngrade(obs: CellularAbrObservation): OracleA
   if (obs.lowPlaylistObserved && !obs.lowPlaylistNoStoreObserved) {
     failures.push("missing Cache-Control: no-store on low.m3u8");
   }
+  if (obs.lowPlaylistHttpErrorCount !== undefined) {
+    if (!Number.isFinite(obs.lowPlaylistHttpErrorCount) || obs.lowPlaylistHttpErrorCount < 0) {
+      failures.push(`lowPlaylistHttpErrorCount=${obs.lowPlaylistHttpErrorCount} invalid`);
+    } else if (obs.lowPlaylistHttpErrorCount > 0) {
+      failures.push(`lowPlaylistHttpErrorCount=${obs.lowPlaylistHttpErrorCount} > 0`);
+    }
+  }
   if (obs.lowSegmentsObserved < 2) {
     failures.push(`lowSegmentsObserved=${obs.lowSegmentsObserved} < 2`);
   }
   if (obs.lowSegmentsObserved > 0 && !obs.lowSegmentNoStoreObserved) {
     failures.push("missing Cache-Control: no-store on low*.ts");
+  }
+  if (obs.lowSegmentHttpErrorCount !== undefined) {
+    if (!Number.isFinite(obs.lowSegmentHttpErrorCount) || obs.lowSegmentHttpErrorCount < 0) {
+      failures.push(`lowSegmentHttpErrorCount=${obs.lowSegmentHttpErrorCount} invalid`);
+    } else if (obs.lowSegmentHttpErrorCount > 0) {
+      failures.push(`lowSegmentHttpErrorCount=${obs.lowSegmentHttpErrorCount} > 0`);
+    }
   }
   if (!obs.qualitySelectorVisible) {
     failures.push("live-video-quality-select not visible for dual-stream camera");
@@ -251,13 +333,16 @@ export function assessCellularAbrDowngrade(obs: CellularAbrObservation): OracleA
   if (!Number.isFinite(obs.netPlaybackAdvanceSec) || obs.netPlaybackAdvanceSec < CELLULAR_ABR_MIN_ADVANCE_SEC) {
     failures.push(`netPlaybackAdvanceSec=${obs.netPlaybackAdvanceSec.toFixed(1)} < ${CELLULAR_ABR_MIN_ADVANCE_SEC}`);
   }
+  const lowErrSuffix = (obs.lowPlaylistHttpErrorCount !== undefined || obs.lowSegmentHttpErrorCount !== undefined)
+    ? `; lowM3u8Err=${obs.lowPlaylistHttpErrorCount ?? 0}; lowTsErr=${obs.lowSegmentHttpErrorCount ?? 0}`
+    : "";
   return {
     passed: failures.length === 0,
     failures,
-    summary: `mode=dual-stream-abr; master=${obs.masterManifestObserved}; lowM3u8=${obs.lowPlaylistObserved}; ` +
-      `lowTs=${obs.lowSegmentsObserved}; qualityOpts=${obs.qualityOptionCount}; ` +
-      `advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; preparingFlashes=${obs.postStartPreparingOverlayCount}; ` +
-      `errOverlays=${obs.postStartErrorOverlayCount}`,
+    summary: `mode=dual-stream-abr${master404Suffix}; master=${obs.masterManifestObserved}; ` +
+      `lowM3u8=${obs.lowPlaylistObserved}; lowTs=${obs.lowSegmentsObserved}${lowErrSuffix}; ` +
+      `qualityOpts=${obs.qualityOptionCount}; advance=${obs.netPlaybackAdvanceSec.toFixed(1)}s; ` +
+      `preparingFlashes=${obs.postStartPreparingOverlayCount}; errOverlays=${obs.postStartErrorOverlayCount}`,
   };
 }
 
