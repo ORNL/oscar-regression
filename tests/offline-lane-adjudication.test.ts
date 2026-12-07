@@ -13,6 +13,7 @@ import {
   CONSYS_BURST_COMMAND_COUNT,
   CONSYS_READ_ISOLATION_MAX_MS,
   discoverLaneControlStreamsAndOccupancy,
+  extractDirectSubsystems,
   extractLaneSystemHierarchy,
   extractLatestLaneOccupancyObsId,
   isSafeSingleLaneConfirmDialog,
@@ -865,4 +866,49 @@ test("rpm-and-adjudication.ts wires v4.3.0 offline-lane adjudication behind isV4
   assert.match(src, /if \(isV430Release\(this\.config\.storageExpectedRelease\)\)/);
   assert.match(src, /verifyOfflineLaneAdjudicationAndConSysPoolIsolation\.call\(/);
   assert.match(src, /runOfflineLaneAdjudicationAndPoolIsolation\(/);
+});
+
+test("extractDirectSubsystems & extractLaneSystemHierarchy discover real ConSys urn:osh:sensor:* subsystems without parentSystem@id", () => {
+  const realSystemsPayload = {
+    items: [
+      {id: "0g10", properties: {uid: "urn:osh:system:lane:lane-50", name: "Lane50"}},
+      {id: "0g1g", properties: {uid: "urn:osh:sensor:rapiscan:lane-50", name: "Lane50 - RPM"}, links: []},
+      {id: "0g20", properties: {uid: "urn:osh:sensor:ffmpeg:lane:lane-50:0", name: "Lane50 - Camera 0"}, links: []},
+      {id: "0g99", properties: {uid: "urn:osh:sensor:rapiscan:lane-05", name: "Lane05 - RPM"}, links: []},
+      {id: "0g9a", properties: {uid: "urn:osh:sensor:ffmpeg:lane:lane-05:0", name: "Lane05 - Camera 0"}, links: []},
+    ],
+  };
+
+  const hierarchy = extractLaneSystemHierarchy(realSystemsPayload, "Lane50");
+  assert.ok(hierarchy);
+  assert.equal(hierarchy.laneSystem.id, "0g10");
+  assert.deepEqual(
+    hierarchy.subsystems.map((s) => s.id).sort(),
+    ["0g1g", "0g20"],
+  );
+
+  // Direct /systems/0g10/subsystems endpoint omits parentSystem@id and may repeat camera entries
+  const directSubs = extractDirectSubsystems(
+    {
+      items: [
+        {id: "0g20", properties: {uid: "urn:osh:sensor:ffmpeg:lane:lane-50:0", name: "Lane50 - Camera 0"}, links: []},
+        {id: "0g1g", properties: {uid: "urn:osh:sensor:rapiscan:lane-50", name: "Lane50 - RPM"}, links: []},
+        {id: "0g20", properties: {uid: "urn:osh:sensor:ffmpeg:lane:lane-50:0", name: "Lane50 - Camera 0"}, links: []},
+      ],
+    },
+    hierarchy.laneSystem,
+  );
+  assert.deepEqual(directSubs.map((s) => s.id), ["0g20", "0g1g"]);
+
+  const streams = parseControlStreamItems({
+    items: [
+      {id: "0g2g", inputName: "ffmpegFileControl", "system@id": "0g20"},
+      {id: "0g30", inputName: "ffmpegHlsControl", "system@id": "0g20"},
+      {id: "0g20", inputName: "manualTamper", "system@id": "0g1g"},
+    ],
+  });
+  const probe = selectSafeNonAdjudicationProbe(streams, hierarchy.laneSystem, directSubs);
+  assert.ok(probe);
+  assert.equal(probe.controlStreamId, "0g30");
+  assert.equal(probe.inputName, "ffmpegHlsControl");
 });
