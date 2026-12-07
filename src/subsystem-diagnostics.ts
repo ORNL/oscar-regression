@@ -4061,3 +4061,258 @@ export function assessGlobalActiveAlarmBanner(
     ].join("; "),
   };
 }
+
+// =============================================================================
+// v4.3.1 Regression Oracles (#223, #224, #225)
+// =============================================================================
+
+export const BACKEND_STRIPPED_INTERNAL_METRIC_KEYS: readonly string[] = [
+  "affectedChannels",
+  "brownouts",
+  "channelDetail",
+  "detail",
+  "diskBurnRate",
+  "nicDegraded",
+  "outageBursts",
+  "shiftDetail",
+  "smartWear",
+  "tlsExpiry",
+  "uffSmbIssue",
+];
+
+export interface DiagnosticsLabelAndMetricIntegrityResult {
+  valid: boolean;
+  indicatorsChecked: number;
+  fleetRowsChecked: number;
+  mobileUnitsChecked: number;
+  violations: string[];
+  summary: string;
+}
+
+/**
+ * Validate v4.3.1+ backend label resolution, stripped-key hygiene, and rate-metric
+ * integrity across `GET /sensorhub/oscar/diagnostics/subsystems` (#224, #225).
+ */
+export function validateDiagnosticsLabelAndMetricIntegrity(
+  payload: unknown,
+): DiagnosticsLabelAndMetricIntegrityResult {
+  if (!isRecord(payload)) {
+    return {
+      valid: false,
+      indicatorsChecked: 0,
+      fleetRowsChecked: 0,
+      mobileUnitsChecked: 0,
+      violations: ["subsystems payload is not an object"],
+      summary: "valid=false; violations=subsystems payload is not an object",
+    };
+  }
+
+  const strippedSet = new Set(BACKEND_STRIPPED_INTERNAL_METRIC_KEYS);
+  const violations: string[] = [];
+  let indicatorsChecked = 0;
+  let fleetRowsChecked = 0;
+  let mobileUnitsChecked = 0;
+
+  if (Array.isArray(payload.indicators)) {
+    for (let i = 0; i < payload.indicators.length; i++) {
+      const ind = payload.indicators[i];
+      if (!isRecord(ind)) continue;
+      indicatorsChecked++;
+      const dtc = typeof ind.dtcCode === "string" ? ind.dtcCode.trim() : "";
+      const targetLabel = typeof ind.targetLabel === "string" ? ind.targetLabel.trim() : "";
+      if (/^urn:/i.test(targetLabel)) {
+        violations.push(`indicators[${i}] (${dtc}) leaked raw URN targetLabel=${targetLabel}`);
+      }
+      if (isRecord(ind.metrics)) {
+        for (const key of Object.keys(ind.metrics)) {
+          if (strippedSet.has(key)) {
+            violations.push(`indicators[${i}] (${dtc}) leaked stripped internal metric key "${key}"`);
+          }
+        }
+      }
+      if (dtc === "DIAG-HOST-STORAGE-THERMAL" && ind.state === "ACTIVE") {
+        const rate = typeof ind.currentRateMetric === "number" ? ind.currentRateMetric : NaN;
+        if (!Number.isFinite(rate) || rate <= 0) {
+          violations.push(`indicators[${i}] (DIAG-HOST-STORAGE-THERMAL) active indicator has non-positive currentRateMetric=${String(ind.currentRateMetric)}`);
+        }
+      }
+    }
+  }
+
+  const fleetMatrix = isRecord(payload.fleetMatrix) ? payload.fleetMatrix : null;
+  if (fleetMatrix && Array.isArray(fleetMatrix.rows)) {
+    for (let i = 0; i < fleetMatrix.rows.length; i++) {
+      const row = fleetMatrix.rows[i];
+      if (!isRecord(row)) continue;
+      fleetRowsChecked++;
+      const label = typeof row.label === "string" ? row.label.trim() : "";
+      if (/^urn:/i.test(label)) {
+        violations.push(`fleetMatrix.rows[${i}] leaked raw URN label=${label}`);
+      }
+    }
+  }
+
+  if (Array.isArray(payload.mobileUnits)) {
+    for (let i = 0; i < payload.mobileUnits.length; i++) {
+      const unit = payload.mobileUnits[i];
+      if (!isRecord(unit)) continue;
+      mobileUnitsChecked++;
+      const label = typeof unit.label === "string" ? unit.label.trim() : "";
+      if (/^urn:/i.test(label)) {
+        violations.push(`mobileUnits[${i}] leaked raw URN label=${label}`);
+      }
+    }
+  }
+
+  const valid = violations.length === 0;
+  const shown = violations.slice(0, 6);
+  return {
+    valid,
+    indicatorsChecked,
+    fleetRowsChecked,
+    mobileUnitsChecked,
+    violations,
+    summary: [
+      `valid=${valid}`,
+      `indicators=${indicatorsChecked}`,
+      `fleetRows=${fleetRowsChecked}`,
+      `mobileUnits=${mobileUnitsChecked}`,
+      ...(shown.length > 0 ? [`violations(${violations.length})=${shown.join(" | ")}`] : []),
+    ].join("; "),
+  };
+}
+
+export interface RenderedDiagnosticsTelemetryFidelityResult {
+  passed: boolean;
+  cardsChecked: number;
+  violations: string[];
+  summary: string;
+}
+
+/**
+ * Cross-check rendered `/health?tab=issues` English cards against backend `metrics`
+ * to prevent #224 regressions (e.g., false SMART NVMe 0.0% warnings when `nvmeIssue === false`
+ * or nonsensical `"host NIC link 1000 Mbps with 0 errors in 24h"` without drops/flaps).
+ */
+export function assessRenderedDiagnosticsTelemetryFidelity(
+  payload: unknown,
+  cards: readonly DiagnosticsCardUiSample[],
+): RenderedDiagnosticsTelemetryFidelityResult {
+  const violations: string[] = [];
+  const indicatorsById = new Map<string, Record<string, unknown>>();
+  if (isRecord(payload) && Array.isArray(payload.indicators)) {
+    for (const ind of payload.indicators) {
+      if (isRecord(ind) && typeof ind.indicatorId === "string" && ind.indicatorId.trim().length > 0) {
+        indicatorsById.set(ind.indicatorId.trim(), ind);
+      }
+    }
+  }
+
+  for (const card of cards) {
+    const id = card.testId.startsWith("dtc-card-") ? card.testId.slice("dtc-card-".length) : "";
+    const ind = id ? indicatorsById.get(id) : undefined;
+    const text = `${card.headlineText}\n${card.visibleText}`;
+    if (!ind || !isRecord(ind.metrics)) continue;
+    const dtc = typeof ind.dtcCode === "string" ? ind.dtcCode : "";
+    const metrics = ind.metrics;
+
+    if (dtc === "DIAG-HOST-STORAGE-THERMAL" && metrics.nvmeIssue === false) {
+      if (/SMART health warning|NVMe wear\s+0\.0%/i.test(text)) {
+        violations.push(`${card.testId}: rendered false SMART/NVMe wear warning while metrics.nvmeIssue=false`);
+      }
+    }
+    if (dtc === "DIAG-NET-CORRELATED-DROP" && metrics.nicIssue === true && metrics.nicErrors24h === 0) {
+      if (/host NIC link \d+ Mbps with 0 errors in 24h/i.test(text)) {
+        violations.push(`${card.testId}: rendered misleading "with 0 errors in 24h" copy without actual NIC drop/flap/downgrade reason`);
+      }
+    }
+  }
+
+  const passed = violations.length === 0;
+  return {
+    passed,
+    cardsChecked: cards.length,
+    violations,
+    summary: [
+      `passed=${passed}`,
+      `cardsChecked=${cards.length}`,
+      ...(violations.length > 0 ? [`violations=${violations.join(" | ")}`] : []),
+    ].join("; "),
+  };
+}
+
+export interface MobileLanguageSelectorViewportCheck {
+  viewportWidth: number;
+  selectorVisible: boolean;
+  selectorRect: {left: number; right: number; width: number; height: number} | null;
+  appBarScrollWidth: number;
+  appBarClientWidth: number;
+  menuOptionCount: number;
+  rtlDirAfterArabic: string;
+  rtlAppBarScrollWidth: number;
+  rtlAppBarClientWidth: number;
+  ltrDirAfterRestore: string;
+}
+
+export interface MobileLanguageSelectorAssessment {
+  passed: boolean;
+  failures: string[];
+  summary: string;
+}
+
+/**
+ * Enforce handheld Android / narrow mobile viewport language selector visibility,
+ * touch-target size (>= 44x44 CSS px), zero AppBar horizontal overflow, and LTR/RTL switching (#223).
+ */
+export function assessMobileLanguageSelectorObservation(
+  obs: MobileLanguageSelectorViewportCheck,
+): MobileLanguageSelectorAssessment {
+  const failures: string[] = [];
+  if (!obs.selectorVisible || !obs.selectorRect) {
+    failures.push(`navbar-language-selector not visible at ${obs.viewportWidth}px viewport`);
+  } else {
+    if (obs.selectorRect.left < -1 || obs.selectorRect.right > obs.viewportWidth + 1) {
+      failures.push(
+        `navbar-language-selector clipped outside [0, ${obs.viewportWidth}] (left=${obs.selectorRect.left.toFixed(1)}, right=${obs.selectorRect.right.toFixed(1)})`,
+      );
+    }
+    if (obs.selectorRect.width < 43.5 || obs.selectorRect.height < 43.5) {
+      failures.push(
+        `navbar-language-selector touch target below 44x44px (${obs.selectorRect.width.toFixed(1)}x${obs.selectorRect.height.toFixed(1)}px)`,
+      );
+    }
+  }
+  if (obs.appBarScrollWidth > obs.appBarClientWidth + 1) {
+    failures.push(`AppBar overflowed horizontally in LTR (${obs.appBarScrollWidth} > ${obs.appBarClientWidth})`);
+  }
+  if (obs.menuOptionCount < 11) {
+    failures.push(`mobile language menu listed only ${obs.menuOptionCount} locale options (expected >= 11)`);
+  }
+  if (obs.rtlDirAfterArabic !== "rtl") {
+    failures.push(`selecting Arabic on mobile did not set dir="rtl" (got "${obs.rtlDirAfterArabic}")`);
+  }
+  if (obs.rtlAppBarScrollWidth > obs.rtlAppBarClientWidth + 1) {
+    failures.push(`AppBar overflowed horizontally in RTL (${obs.rtlAppBarScrollWidth} > ${obs.rtlAppBarClientWidth})`);
+  }
+  if (obs.ltrDirAfterRestore !== "ltr") {
+    failures.push(`restoring English on mobile did not set dir="ltr" (got "${obs.ltrDirAfterRestore}")`);
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: [
+      `vp=${obs.viewportWidth}px`,
+      `visible=${obs.selectorVisible}`,
+      obs.selectorRect
+        ? `rect=${Math.round(obs.selectorRect.width)}x${Math.round(obs.selectorRect.height)}@[${Math.round(obs.selectorRect.left)}..${Math.round(obs.selectorRect.right)}]`
+        : "rect=none",
+      `appBarLtr=${obs.appBarScrollWidth}/${obs.appBarClientWidth}`,
+      `options=${obs.menuOptionCount}`,
+      `arDir=${obs.rtlDirAfterArabic}`,
+      `appBarRtl=${obs.rtlAppBarScrollWidth}/${obs.rtlAppBarClientWidth}`,
+      `restoredDir=${obs.ltrDirAfterRestore}`,
+      ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
+    ].join("; "),
+  };
+}
