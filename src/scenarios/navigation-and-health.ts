@@ -57,6 +57,7 @@ import {
   assessEventLogOnDemandUpSet,
   assessLaneViewStatusTableFaults,
   assessLiveVideoStartupAndAdvance,
+  assessMapPopupLaneNavigation,
   assessMultiCameraFeedCycle,
   assessViewerCachePolicy,
   canonicalAlarmTransferDocumentJson,
@@ -1779,6 +1780,59 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
         return {
           passed: Boolean(box && box.width > 100 && box.height > 100),
           observed: box ? `${Math.round(box.width)}x${Math.round(box.height)}` : "no rendered map box",
+        };
+      } finally {
+        onMapSubRoute = false;
+      }
+    });
+
+    await this.check({
+      scenario: "map-national-servers",
+      category: "map",
+      action: "navigate to lane view from map marker popup",
+      target: "/map -> /lane-view",
+      expected: "View Lane link inside an open lane map popup survives live status ticks and navigates to /lane-view/?name=<lane>",
+    }, async () => {
+      onMapSubRoute = true;
+      try {
+        await this.goto(page, "/map");
+        const markers = page.locator("#mapcontainer .leaflet-marker-icon");
+        await markers.first().waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        const markerCount = await markers.count();
+        const popupButton = page.locator("#mapcontainer .leaflet-popup a.popup-button[data-lane-name]").first();
+        let opened = false;
+        for (let idx = 0; idx < Math.min(markerCount, 6); idx++) {
+          await markers.nth(idx).click({force: true});
+          if (await popupButton.isVisible().catch(() => false)) {
+            opened = true;
+            break;
+          }
+          try {
+            await popupButton.waitFor({state: "visible", timeout: 1_500});
+            opened = true;
+            break;
+          } catch {
+            // Marker may be a mobile alarm pin or overlapped; try next lane marker.
+          }
+        }
+        if (!opened) {
+          throw new Error(`No lane popup with a.popup-button[data-lane-name] opened across ${markerCount} map markers`);
+        }
+        // Hold the popup open across live multi-lane status updates so any regression that
+        // wipes imperative popup click handlers on marker.setPopupContent() fails here.
+        await page.waitForTimeout(2_500);
+        await popupButton.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        const clickedHref = await popupButton.getAttribute("href");
+        const clickedLaneName = await popupButton.getAttribute("data-lane-name");
+        await Promise.all([
+          page.waitForURL(/\/lane-view\/?(?:\?|$)/, {timeout: this.config.uiTimeoutMs}),
+          popupButton.click(),
+        ]);
+        const finalUrl = page.url();
+        const passed = assessMapPopupLaneNavigation({clickedHref, clickedLaneName, finalUrl});
+        return {
+          passed,
+          observed: `markers=${markerCount}; lane=${clickedLaneName ?? "missing"}; href=${clickedHref ?? "missing"}; finalUrl=${finalUrl}`,
         };
       } finally {
         onMapSubRoute = false;

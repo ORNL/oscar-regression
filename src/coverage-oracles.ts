@@ -542,3 +542,67 @@ export function assessEventLogBackwardPaginationAndScaling(
     noUiErrors,
   };
 }
+
+export const LIVE_HLS_MIN_PLAYLIST_SEGMENTS = 3;
+
+export function parseLiveHlsManifestSegments(manifestBody: string): string[] {
+  const lines = manifestBody.split(/\r?\n/).map((line) => line.trim());
+  const segments: string[] = [];
+  let expectSegmentUri = false;
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.startsWith("#EXTINF:")) {
+      expectSegmentUri = true;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    if (expectSegmentUri) {
+      segments.push(line);
+      expectSegmentUri = false;
+    }
+  }
+  return segments;
+}
+
+export interface LiveHlsWanResilienceObservation {
+  manifestStatus: number;
+  manifestCacheControl: string;
+  segmentUris: readonly string[];
+  segmentStatus: number;
+  segmentCacheControl: string;
+  minPlaylistDepth?: number;
+}
+
+export function assessLiveHlsWanResilience(obs: LiveHlsWanResilienceObservation): boolean {
+  const minDepth = obs.minPlaylistDepth ?? LIVE_HLS_MIN_PLAYLIST_SEGMENTS;
+  return obs.manifestStatus === 200 &&
+    /no-store/i.test(obs.manifestCacheControl) &&
+    obs.segmentUris.length >= minDepth &&
+    obs.segmentStatus === 200 &&
+    /no-store/i.test(obs.segmentCacheControl);
+}
+
+export interface MapPopupLaneNavigationObservation {
+  clickedHref: string | null;
+  clickedLaneName: string | null;
+  finalUrl: string;
+}
+
+export function assessMapPopupLaneNavigation(obs: MapPopupLaneNavigationObservation): boolean {
+  if (!obs.clickedHref || !obs.clickedHref.startsWith("/") || obs.clickedHref.startsWith("//")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(obs.finalUrl);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    if (!normalizedPath.endsWith("/lane-view")) {
+      return false;
+    }
+    if (obs.clickedLaneName && obs.clickedLaneName.trim().length > 0) {
+      return parsed.searchParams.get("name") === obs.clickedLaneName.trim();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
