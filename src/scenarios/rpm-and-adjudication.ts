@@ -148,6 +148,11 @@ import {
   extractBulkProvenanceSnapshot,
 } from "../hardening-oracles.js";
 import {isV420Release} from "../v420-analytics-and-admin.js";
+import {isV430Release} from "../academy-oracles.js";
+import {
+  resolveDisposableLaneObsId,
+  runOfflineLaneAdjudicationAndPoolIsolation,
+} from "../offline-lane-adjudication.js";
 import {
   archiveScratchRestartIsSafe,
   archiveScratchIsSafe,
@@ -2513,6 +2518,14 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     if (isV420Release(this.config.storageExpectedRelease)) {
       await verifyLiveBulkProvenanceAndNeutronGuardrail.call(this, page, readObservationAdjudicatedIds);
     }
+    if (isV430Release(this.config.storageExpectedRelease)) {
+      await verifyOfflineLaneAdjudicationAndConSysPoolIsolation.call(
+        this,
+        page,
+        readObservationAdjudicatedIds,
+        alarmArtifacts?.observationId,
+      );
+    }
   } finally { await page.close(); }
 }
 
@@ -3155,6 +3168,80 @@ async function verifyLiveBulkProvenanceAndNeutronGuardrail(
         (assessment.failures.length > 0 ? `; failures=${assessment.failures.join(" | ")}` : ""),
       evidence,
     };
+  });
+}
+
+async function verifyOfflineLaneAdjudicationAndConSysPoolIsolation(
+  this: ScenarioRunnerHost,
+  page: Page,
+  readObservationAdjudicatedIds: (obsId: string) => Promise<{count: number; ids: string[]}>,
+  initialAlarmObsId?: string,
+): Promise<void> {
+  await runOfflineLaneAdjudicationAndPoolIsolation({
+    laneLabel: this.config.testLaneLabel,
+    runId: this.reporter.runId,
+    uiTimeoutMs: this.config.uiTimeoutMs,
+    eventTimeoutMs: this.config.eventTimeoutMs,
+    request: page.context().request,
+    viewerUrl: (path) => this.viewerUrl(path),
+    ...(this.config.laneConfigOracle?.lanes ? {laneConfigLanes: this.config.laneConfigOracle.lanes} : {}),
+    initialDisposableObsIds: [initialAlarmObsId],
+    getAdditionalDisposableObsIds: () => [...this.generatedAlarmMedia.keys()],
+    resolvedAlarmEventIds: this.resolvedAlarmEventIds,
+    openAdminPage: () => this.browser.oscarPage(),
+    navigateAdminPage: async (adminPage) => {
+      await this.goto(adminPage as Page, "/sensorhub/admin?restartApplication");
+    },
+    getPreStopClientCount: async () =>
+      Math.max(1, (await this.emulator.statusOrNull(this.config.testRpmId))?.connected_clients ?? 1),
+    triggerDisposableNeutronAlarm: async (label, laneOccupancyStreamIds) => {
+      const trigger = await this.triggerAlarm("neutron", "adjudication");
+      if (trigger === undefined) {
+        throw new Error(`${label} trigger returned no occupancy identity`);
+      }
+      let obsId = await resolveDisposableLaneObsId({
+        request: page.context().request,
+        viewerUrl: (path) => this.viewerUrl(path),
+        laneOccupancyStreamIds,
+        expectedOccupancyCount: trigger.occupancyCount,
+        initiatedAtEpochMs: trigger.initiatedAtEpochMs,
+        excludeObsIds: this.resolvedAlarmEventIds,
+        timeoutMs: Math.min(this.config.eventTimeoutMs, 25_000),
+      });
+      if (obsId) {
+        this.resolvedAlarmEventIds.add(obsId);
+      } else {
+        const row = await this.findAlarmRow(page, /Neutron/i, trigger);
+        obsId = await this.resolveAlarmEventUuid(page, row, "neutron", trigger.occupancyCount, "adjudication") ?? null;
+      }
+      if (!obsId) {
+        throw new Error(`${label} trigger (${trigger.occupancyCount}) failed UUID resolution`);
+      }
+      await this.captureAlarmMedia(page, obsId, "neutron", trigger.occupancyCount, "adjudication");
+      return {occupancyCount: trigger.occupancyCount, obsId};
+    },
+    readObservationAdjudicatedIds,
+    waitForLaneOnlineAfterRestart: async (preStopClients) => {
+      const reconnected = await this.emulator.waitForConnected(this.config.testRpmId, 60_000, 1);
+      if (preStopClients > 1 && reconnected.connected_clients < preStopClients) {
+        await this.emulator.waitForConnected(this.config.testRpmId, 20_000, preStopClients).catch(() => undefined);
+      }
+      const healthText = await this.waitHealthRpmConnection(page, "online", 60_000);
+      await poll(
+        () => this.healthRow(page).innerText().catch(() => ""),
+        (text) => healthRowHasRpmConnectionState(text, "online") && !/\bOffline\b/i.test(text),
+        {timeoutMs: 20_000, intervalMs: 500, description: `${this.config.testLaneLabel} RPM + camera online after restart`},
+      ).catch(() => undefined);
+      return healthRowHasRpmConnectionState(healthText, "online");
+    },
+    check: (meta, fn) => this.check(meta, fn),
+    skip: (meta, reason) => this.skip(meta, reason),
+    recordFailureOutcome: (meta, observed) => {
+      this.reporter.outcome(
+        meta.scenario, meta.category, meta.action, meta.target, meta.expected, observed, "incorrect", 0,
+      );
+    },
+    reportError: (scenario, source, error) => this.reporter.error(scenario, source, error),
   });
 }
 
