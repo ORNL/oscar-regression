@@ -1123,6 +1123,8 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
         ).then(() => true, () => false);
 
       page.on("request", recordRequest);
+      // Clear any leftover requests (e.g. Dashboard map tiles) emitted while a prior scenario sat on '/'.
+      airGapObservedUrls.length = 0;
       try {
         // Tab 1 (default): Live Lanes (`?tab=live`)
         await this.goto(page, "/health");
@@ -3045,11 +3047,17 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
                 "test -n \"$pg_cid\"",
                 "docker exec \"$pg_cid\" sh -ceu 'psql -U \"${POSTGRES_USER:-oscar}\" -d \"${POSTGRES_DB:-oscar}\" -t -A -F \"|\" -c \"SELECT store_key, id_scope, id FROM oscar_archive_generation WHERE state IN ('\"'\"'SEALED'\"'\"','\"'\"'ACTIVE'\"'\"') ORDER BY (state='\"'\"'SEALED'\"'\"') DESC, id LIMIT 1;\"'",
               ].join("; ");
-              const {stdout} = await execFileAsync(
-                "ssh",
-                [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${discoverCmd.replaceAll("'", "'\"'\"'")}'`],
-                {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
-              );
+              const {stdout} = isLocalSshTarget(this.config.oscarSshTarget)
+                ? await execFileAsync(
+                  "sudo",
+                  ["-n", "bash", "-ceu", discoverCmd],
+                  {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+                )
+                : await execFileAsync(
+                  "ssh",
+                  [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${discoverCmd.replaceAll("'", "'\"'\"'")}'`],
+                  {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+                );
               const line = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
               const parts = line.split("|");
               if (parts.length === 3) {
@@ -3130,11 +3138,17 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
             "mounts=$(docker inspect --format '{{range .Mounts}}{{.Source}}->{{.Destination}};{{end}}' \"$oscar_cid\")",
             "printf 'IN_CONTAINER=%s\\nMOUNTS=%s\\n' \"$in_container\" \"$mounts\"",
           ].join("; ");
-          const {stdout} = await execFileAsync(
-            "ssh",
-            [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${sockScript.replaceAll("'", "'\"'\"'")}'`],
-            {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
-          );
+          const {stdout} = isLocalSshTarget(this.config.oscarSshTarget)
+            ? await execFileAsync(
+              "sudo",
+              ["-n", "bash", "-ceu", sockScript],
+              {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+            )
+            : await execFileAsync(
+              "ssh",
+              [...sshOptsForLinux(), this.config.oscarSshTarget!, `sudo -n bash -ceu '${sockScript.replaceAll("'", "'\"'\"'")}'`],
+              {timeout: 15_000, maxBuffer: 256 * 1024, encoding: "utf8"},
+            );
           const inContainerLine = stdout.split(/\r?\n/).find((l) => l.startsWith("IN_CONTAINER=")) ?? "";
           const mountsLine = stdout.split(/\r?\n/).find((l) => l.startsWith("MOUNTS=")) ?? "";
           dockerSockPresentInContainer = !inContainerLine.endsWith("=ABSENT");
