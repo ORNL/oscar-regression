@@ -291,7 +291,11 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       for (const vp of viewports) {
         await page.setViewportSize({width: vp.width, height: vp.height});
         if (vp.width <= 480) {
-          await page.getByTestId("navbar-language-selector").waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => undefined);
+          // Wait for MUI useMediaQuery to switch from the desktop FormControl <div> to the
+          // compact handheld <button data-testid="navbar-language-selector"> (>= 44x44 px).
+          await page.locator('button[data-testid="navbar-language-selector"]')
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+            .catch(() => undefined);
         } else {
           await page.waitForTimeout(400);
         }
@@ -305,7 +309,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           horizontalOverflowPx: overflow,
         };
         if (vp.width <= 480) {
-          const langTrigger = page.getByTestId("navbar-language-selector");
+          const langTrigger = page.locator('button[data-testid="navbar-language-selector"]');
           const visible = await langTrigger.isVisible().catch(() => false);
           sample.mobileLanguageSelectorVisible = visible;
           if (visible) {
