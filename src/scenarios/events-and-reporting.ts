@@ -69,9 +69,11 @@ import {
   EVENT_LOG_MAX_DUPLICATE_OFFSET_REQUESTS,
   EVENT_LOG_UPSET_EXPAND_MAX_MS,
   importedAlarmChartsRendered,
+  LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
   LIVE_VIDEO_MAX_STARTUP_MS,
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
+  MAX_MASTER_PLAYLIST_404_RETRIES,
   normalizeHlsStreamKey,
   operationalViewScopePair,
   parseLiveHlsManifestSegments,
@@ -242,9 +244,15 @@ import type {ScenarioRunnerHost} from "./index.js";
 export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
   const page = await this.browser.oscarPage();
   let observedM3u8Url = "";
+  let primaryMaster404Count = 0;
   const captureM3u8 = (response: Response) => {
-    if (response.status() === 200 && /\.m3u8(?:\?|$)/i.test(response.url())) {
-      observedM3u8Url = response.url();
+    const url = response.url();
+    const status = response.status();
+    if (status === 404 && /(?:^|\/)master\.m3u8(?:\?|$)/i.test(url)) {
+      primaryMaster404Count++;
+    }
+    if (status === 200 && /\.m3u8(?:\?|$)/i.test(url)) {
+      observedM3u8Url = url;
     }
   };
   page.on("response", captureM3u8);
@@ -257,6 +265,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
     if (await laneLabel.count() !== 1) {
       throw new Error(`Expected exactly one dashboard card for ${this.config.testLaneLabel}`);
     }
+    primaryMaster404Count = 0;
     await laneLabel.click();
     await page.waitForURL(/\/lane-view/);
     await this.check({
@@ -348,11 +357,15 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
     await this.check({
       scenario: "lane-video", category: "video", action: "play live camera video",
       target: this.config.testLaneLabel,
-      expected: `video reaches readyState >= 2 with non-zero dimensions within ${LIVE_VIDEO_MAX_STARTUP_MS / 1000} seconds and advances playback`,
+      expected: `video reaches readyState >= 2 with non-zero dimensions within ${LIVE_VIDEO_MAX_STARTUP_MS / 1000} seconds with <= ${MAX_MASTER_PLAYLIST_404_RETRIES} master.m3u8 404 retries and advances playback`,
     }, async () => {
       const video = page.locator("video").first();
       const waitStartedAt = Date.now();
-      await this.waitForLiveVideoReady(page, `${this.config.testLaneLabel} live camera video`, LIVE_VIDEO_MAX_STARTUP_MS);
+      await this.waitForLiveVideoReady(
+        page,
+        `${this.config.testLaneLabel} live camera video`,
+        Math.max(LIVE_VIDEO_MAX_STARTUP_MS, 15_000),
+      );
       const startupMs = Date.now() - waitStartedAt;
       const state = await video.evaluate((element: HTMLVideoElement) => ({
         readyState: element.readyState,
@@ -371,10 +384,11 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         paused: state.paused,
         advanced,
         startupMs,
+        master404Count: primaryMaster404Count,
       });
       return {
         passed,
-        observed: `startupMs=${startupMs}; readyState=${state.readyState}; ${state.width}x${state.height}; paused=${state.paused}; advanced=${advanced}`,
+        observed: `startupMs=${startupMs}; master404=${primaryMaster404Count}; readyState=${state.readyState}; ${state.width}x${state.height}; paused=${state.paused}; advanced=${advanced}`,
       };
     });
     await this.check({
@@ -578,7 +592,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
           await this.waitForLiveVideoReady(
             page,
             `${multiLane.name} Camera ${index} live video frames`,
-            LIVE_VIDEO_MAX_STARTUP_MS,
+            LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
           );
           const start = await video.evaluate((el: HTMLVideoElement) => ({
             readyState: el.readyState,
@@ -668,7 +682,11 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
           try {
             const video = page.locator("video").first();
             const startedAt = Date.now();
-            await this.waitForLiveVideoReady(page, `${laneName} live camera video`, LIVE_VIDEO_MAX_STARTUP_MS);
+            await this.waitForLiveVideoReady(
+              page,
+              `${laneName} live camera video`,
+              Math.max(LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS, 15_000),
+            );
             const startupMs = Date.now() - startedAt;
             const state = await video.evaluate((el: HTMLVideoElement) => ({
               readyState: el.readyState,
@@ -680,14 +698,17 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
             await page.waitForTimeout(1_500);
             const later = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
             const advanced = later > state.currentTime;
-            videoOk = assessLiveVideoStartupAndAdvance({
-              readyState: state.readyState,
-              width: state.width,
-              height: state.height,
-              paused: state.paused,
-              advanced,
-              startupMs,
-            });
+            videoOk = assessLiveVideoStartupAndAdvance(
+              {
+                readyState: state.readyState,
+                width: state.width,
+                height: state.height,
+                paused: state.paused,
+                advanced,
+                startupMs,
+              },
+              LIVE_VIDEO_COLD_SWITCH_MAX_STARTUP_MS,
+            );
             videoDesc = `${state.width}x${state.height}(rs=${state.readyState},adv=${advanced},${startupMs}ms)`;
           } catch (err) {
             videoDesc = `err(${describeError(err)})`;

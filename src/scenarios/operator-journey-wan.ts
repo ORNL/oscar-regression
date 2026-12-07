@@ -1,5 +1,10 @@
 import type {CDPSession, Response} from "playwright";
-import {parseLiveHlsManifestSegments, parseLiveHlsMasterVariants} from "../coverage-oracles.js";
+import {
+  MAX_MASTER_PLAYLIST_404_RETRIES,
+  parseLiveHlsManifestSegments,
+  parseLiveHlsMasterVariants,
+  WAN_VIDEO_MAX_STARTUP_MS,
+} from "../coverage-oracles.js";
 import {
   analyzeHlsSegmentContinuity,
   assessCellularAbrDowngrade,
@@ -37,13 +42,25 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
   let cdp: CDPSession | null = null;
   let wanPageErrors = 0;
   let wanHttp5xx = 0;
+  let arrivedLaneName = "";
+  let masterManifestObserved = false;
+  let laneOpenMaster404Count = 0;
 
   const onPageError = () => {
     wanPageErrors++;
   };
   const onGeneralResponse = (response: Response) => {
-    if (response.status() >= 500) {
+    const status = response.status();
+    if (status >= 500) {
       wanHttp5xx++;
+    }
+    const url = response.url();
+    if (/(?:^|\/)master\.m3u8(?:\?|$)/i.test(url)) {
+      if (status === 404) {
+        laneOpenMaster404Count++;
+      } else if (status === 200) {
+        masterManifestObserved = true;
+      }
     }
   };
   page.on("pageerror", onPageError);
@@ -60,9 +77,6 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         uploadThroughput: wanProfile.uploadBytesPerSec,
       });
     }
-
-    let arrivedLaneName = "";
-    let masterManifestObserved = false;
 
     await this.check({
       scenario: "operator-journey-wan",
@@ -112,6 +126,8 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       const clickedHref = popupSurvivedDwell ? await popupButton.getAttribute("href") : null;
       const clickedLaneName = popupSurvivedDwell ? await popupButton.getAttribute("data-lane-name") : null;
       if (popupSurvivedDwell) {
+        laneOpenMaster404Count = 0;
+        masterManifestObserved = false;
         await Promise.all([
           page.waitForURL(/\/lane-view\/?(?:\?|$)/, {timeout: this.config.uiTimeoutMs}),
           popupButton.click(),
@@ -138,18 +154,8 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       category: "wan-video",
       action: "sustain 50s live HLS playback under WAN latency without stalls, skips, or timeout crash",
       target: arrivedLaneName || this.config.testLaneLabel,
-      expected: "live video sustains >=48s playback (>45s timeout) under WAN with >=30s advance, 0 skipped .ts sequences, 0 post-start keyframe flashes, 0 error overlays, >=3 playlist depth, and Cache-Control: no-store on .m3u8 & .ts",
+      expected: `live video starts within ${WAN_VIDEO_MAX_STARTUP_MS / 1000}s with <= ${MAX_MASTER_PLAYLIST_404_RETRIES} master.m3u8 404 retries, then sustains >=48s playback (>45s timeout) under WAN with >=30s advance, 0 skipped .ts sequences, 0 post-start keyframe flashes, 0 error overlays, >=3 playlist depth, and Cache-Control: no-store on .m3u8 & .ts`,
     }, async () => {
-      // On scoped hosts (e.g. Windows 11 with a subset of online lanes), switch to the guaranteed
-      // online test lane if the clicked map marker happened to belong to a stopped lane.
-      if (
-        this.config.expectedOnlineLanes.length > 0 &&
-        arrivedLaneName &&
-        !this.config.expectedOnlineLanes.includes(arrivedLaneName)
-      ) {
-        await this.goto(page, `/lane-view/?name=${encodeURIComponent(this.config.testLaneLabel)}`);
-      }
-
       const tsSamples: HlsSegmentSample[] = [];
       let tsRequestsObserved = 0;
       let tsHttpErrorCount = 0;
@@ -202,10 +208,25 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
 
       page.on("response", onHlsResponse);
       try {
+        // On scoped hosts (e.g. Windows 11 with a subset of online lanes), switch to the guaranteed
+        // online test lane if the clicked map marker happened to belong to a stopped lane.
+        if (
+          this.config.expectedOnlineLanes.length > 0 &&
+          arrivedLaneName &&
+          !this.config.expectedOnlineLanes.includes(arrivedLaneName)
+        ) {
+          laneOpenMaster404Count = 0;
+          masterManifestObserved = false;
+          arrivedLaneName = this.config.testLaneLabel;
+          await this.goto(page, `/lane-view/?name=${encodeURIComponent(this.config.testLaneLabel)}`);
+        }
+
         const video = page.locator("video").first();
-        await this.waitForLiveVideoReady(page, `${arrivedLaneName || this.config.testLaneLabel} WAN live HLS`, 40_000);
+        const videoWaitStartMs = Date.now();
+        await this.waitForLiveVideoReady(page, `${arrivedLaneName || this.config.testLaneLabel} WAN live HLS`, 15_000);
         // Wait for preparing overlay to clear completely after startup before beginning sustained audit.
         await page.locator('[data-testid="live-video-preparing"]').waitFor({state: "hidden", timeout: 10_000}).catch(() => undefined);
+        const startupMs = Date.now() - videoWaitStartMs;
 
         const startTime = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
         auditStarted = true;
@@ -235,6 +256,8 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         const auditDurationMs = Date.now() - auditBeginMs;
         const continuity = analyzeHlsSegmentContinuity(tsSamples);
         const assessment = assessSustainedWanHlsPlayback({
+          startupMs,
+          master404Count: laneOpenMaster404Count,
           auditDurationMs,
           netPlaybackAdvanceSec: accumulatedAdvanceSec,
           tsRequestsObserved,
@@ -264,7 +287,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       category: "wan-abr",
       action: `verify weak-cellular (${CELLULAR_ABR_DOWN_MBPS} Mbps / ${CELLULAR_ABR_LATENCY_MS} ms) HLS ABR downgrade and quality selector`,
       target: arrivedLaneName || this.config.testLaneLabel,
-      expected: "when a dual-stream substream is configured, throttling to 1.2 Mbps / 180 ms downgrades seamlessly to low.m3u8 + low*.ts (Cache-Control: no-store) with >=10s smooth playback, 0 keyframe-preparing flashes, 0 error overlays, and interactive Auto/High/Low quality control",
+      expected: `when a dual-stream substream is configured, throttling to 1.2 Mbps / 180 ms downgrades seamlessly to low.m3u8 + low*.ts (Cache-Control: no-store, 0 low-tier HTTP errors, <= ${MAX_MASTER_PLAYLIST_404_RETRIES} master.m3u8 404 retries) with >=10s smooth playback, 0 keyframe-preparing flashes, 0 error overlays, and interactive Auto/High/Low quality control`,
     }, async () => {
       const qualitySelect = page.locator('[data-testid="live-video-quality-select"]');
       const qualitySelectorVisible = await qualitySelect.isVisible().catch(() => false);
@@ -273,8 +296,11 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
 
       let lowPlaylistObserved = false;
       let lowPlaylistNoStoreObserved = false;
+      let lowPlaylistHttpErrorCount = 0;
       let lowSegmentsObserved = 0;
       let lowSegmentNoStoreObserved = false;
+      let lowSegmentHttpErrorCount = 0;
+      let abrMaster404Count = 0;
       let abrCdp: CDPSession | null = cdp;
       let createdTempCdp = false;
 
@@ -282,19 +308,30 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         const url = response.url();
         const status = response.status();
         const cacheHeader = response.headers()["cache-control"] ?? "";
-        if (status !== 200) return;
         if (/(?:^|\/)master\.m3u8(?:\?|$)/i.test(url)) {
-          masterManifestObserved = true;
+          if (status === 200) {
+            masterManifestObserved = true;
+          } else if (status === 404) {
+            abrMaster404Count++;
+          }
           return;
         }
         if (/(?:^|\/)low\.m3u8(?:\?|$)/i.test(url)) {
-          lowPlaylistObserved = true;
-          if (/no-store/i.test(cacheHeader)) lowPlaylistNoStoreObserved = true;
+          if (status === 200) {
+            lowPlaylistObserved = true;
+            if (/no-store/i.test(cacheHeader)) lowPlaylistNoStoreObserved = true;
+          } else if (status >= 400) {
+            lowPlaylistHttpErrorCount++;
+          }
           return;
         }
         if (/(?:^|\/)low\d+\.ts(?:\?|$)/i.test(url)) {
-          lowSegmentsObserved++;
-          if (/no-store/i.test(cacheHeader)) lowSegmentNoStoreObserved = true;
+          if (status === 200) {
+            lowSegmentsObserved++;
+            if (/no-store/i.test(cacheHeader)) lowSegmentNoStoreObserved = true;
+          } else if (status >= 400) {
+            lowSegmentHttpErrorCount++;
+          }
         }
       };
 
@@ -370,6 +407,9 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           postStartPreparingOverlayCount,
           postStartErrorOverlayCount,
           pageErrorCount: wanPageErrors - errorsBeforeAbr,
+          master404Count: abrMaster404Count,
+          lowPlaylistHttpErrorCount,
+          lowSegmentHttpErrorCount,
         });
         return {
           passed: assessment.passed,

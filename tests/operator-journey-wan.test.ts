@@ -7,9 +7,11 @@ import {
   assessSustainedWanHlsPlayback,
   assessViewportSweep,
   findRenderedUiCorruptionTokens,
+  MAX_MASTER_PLAYLIST_404_RETRIES,
   parseHlsSegmentSample,
   parseHlsSegmentSequence,
   resolveWanEmulationProfile,
+  WAN_VIDEO_MAX_STARTUP_MS,
 } from "../src/operator-journey-wan-oracle.js";
 
 test("resolveWanEmulationProfile supports defaults, custom bounds, and real-WAN bypass", () => {
@@ -71,6 +73,80 @@ test("assessSustainedWanHlsPlayback passes clean 50s WAN playback and rejects st
   assert.equal(assessSustainedWanHlsPlayback({...healthy, maxObservedPlaylistDepth: 2}).passed, false);
   assert.equal(assessSustainedWanHlsPlayback({...healthy, segmentNoStoreObserved: false}).passed, false);
   assert.equal(assessSustainedWanHlsPlayback({...healthy, auditDurationMs: 20_000}).passed, false);
+});
+
+test("assessSustainedWanHlsPlayback enforces WAN startup latency and master.m3u8 404 bounds when supplied", () => {
+  const base = {
+    auditDurationMs: 50_100,
+    netPlaybackAdvanceSec: 47.2,
+    tsRequestsObserved: 48,
+    tsHttpErrorCount: 0,
+    manifestHttpErrorCount: 0,
+    skippedSegmentGaps: 0,
+    postStartPreparingOverlayCount: 0,
+    postStartErrorOverlayCount: 0,
+    manifestNoStoreObserved: true,
+    segmentNoStoreObserved: true,
+    maxObservedPlaylistDepth: 6,
+    pageErrorCount: 0,
+  };
+
+  // Backward-compatible omission does not fail or clutter legacy summaries
+  const legacy = assessSustainedWanHlsPlayback(base);
+  assert.equal(legacy.passed, true);
+  assert.doesNotMatch(legacy.summary, /startupMs=/);
+  assert.doesNotMatch(legacy.summary, /master404=/);
+
+  // Fast GOP-seeded WAN startup passes and surfaces startupMs + master404 in summary
+  const fast = assessSustainedWanHlsPlayback({...base, startupMs: 1_850, master404Count: 0});
+  assert.equal(fast.passed, true);
+  assert.match(fast.summary, /startupMs=1850; master404=0;/);
+
+  // Exact inclusive boundaries pass
+  assert.equal(
+    assessSustainedWanHlsPlayback({
+      ...base,
+      startupMs: WAN_VIDEO_MAX_STARTUP_MS,
+      master404Count: MAX_MASTER_PLAYLIST_404_RETRIES,
+    }).passed,
+    true,
+  );
+
+  // Startup latency regression (e.g. liveSyncDurationCount=3 -> >6s) fails with explicit diagnostic
+  const slowStart = assessSustainedWanHlsPlayback({
+    ...base,
+    startupMs: WAN_VIDEO_MAX_STARTUP_MS + 1,
+    master404Count: 0,
+  });
+  assert.equal(slowStart.passed, false);
+  assert.ok(slowStart.failures.some((f) => f.includes(`startupMs=${WAN_VIDEO_MAX_STARTUP_MS + 1} > ${WAN_VIDEO_MAX_STARTUP_MS}`)));
+  assert.match(slowStart.summary, new RegExp(`startupMs=${WAN_VIDEO_MAX_STARTUP_MS + 1}; master404=0;`));
+
+  // Multi-second master.m3u8 404 holdback (>2 retries) fails with explicit diagnostic
+  const holdback404 = assessSustainedWanHlsPlayback({
+    ...base,
+    startupMs: 3_200,
+    master404Count: MAX_MASTER_PLAYLIST_404_RETRIES + 1,
+  });
+  assert.equal(holdback404.passed, false);
+  assert.ok(holdback404.failures.some((f) => f.includes(`master404Count=${MAX_MASTER_PLAYLIST_404_RETRIES + 1} > ${MAX_MASTER_PLAYLIST_404_RETRIES}`)));
+  assert.match(holdback404.summary, new RegExp(`startupMs=3200; master404=${MAX_MASTER_PLAYLIST_404_RETRIES + 1};`));
+
+  // Negative or NaN observations fail cleanly
+  assert.equal(assessSustainedWanHlsPlayback({...base, startupMs: -10}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...base, startupMs: Number.NaN}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...base, master404Count: -1}).passed, false);
+  assert.equal(assessSustainedWanHlsPlayback({...base, master404Count: Number.NaN}).passed, false);
+
+  // Explicit custom option ceilings are honored
+  assert.equal(
+    assessSustainedWanHlsPlayback({...base, startupMs: 7_000, master404Count: 3}, {maxStartupMs: 8_000, maxMaster404Retries: 3}).passed,
+    true,
+  );
+  assert.equal(
+    assessSustainedWanHlsPlayback({...base, startupMs: 4_000}, {maxStartupMs: 3_000}).passed,
+    false,
+  );
 });
 
 test("findRenderedUiCorruptionTokens catches NaN, undefined, raw URN IDs, and untranslated i18n keys", () => {
@@ -189,5 +265,87 @@ test("assessCellularAbrDowngrade validates dual-stream cellular downgrade and si
   assert.deepEqual(
     findRenderedUiCorruptionTokens("liveVideoBuffering liveVideoQualityAuto"),
     ["raw-i18n-key"],
+  );
+});
+
+test("assessCellularAbrDowngrade enforces master.m3u8 404 and low-tier HTTP error budgets when supplied", () => {
+  const healthyDual = {
+    dualStreamAvailable: true,
+    masterManifestObserved: true,
+    lowPlaylistObserved: true,
+    lowPlaylistNoStoreObserved: true,
+    lowSegmentsObserved: 8,
+    lowSegmentNoStoreObserved: true,
+    qualitySelectorVisible: true,
+    qualityOptionCount: 3,
+    manualSelectLowWorked: true,
+    manualRestoreAutoWorked: true,
+    netPlaybackAdvanceSec: 18.4,
+    postStartPreparingOverlayCount: 0,
+    postStartErrorOverlayCount: 0,
+    pageErrorCount: 0,
+    master404Count: 0,
+    lowPlaylistHttpErrorCount: 0,
+    lowSegmentHttpErrorCount: 0,
+  };
+
+  const clean = assessCellularAbrDowngrade(healthyDual);
+  assert.equal(clean.passed, true);
+  assert.match(clean.summary, /master404=0/);
+  assert.match(clean.summary, /lowM3u8Err=0; lowTsErr=0/);
+
+  assert.equal(
+    assessCellularAbrDowngrade({...healthyDual, master404Count: MAX_MASTER_PLAYLIST_404_RETRIES}).passed,
+    true,
+  );
+  const master404Fail = assessCellularAbrDowngrade({
+    ...healthyDual,
+    master404Count: MAX_MASTER_PLAYLIST_404_RETRIES + 1,
+  });
+  assert.equal(master404Fail.passed, false);
+  assert.ok(master404Fail.failures.some((f) => f.includes("master404Count=")));
+
+  const lowPlaylistErr = assessCellularAbrDowngrade({...healthyDual, lowPlaylistHttpErrorCount: 1});
+  assert.equal(lowPlaylistErr.passed, false);
+  assert.ok(lowPlaylistErr.failures.some((f) => f.includes("lowPlaylistHttpErrorCount=1 > 0")));
+
+  const lowSegmentErr = assessCellularAbrDowngrade({...healthyDual, lowSegmentHttpErrorCount: 1});
+  assert.equal(lowSegmentErr.passed, false);
+  assert.ok(lowSegmentErr.failures.some((f) => f.includes("lowSegmentHttpErrorCount=1 > 0")));
+
+  // Single-stream fallback still passes with clean master404Count and rejects excessive master.m3u8 404s
+  const singleStreamClean = assessCellularAbrDowngrade({
+    ...healthyDual,
+    dualStreamAvailable: false,
+    masterManifestObserved: false,
+    lowPlaylistObserved: false,
+    lowPlaylistNoStoreObserved: false,
+    lowSegmentsObserved: 0,
+    lowSegmentNoStoreObserved: false,
+    qualitySelectorVisible: false,
+    qualityOptionCount: 0,
+    manualSelectLowWorked: false,
+    manualRestoreAutoWorked: false,
+    master404Count: 0,
+  });
+  assert.equal(singleStreamClean.passed, true);
+  assert.match(singleStreamClean.summary, /mode=single-stream; master404=0/);
+
+  assert.equal(
+    assessCellularAbrDowngrade({
+      ...healthyDual,
+      dualStreamAvailable: false,
+      masterManifestObserved: false,
+      lowPlaylistObserved: false,
+      lowPlaylistNoStoreObserved: false,
+      lowSegmentsObserved: 0,
+      lowSegmentNoStoreObserved: false,
+      qualitySelectorVisible: false,
+      qualityOptionCount: 0,
+      manualSelectLowWorked: false,
+      manualRestoreAutoWorked: false,
+      master404Count: MAX_MASTER_PLAYLIST_404_RETRIES + 1,
+    }).passed,
+    false,
   );
 });
