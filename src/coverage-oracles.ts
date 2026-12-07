@@ -564,6 +564,43 @@ export function parseLiveHlsManifestSegments(manifestBody: string): string[] {
   return segments;
 }
 
+/** Extracts variant playlist URIs following `#EXT-X-STREAM-INF:` in an RFC 8216 multivariant master playlist. */
+export function parseLiveHlsMasterVariants(manifestBody: string): string[] {
+  const lines = manifestBody.split(/\r?\n/).map((line) => line.trim());
+  const variants: string[] = [];
+  let expectVariantUri = false;
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+      expectVariantUri = true;
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+    if (expectVariantUri) {
+      variants.push(line);
+      expectVariantUri = false;
+    }
+  }
+  return variants;
+}
+
+/**
+ * Normalizes an HLS playlist URL (`.../streams/<uid>/master.m3u8`, `live.m3u8`, or `low.m3u8`)
+ * to its stream directory key so sibling ABR variants of the same camera are never treated as
+ * distinct cameras.
+ */
+export function normalizeHlsStreamKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const dirPath = parsed.pathname.replace(/\/[^/]+\.m3u8$/i, "/");
+    return `${parsed.origin}${dirPath}`;
+  } catch {
+    return trimmed.split("?")[0]?.replace(/\/[^/]+\.m3u8$/i, "/") ?? trimmed;
+  }
+}
+
 export interface LiveHlsWanResilienceObservation {
   manifestStatus: number;
   manifestCacheControl: string;

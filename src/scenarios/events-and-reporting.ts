@@ -72,8 +72,10 @@ import {
   LIVE_VIDEO_MAX_STARTUP_MS,
   liveLaneTelemetryChartsAdvancing,
   liveLaneTelemetryChartsRendered,
+  normalizeHlsStreamKey,
   operationalViewScopePair,
   parseLiveHlsManifestSegments,
+  parseLiveHlsMasterVariants,
   scopedUuidOperationalViewChecksEnabled,
   type AlarmChartCanvasSnapshot,
   type AlarmChartSeries,
@@ -450,6 +452,8 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
       try {
         let manifestStatus = 0;
         let manifestCacheControl = "";
+        let mediaPlaylistUrl = observedM3u8Url;
+        let masterVariants: string[] = [];
         let segmentUris: string[] = [];
         const deadline = Date.now() + 8_000;
         while (Date.now() <= deadline) {
@@ -460,7 +464,29 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
           manifestCacheControl = manifestRes.headers()["cache-control"] ?? "";
           const manifestBody = await manifestRes.text();
           await manifestRes.dispose();
-          segmentUris = parseLiveHlsManifestSegments(manifestBody);
+          const variants = parseLiveHlsMasterVariants(manifestBody);
+          if (manifestStatus === 200 && variants.length > 0) {
+            masterVariants = variants;
+            const preferredVariant = variants.find((uri) => /(?:^|\/)live\.m3u8(?:\?|$)/i.test(uri)) ?? variants[0]!;
+            mediaPlaylistUrl = new URL(preferredVariant, observedM3u8Url).toString();
+            const variantRes = await request.get(mediaPlaylistUrl, {
+              headers: {"X-OSCAR-HLS-Viewer": probeViewer},
+            });
+            const variantStatus = variantRes.status();
+            const variantCache = variantRes.headers()["cache-control"] ?? "";
+            const variantBody = await variantRes.text();
+            await variantRes.dispose();
+            if (variantStatus !== 200 || !/no-store/i.test(variantCache)) {
+              manifestStatus = variantStatus;
+              manifestCacheControl = variantCache;
+              segmentUris = [];
+            } else {
+              segmentUris = parseLiveHlsManifestSegments(variantBody);
+            }
+          } else {
+            mediaPlaylistUrl = observedM3u8Url;
+            segmentUris = parseLiveHlsManifestSegments(manifestBody);
+          }
           if (manifestStatus === 200 && segmentUris.length >= 3) {
             break;
           }
@@ -471,7 +497,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         let probedSegment = "";
         if (segmentUris.length > 0) {
           probedSegment = segmentUris[segmentUris.length - 1]!;
-          const segmentUrl = new URL(probedSegment, observedM3u8Url).toString();
+          const segmentUrl = new URL(probedSegment, mediaPlaylistUrl).toString();
           const segmentRes = await request.get(segmentUrl, {
             headers: {"X-OSCAR-HLS-Viewer": probeViewer},
           });
@@ -489,6 +515,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         return {
           passed,
           observed: `manifest=${manifestStatus} (cache=${manifestCacheControl || "missing"}); ` +
+            (masterVariants.length ? `variants=${masterVariants.join(",")}; ` : "") +
             `segments=${segmentUris.length}; probed=${probedSegment || "none"}; ` +
             `tsStatus=${segmentStatus} (tsCache=${segmentCacheControl || "missing"})`,
         };
@@ -529,7 +556,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         await page.waitForURL(/\/lane-view/);
         const video = page.locator("video").first();
         const nextCameraButton = page.locator("button:has([data-testid='NavigateNextIcon'])").first();
-        const seenUrls = new Set<string>();
+        const seenStreamKeys = new Set<string>();
         const feeds: MultiCameraFeedObservation[] = [];
 
         for (let index = 0; index < multiLane.cameraCount; index++) {
@@ -537,13 +564,17 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
             observedM3u8Url = "";
             await nextCameraButton.click();
           }
-          await poll(async () => observedM3u8Url, (url) => url.length > 0 && !seenUrls.has(url), {
-            timeoutMs: 30_000,
-            intervalMs: 250,
-            description: `${multiLane.name} Camera ${index} distinct .m3u8 manifest`,
-          });
+          await poll(
+            async () => observedM3u8Url,
+            (url) => url.length > 0 && !seenStreamKeys.has(normalizeHlsStreamKey(url)),
+            {
+              timeoutMs: 30_000,
+              intervalMs: 250,
+              description: `${multiLane.name} Camera ${index} distinct .m3u8 manifest`,
+            },
+          );
           const m3u8Url = observedM3u8Url;
-          seenUrls.add(m3u8Url);
+          seenStreamKeys.add(normalizeHlsStreamKey(m3u8Url));
           await this.waitForLiveVideoReady(
             page,
             `${multiLane.name} Camera ${index} live video frames`,
@@ -573,7 +604,7 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
           passed,
           observed: `lane=${multiLane.name}; cameras=${multiLane.cameraCount}; ` +
             feeds.map((f) => `cam${f.index}=${f.width}x${f.height}(adv=${f.advanced})`).join("; ") +
-            `; distinctM3u8=${seenUrls.size === multiLane.cameraCount}`,
+            `; distinctM3u8=${seenStreamKeys.size === multiLane.cameraCount}`,
           evidence,
         };
       });

@@ -1,16 +1,22 @@
 import type {CDPSession, Response} from "playwright";
-import {parseLiveHlsManifestSegments} from "../coverage-oracles.js";
+import {parseLiveHlsManifestSegments, parseLiveHlsMasterVariants} from "../coverage-oracles.js";
 import {
   analyzeHlsSegmentContinuity,
+  assessCellularAbrDowngrade,
   assessClickDrivenMapJourney,
   assessSustainedWanHlsPlayback,
   assessViewportSweep,
+  CELLULAR_ABR_AUDIT_MS,
+  CELLULAR_ABR_DOWN_MBPS,
+  CELLULAR_ABR_LATENCY_MS,
+  CELLULAR_ABR_UP_MBPS,
   findRenderedUiCorruptionTokens,
   OPERATOR_JOURNEY_HEALTH_DWELL_MS,
   OPERATOR_JOURNEY_HLS_MIN_AUDIT_MS,
   OPERATOR_JOURNEY_POPUP_DWELL_MS,
-  parseHlsSegmentSequence,
+  parseHlsSegmentSample,
   resolveWanEmulationProfile,
+  type HlsSegmentSample,
   type ViewportSweepSample,
 } from "../operator-journey-wan-oracle.js";
 import {describeError} from "../util.js";
@@ -56,6 +62,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
     }
 
     let arrivedLaneName = "";
+    let masterManifestObserved = false;
 
     await this.check({
       scenario: "operator-journey-wan",
@@ -143,7 +150,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         await this.goto(page, `/lane-view/?name=${encodeURIComponent(this.config.testLaneLabel)}`);
       }
 
-      const tsSequences: number[] = [];
+      const tsSamples: HlsSegmentSample[] = [];
       let tsRequestsObserved = 0;
       let tsHttpErrorCount = 0;
       let manifestHttpErrorCount = 0;
@@ -162,9 +169,14 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
             if (/no-store/i.test(cacheHeader)) manifestNoStoreObserved = true;
             try {
               const body = await response.text();
-              const segs = parseLiveHlsManifestSegments(body);
-              if (segs.length > maxObservedPlaylistDepth) {
-                maxObservedPlaylistDepth = segs.length;
+              const variants = parseLiveHlsMasterVariants(body);
+              if (variants.length > 1 || /(?:^|\/)master\.m3u8(?:\?|$)/i.test(url)) {
+                masterManifestObserved = true;
+              } else {
+                const segs = parseLiveHlsManifestSegments(body);
+                if (segs.length > maxObservedPlaylistDepth) {
+                  maxObservedPlaylistDepth = segs.length;
+                }
               }
             } catch {
               // Response body may be evicted on fast navigation
@@ -179,8 +191,8 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
             tsRequestsObserved++;
             if (/no-store/i.test(cacheHeader)) segmentNoStoreObserved = true;
             if (auditStarted) {
-              const seq = parseHlsSegmentSequence(url);
-              if (seq !== null) tsSequences.push(seq);
+              const sample = parseHlsSegmentSample(url);
+              if (sample !== null) tsSamples.push(sample);
             }
           } else if (auditStarted && status >= 400) {
             tsHttpErrorCount++;
@@ -221,7 +233,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         }
 
         const auditDurationMs = Date.now() - auditBeginMs;
-        const continuity = analyzeHlsSegmentContinuity(tsSequences);
+        const continuity = analyzeHlsSegmentContinuity(tsSamples);
         const assessment = assessSustainedWanHlsPlayback({
           auditDurationMs,
           netPlaybackAdvanceSec: accumulatedAdvanceSec,
@@ -238,12 +250,152 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
         });
         return {
           passed: assessment.passed,
-          observed: `${assessment.summary}; uniqueTs=${continuity.uniqueCount}` +
+          observed: `${assessment.summary}; uniqueTs=${continuity.uniqueCount}; master=${masterManifestObserved}` +
             (continuity.skippedTransitions.length ? `; skipped=${continuity.skippedTransitions.join(",")}` : "") +
             (assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""),
         };
       } finally {
         page.off("response", onHlsResponse);
+      }
+    });
+
+    await this.check({
+      scenario: "operator-journey-wan",
+      category: "wan-abr",
+      action: `verify weak-cellular (${CELLULAR_ABR_DOWN_MBPS} Mbps / ${CELLULAR_ABR_LATENCY_MS} ms) HLS ABR downgrade and quality selector`,
+      target: arrivedLaneName || this.config.testLaneLabel,
+      expected: "when a dual-stream substream is configured, throttling to 1.2 Mbps / 180 ms downgrades seamlessly to low.m3u8 + low*.ts (Cache-Control: no-store) with >=10s smooth playback, 0 keyframe-preparing flashes, 0 error overlays, and interactive Auto/High/Low quality control",
+    }, async () => {
+      const qualitySelect = page.locator('[data-testid="live-video-quality-select"]');
+      const qualitySelectorVisible = await qualitySelect.isVisible().catch(() => false);
+      const dualStreamAvailable = masterManifestObserved || qualitySelectorVisible;
+      const errorsBeforeAbr = wanPageErrors;
+
+      let lowPlaylistObserved = false;
+      let lowPlaylistNoStoreObserved = false;
+      let lowSegmentsObserved = 0;
+      let lowSegmentNoStoreObserved = false;
+      let abrCdp: CDPSession | null = cdp;
+      let createdTempCdp = false;
+
+      const onAbrResponse = (response: Response) => {
+        const url = response.url();
+        const status = response.status();
+        const cacheHeader = response.headers()["cache-control"] ?? "";
+        if (status !== 200) return;
+        if (/(?:^|\/)master\.m3u8(?:\?|$)/i.test(url)) {
+          masterManifestObserved = true;
+          return;
+        }
+        if (/(?:^|\/)low\.m3u8(?:\?|$)/i.test(url)) {
+          lowPlaylistObserved = true;
+          if (/no-store/i.test(cacheHeader)) lowPlaylistNoStoreObserved = true;
+          return;
+        }
+        if (/(?:^|\/)low\d+\.ts(?:\?|$)/i.test(url)) {
+          lowSegmentsObserved++;
+          if (/no-store/i.test(cacheHeader)) lowSegmentNoStoreObserved = true;
+        }
+      };
+
+      page.on("response", onAbrResponse);
+      try {
+        if (!abrCdp) {
+          abrCdp = await page.context().newCDPSession(page);
+          await abrCdp.send("Network.enable");
+          createdTempCdp = true;
+        }
+        await abrCdp.send("Network.emulateNetworkConditions", {
+          offline: false,
+          latency: CELLULAR_ABR_LATENCY_MS,
+          downloadThroughput: Math.round((CELLULAR_ABR_DOWN_MBPS * 1_000_000) / 8),
+          uploadThroughput: Math.round((CELLULAR_ABR_UP_MBPS * 1_000_000) / 8),
+        });
+
+        const video = page.locator("video").first();
+        let lastTime = await video.evaluate((el: HTMLVideoElement) => el.currentTime).catch(() => 0);
+        let accumulatedAdvanceSec = 0;
+        let postStartPreparingOverlayCount = 0;
+        let postStartErrorOverlayCount = 0;
+
+        const abrStartMs = Date.now();
+        while (Date.now() - abrStartMs < CELLULAR_ABR_AUDIT_MS) {
+          await page.waitForTimeout(2_000);
+          const preparingVisible = await page.locator('[data-testid="live-video-preparing"]').isVisible().catch(() => false);
+          const errorVisible = await page.locator('[data-testid="live-video-error"]').isVisible().catch(() => false);
+          if (preparingVisible) postStartPreparingOverlayCount++;
+          if (errorVisible) postStartErrorOverlayCount++;
+          const currentTime = await video.evaluate((el: HTMLVideoElement) => el.currentTime).catch(() => lastTime);
+          if (Number.isFinite(currentTime) && currentTime > lastTime) {
+            accumulatedAdvanceSec += currentTime - lastTime;
+          }
+          if (Number.isFinite(currentTime)) {
+            lastTime = currentTime;
+          }
+        }
+
+        let qualityOptionCount = 0;
+        let manualSelectLowWorked = false;
+        let manualRestoreAutoWorked = false;
+        if (qualitySelectorVisible) {
+          const optionValues = await qualitySelect.locator("option").evaluateAll((nodes) =>
+            nodes.map((node) => (node as HTMLOptionElement).value),
+          );
+          qualityOptionCount = optionValues.length;
+          // Options are ordered [Auto (-1), High, ..., Low]; pick the lowest tier option.
+          const lowOptionValue = optionValues[optionValues.length - 1];
+          if (lowOptionValue && lowOptionValue !== "-1") {
+            await qualitySelect.selectOption(lowOptionValue);
+            const selectedLow = await qualitySelect.inputValue().catch(() => "");
+            manualSelectLowWorked = selectedLow === lowOptionValue;
+            await page.waitForTimeout(1_000);
+            await qualitySelect.selectOption("-1");
+            const restoredAuto = await qualitySelect.inputValue().catch(() => "");
+            manualRestoreAutoWorked = restoredAuto === "-1";
+          }
+        }
+
+        const assessment = assessCellularAbrDowngrade({
+          dualStreamAvailable,
+          masterManifestObserved,
+          lowPlaylistObserved,
+          lowPlaylistNoStoreObserved,
+          lowSegmentsObserved,
+          lowSegmentNoStoreObserved,
+          qualitySelectorVisible,
+          qualityOptionCount,
+          manualSelectLowWorked,
+          manualRestoreAutoWorked,
+          netPlaybackAdvanceSec: accumulatedAdvanceSec,
+          postStartPreparingOverlayCount,
+          postStartErrorOverlayCount,
+          pageErrorCount: wanPageErrors - errorsBeforeAbr,
+        });
+        return {
+          passed: assessment.passed,
+          observed: assessment.summary +
+            (assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""),
+        };
+      } finally {
+        page.off("response", onAbrResponse);
+        if (abrCdp) {
+          if (createdTempCdp) {
+            await abrCdp.send("Network.emulateNetworkConditions", {
+              offline: false,
+              latency: 0,
+              downloadThroughput: -1,
+              uploadThroughput: -1,
+            }).catch(() => undefined);
+            await abrCdp.detach().catch(() => undefined);
+          } else {
+            await abrCdp.send("Network.emulateNetworkConditions", {
+              offline: false,
+              latency: wanProfile.latencyMs,
+              downloadThroughput: wanProfile.downloadBytesPerSec,
+              uploadThroughput: wanProfile.uploadBytesPerSec,
+            }).catch(() => undefined);
+          }
+        }
       }
     });
 
