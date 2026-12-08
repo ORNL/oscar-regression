@@ -469,6 +469,8 @@ function createMockConfig(overrides: Partial<SuiteConfig> = {}): SuiteConfig {
     tenYearExpectUffMin: 0,
     tenYearOfflineLaneName: "Lane42",
     tenYearRunMultiYearReports: false,
+    windowsStopQuiescenceWorkflow: "disabled",
+    windowsStopQuiescenceWindowMs: 20_000,
     resultsRoot: "results",
     scenarioFilter: new Set(["ten-year-scale"]),
     ...overrides,

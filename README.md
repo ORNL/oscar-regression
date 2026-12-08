@@ -130,9 +130,22 @@ source review before the suite can certify that version.
   Parquet archive, and `config.json` residue after `oscar.sh sandbox stop`
 - per-lane ControlByWeb WebRelay-Quad physical RPM lights & sounder verification
   (`lane-webrelay`, gated by `LANE_WEBRELAY_WORKFLOW`), exercising `/stateFull.xml`
-  connectivity, Status of Health UI configuration, `AUTO` intercept arming (`R1=1, R2=1`),
-  manual Gamma + Sound / Neutron Light / Pass-Through controls, live RPM alarm pulse
-  triggering, and guaranteed configuration restoration in `finally`
+  connectivity (with optional `MOCK_WEBRELAY_HOST` override for isolated Docker-bridge
+  local certification), Status of Health UI configuration, `AUTO` intercept arming
+  (`R1=1, R2=1`), manual Gamma + Sound / Neutron Light / Pass-Through controls, live
+  RPM alarm pulse triggering, and guaranteed configuration restoration in `finally`
+- WAN operator journey (`operator-journey-wan`), combining click-only navigation,
+  50 s live HLS playback, weak-cellular ABR downgrade and mid-startup step-down,
+  dark-mode WCAG AA contrast and HTTP MIME/gzip/trends hygiene, a combined RTL
+  (`ar` & `ur`) + Dark Mode + Mobile (`412x915`) matrix, a zero-reload 5 s cellular
+  drop / reconnect storm oracle, and SWR discovery-cache (`oscar:discovery:v1:*`)
+  revalidation plus HTTP `401` and isolated-context logout cache purge
+- opt-in disposable Windows `oscar.bat stop` container quiescence verification
+  (`windows-stop-quiescence`, gated by `WINDOWS_STOP_QUIESCENCE_WORKFLOW`, defaulting
+  to `disabled`), verifying zero active/flapping `com.docker.compose.project=oscar`
+  containers and zero Windows bridge spawns (`oscar-usb-backup`, `oscar-sandbox-bridge`,
+  `oscar-update-bridge`, `oscar-host-admin-bridge`) after stop, then restoring via
+  `oscar.bat start` in `finally`
 - live two-node Bearer-token federation and cross-node vehicle correlation
   (`multi-node-federation`, gated by `FEDERATION_WORKFLOW` and `OSCAR_FEDERATED_PEER_BASE_URL`),
   minting a short-lived `oscar_fed_...` Federation Service Token on the peer portal,
@@ -330,6 +343,8 @@ Start from [.env.example](.env.example). Required values are:
 | `OSCAR_BUILD_LABEL` | exact artifact/component identity; mandatory for `3.11.0-release` |
 | `OSCAR_3_11_0_RESTORE_EVIDENCE_DIR` | complete PASS directory from the matching unfiltered restore drill; mandatory only for single-mode `3.11.0-release` certification |
 | `EXTENDED_OCCUPANCY_SECONDS` | deterministic emulator occupancy duration; default/minimum 150 seconds reserves OSCAR's 60-second reconnect allowance and a 30-second Health/Dashboard observation window beyond the strict one-minute threshold |
+| `MOCK_WEBRELAY_HOST` | optional host/IP override for the runner's ephemeral `/stateFull.xml` responder in `lane-webrelay` (useful for isolated Docker-bridge local certification; falls back to auto-detected outbound IP when unset) |
+| `WINDOWS_STOP_QUIESCENCE_WORKFLOW` / `WINDOWS_STOP_QUIESCENCE_WINDOW_MS` | opt-in Windows `oscar.bat stop` container quiescence guard (`disabled` default, `auto`, or `required`; requires Windows `OSCAR_RELEASE_DIR`, `OSCAR_SSH_TARGET`, and `DISPOSABLE-STORAGE` ack; idle window defaults to `20000` ms) |
 
 Before any storage command or probe upload, the runner resolves
 `OSCAR_RELEASE_DIR` on the SSH target and requires it to be an existing,

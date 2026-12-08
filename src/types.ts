@@ -120,6 +120,8 @@ export interface SuiteConfig {
   tenYearExpectUffMin: number;
   tenYearOfflineLaneName: string;
   tenYearRunMultiYearReports: boolean;
+  windowsStopQuiescenceWorkflow: CapabilityMode;
+  windowsStopQuiescenceWindowMs: number;
   resultsRoot: string;
   scenarioFilter: Set<string>;
   failFastPhase?: boolean;
@@ -300,6 +302,7 @@ export interface RunMetadata {
   reservedRpmConfigSha256?: string;
   remoteMetricsExpected: boolean;
   tenYearScaleWorkflow?: CapabilityMode;
+  windowsStopQuiescenceWorkflow?: CapabilityMode;
   restoreDrillCertification?: RestoreDrillCertification;
 }
 

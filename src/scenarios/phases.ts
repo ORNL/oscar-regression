@@ -69,8 +69,8 @@ export const EXECUTION_PHASES: readonly ExecutionPhaseDefinition[] = [
   },
   {
     phase: "storage-lifecycle",
-    description: "Whole-deployment restart, journal recovery, retention compaction, continual backup, and single-pass tarball backup verification",
-    scenarios: ["storage-lifecycle"],
+    description: "Whole-deployment restart, journal recovery, retention compaction, continual backup, single-pass tarball backup, and opt-in Windows oscar.bat stop quiescence verification",
+    scenarios: ["storage-lifecycle", "windows-stop-quiescence"],
   },
 ];
 
