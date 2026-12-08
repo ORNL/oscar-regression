@@ -1060,7 +1060,10 @@ export function assessMidStartupAbrStepDown(
   },
 ): OracleAssessment {
   const minObservationMs = options?.minObservationMs ?? (MID_STARTUP_ABR_OBSERVATION_MS - 500);
-  const minAdvanceSec = options?.minAdvanceSec ?? MID_STARTUP_ABR_MIN_ADVANCE_SEC;
+  // Dual-stream lanes step down to low.m3u8 (~350-450 kbps) and sustain >= 4 s advance over 8 s;
+  // single-stream lanes (~2.2 Mbps High with no low tier) under a 1.2 Mbps throttle are
+  // bandwidth-limited by physics but must still start unpaused, advance >= 1.5 s, and never wedge.
+  const minAdvanceSec = options?.minAdvanceSec ?? (obs.dualStreamLane ? MID_STARTUP_ABR_MIN_ADVANCE_SEC : 1.5);
   const failures: string[] = [];
 
   if (!obs.stepDownTriggered) {
