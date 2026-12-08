@@ -764,15 +764,27 @@ test("assessMidStartupAbrStepDown validates dual-stream and single-stream contin
   assert.equal(passDual.passed, true);
   assert.match(passDual.summary, /mode=dual-stream; stepDown=true; started=true; paused=false; readyState=4; wedged4Paused=0/);
 
-  // Single-stream camera passes cleanly under the exact same mid-startup drop (never skips)
+  // Single-stream camera passes cleanly under the exact same mid-startup drop (never skips),
+  // including when a ~2.2 Mbps single-tier stream under 1.2 Mbps throttling advances ~2.7s/8s
+  // without wedging or throwing errors.
   const passSingle = assessMidStartupAbrStepDown({
     ...healthyDual,
     dualStreamLane: false,
     lowPlaylistObserved: false,
     lowSegmentsObserved: 0,
+    netPlaybackAdvanceSec: 2.7,
   });
   assert.equal(passSingle.passed, true);
   assert.match(passSingle.summary, /mode=single-stream;/);
+  const failSingleStalled = assessMidStartupAbrStepDown({
+    ...healthyDual,
+    dualStreamLane: false,
+    lowPlaylistObserved: false,
+    lowSegmentsObserved: 0,
+    netPlaybackAdvanceSec: 0.5,
+  });
+  assert.equal(failSingleStalled.passed, false);
+  assert.ok(failSingleStalled.failures.some((f) => f.includes("netPlaybackAdvanceSec=0.5 < 1.5")));
 
   // Exact v4.3.5 High -> Low startup wedge: readyState=4, paused=true, 0s advance
   const wedged = assessMidStartupAbrStepDown({
