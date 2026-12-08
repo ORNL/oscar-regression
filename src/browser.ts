@@ -596,14 +596,19 @@ export class BrowserHarness {
     username: string,
     password: string,
     operation: (context: BrowserContext) => Promise<T>,
-    options?: {attachTelemetry?: boolean},
+    options?: {
+      attachTelemetry?: boolean;
+      colorScheme?: "light" | "dark" | "no-preference";
+      viewport?: {width: number; height: number};
+    },
   ): Promise<T> {
     if (!this.browser) throw new Error("Browser harness is not started");
     const context = await this.browser.newContext({
       ignoreHTTPSErrors: true,
       httpCredentials: {username, password},
-      viewport: {width: 1600, height: 1000},
+      viewport: options?.viewport ?? {width: 1600, height: 1000},
       locale: "en-US",
+      ...(options?.colorScheme ? {colorScheme: options.colorScheme} : {}),
     });
     context.setDefaultTimeout(this.config.uiTimeoutMs);
     context.setDefaultNavigationTimeout(this.config.uiTimeoutMs);
