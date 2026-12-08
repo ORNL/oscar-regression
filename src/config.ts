@@ -16,6 +16,7 @@ export const ALL_SCENARIOS = [
   "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "academy-multi-tenant", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",
   "runtime-extensions",
   "storage-health", "storage-lifecycle",
+  "windows-stop-quiescence",
   "ten-year-scale",
   "concurrency-stress",
   "operator-journey-wan",
@@ -449,6 +450,9 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     throw new Error("TEN_YEAR_OFFLINE_LANE_NAME must not contain control characters");
   }
   const tenYearRunMultiYearReports = boolean("TEN_YEAR_RUN_MULTI_YEAR_REPORTS", true);
+  // Default "disabled" so standard Linux and live-portal runs never stop containers unless explicitly requested.
+  const windowsStopQuiescenceWorkflow = capabilityMode("WINDOWS_STOP_QUIESCENCE_WORKFLOW", "disabled");
+  const windowsStopQuiescenceWindowMs = integer("WINDOWS_STOP_QUIESCENCE_WINDOW_MS", 20_000, 5_000);
 
   return {
     profile,
@@ -555,6 +559,8 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     tenYearExpectUffMin,
     tenYearOfflineLaneName,
     tenYearRunMultiYearReports,
+    windowsStopQuiescenceWorkflow,
+    windowsStopQuiescenceWindowMs,
     resultsRoot,
     scenarioFilter: new Set(scenarioValues),
     failFastPhase: Boolean(parsedArguments.failFastPhase || boolean("OSCAR_FAIL_FAST_PHASE", false)),
@@ -655,6 +661,27 @@ export function assertMutationAllowed(config: SuiteConfig): void {
     }
   }
 
+  const windowsQuiescenceSelected = config.windowsStopQuiescenceWorkflow !== "disabled" &&
+    (config.scenarioFilter.size === 0 || config.scenarioFilter.has("windows-stop-quiescence"));
+  if (windowsQuiescenceSelected) {
+    const hasWindowsSshTarget = Boolean(config.oscarSshTarget && isWindowsReleasePath(config.oscarReleaseDirectory));
+    if (!hasWindowsSshTarget) {
+      if (config.windowsStopQuiescenceWorkflow === "required") {
+        throw new Error(
+          "Windows stop quiescence refused: WINDOWS_STOP_QUIESCENCE_WORKFLOW=required requires OSCAR_SSH_TARGET and a Windows OSCAR_RELEASE_DIR",
+        );
+      }
+    } else {
+      const acknowledgement =
+        `${config.targetHost}|${config.oscarSshTarget}|${config.oscarReleaseDirectory}|DISPOSABLE-STORAGE`;
+      if (config.storageTargetAcknowledgement !== acknowledgement) {
+        throw new Error(
+          `Windows stop quiescence refused: OSCAR_STORAGE_TARGET_ACK must exactly equal ${acknowledgement}`,
+        );
+      }
+    }
+  }
+
   if (config.profile !== "candidate-fast" && config.profile !== "full" && config.profile !== "3.9.2-release" && config.profile !== "3.11.0-release") return;
   if (["localhost", "127.0.0.1", "::1"].includes(config.targetHost)) {
     const allowLocalCert = isLocalSshTarget(config.oscarSshTarget) &&
@@ -702,6 +729,12 @@ export function assertMutationAllowed(config: SuiteConfig): void {
 
 /** Whether this invocation can mutate shared OSCAR or emulator state. */
 export function requiresRemoteSuiteLease(config: SuiteConfig): boolean {
+  const windowsQuiescenceActive =
+    config.windowsStopQuiescenceWorkflow !== "disabled" &&
+    (config.scenarioFilter.size === 0 || config.scenarioFilter.has("windows-stop-quiescence")) &&
+    (config.windowsStopQuiescenceWorkflow === "required" ||
+      Boolean(config.oscarSshTarget && isWindowsReleasePath(config.oscarReleaseDirectory)));
+  if (windowsQuiescenceActive) return true;
   if (["candidate-fast", "full", "3.9.2-release", "3.11.0-release", "restore-drill"].includes(config.profile)) return true;
   if (config.profile === "windows-acceptance") {
     return config.storageWorkflow !== "disabled" &&

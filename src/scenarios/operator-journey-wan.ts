@@ -1,4 +1,4 @@
-import type {CDPSession, Response} from "playwright";
+import type {CDPSession, Page, Response} from "playwright";
 import {
   MAX_MASTER_PLAYLIST_404_RETRIES,
   parseLiveHlsManifestSegments,
@@ -8,28 +8,41 @@ import {
 import {
   analyzeHlsSegmentContinuity,
   assessCellularAbrDowngrade,
+  assessCellularReconnectStorm,
   assessClickDrivenMapJourney,
   assessDarkModeContrastSweep,
   assessMidStartupAbrStepDown,
+  assessRtlDarkMobileSweep,
   assessSustainedWanHlsPlayback,
+  assessSwrDiscoveryCacheInvalidation,
   assessViewportSweep,
   assessWanHttpHygiene,
   CELLULAR_ABR_AUDIT_MS,
   CELLULAR_ABR_DOWN_MBPS,
   CELLULAR_ABR_LATENCY_MS,
   CELLULAR_ABR_UP_MBPS,
+  CELLULAR_RECONNECT_MIN_ADVANCE_SEC,
+  CELLULAR_RECONNECT_OBSERVATION_MS,
+  CELLULAR_RECONNECT_OUTAGE_MS,
+  CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS,
+  CELLULAR_RECONNECT_RESTORED_DOWN_MBPS,
+  CELLULAR_RECONNECT_RESTORED_LATENCY_MS,
+  CELLULAR_RECONNECT_RESTORED_UP_MBPS,
   DARK_MODE_DESKTOP_VIEWPORT,
   DARK_MODE_MAX_OVERFLOW_PX,
   DARK_MODE_MAX_SURFACE_LUMINANCE,
   DARK_MODE_MIN_CONTRAST_RATIO,
   DARK_MODE_MOBILE_VIEWPORT,
+  DISCOVERY_CACHE_PREFIX,
   EXPECTED_HLS_MANIFEST_MEDIA_TYPE,
+  findRawI18nNamespaceKeys,
   findRenderedUiCorruptionTokens,
   GATEWAY_GZIP_MIN_BYTES,
   hasCompressedContentEncoding,
   isGatewayGzipTargetPath,
   isHlsManifestUrl,
   isSensorhubPath,
+  isValidDiscoveryFingerprint,
   MAX_DIRECT_LANE_VIEW_TRENDS_REQUESTS,
   MID_STARTUP_ABR_INITIAL_DOWN_MBPS,
   MID_STARTUP_ABR_INITIAL_LATENCY_MS,
@@ -44,14 +57,73 @@ import {
   OPERATOR_JOURNEY_POPUP_DWELL_MS,
   parseHlsSegmentSample,
   resolveWanEmulationProfile,
+  RTL_DARK_MOBILE_LOCALES,
+  RTL_DARK_MOBILE_MAX_OVERFLOW_PX,
+  RTL_DARK_MOBILE_MAX_SURFACE_LUMINANCE,
+  RTL_DARK_MOBILE_MIN_CONTRAST_RATIO,
+  RTL_DARK_MOBILE_VIEWPORT,
+  SWR_REVALIDATION_MAX_MS,
+  SWR_STALE_SENTINEL_FINGERPRINT,
+  SWR_STALE_SENTINEL_MARKER,
+  type ControlBoundingBox,
   type DarkModePopupButtonSample,
   type DarkModeRouteSample,
   type HlsSegmentSample,
+  type RtlControlContrastSample,
+  type RtlDarkMobileRouteSample,
   type ViewportSweepSample,
   type WanHttpResponseSample,
 } from "../operator-journey-wan-oracle.js";
 import {describeError} from "../util.js";
 import type {ScenarioRunnerHost} from "./index.js";
+
+async function switchViewerLanguage(
+  page: Page,
+  locale: string,
+  expectedDir: "rtl" | "ltr",
+  timeoutMs: number,
+): Promise<{dir: string; lang: string}> {
+  await page.locator("header.MuiAppBar-root").first().waitFor({state: "visible", timeout: timeoutMs});
+  const compactTrigger = page.locator('button[data-testid="navbar-language-selector"]').first();
+  const desktopTrigger = page.locator('[data-testid="navbar-language-selector"] [role="combobox"], #language-select').first();
+
+  if (await compactTrigger.isVisible().catch(() => false)) {
+    await compactTrigger.click();
+  } else if (await desktopTrigger.isVisible().catch(() => false)) {
+    await desktopTrigger.click();
+  } else {
+    // Fallback: open the temporary mobile drawer if compact navbar trigger is absent.
+    const menuBtn = page.locator('header.MuiAppBar-root button[aria-label]').first();
+    await menuBtn.click();
+    const drawerSelect = page.locator('[data-testid="drawer-language-selector"] [role="combobox"]').first();
+    await drawerSelect.waitFor({state: "visible", timeout: timeoutMs});
+    await drawerSelect.click();
+  }
+
+  const option = page.locator(`[data-testid="language-option-${locale}"]`).first();
+  await option.waitFor({state: "visible", timeout: timeoutMs});
+  await option.click();
+
+  await page.waitForFunction(
+    (args: {locale: string; expectedDir: string}) => {
+      const dir = (document.documentElement.dir || "").toLowerCase();
+      const lang = (document.documentElement.lang || "").toLowerCase();
+      if (dir !== args.expectedDir || !lang.startsWith(args.locale)) return false;
+      const compact = document.querySelector('button[data-testid="navbar-language-selector"]');
+      if (compact && (compact as HTMLElement).offsetParent !== null) {
+        return (compact.textContent || "").toUpperCase().includes(args.locale.toUpperCase());
+      }
+      return true;
+    },
+    {locale: locale.toLowerCase(), expectedDir},
+    {timeout: timeoutMs},
+  );
+  await page.waitForTimeout(400);
+  return page.evaluate(() => ({
+    dir: document.documentElement.dir || "",
+    lang: document.documentElement.lang || "",
+  }));
+}
 
 /**
  * End-to-end click-driven operator journey under realistic WAN / Zero-Trust latency & bandwidth:
@@ -64,6 +136,9 @@ import type {ScenarioRunnerHost} from "./index.js";
  *   6. Dark-mode WCAG AA contrast sweep (desktop & 412x915 mobile, Leaflet popup button >= 4.5:1, surface L < 0.15, 0 mobile overflow)
  *   7. WAN HTTP Content-Type hygiene, HTTPS gateway gzip enforcement, <=1 direct /trends guard & reload-cache hygiene
  *   8. Mid-startup ABR bandwidth step-down continuity (10 Mbps -> 1.2 Mbps / 180 ms on master.m3u8 HTTP 200)
+ *   9. Combined RTL (ar & ur) + Dark Mode + Mobile (412x915) E2E matrix across primary routes with clean en/ltr restore
+ *  10. Cellular drop / reconnect storm (5 s offline: true -> 4 Mbps/80 ms online) without page reload
+ *  11. SWR discovery-cache invalidation (stale fingerprint revalidation <=12 s + isolated 401 & logout cache purge)
  */
 export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void> {
   const wanProfile = resolveWanEmulationProfile();
@@ -1077,6 +1152,826 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
       fatalErrorOverlayCount,
       pageErrorCount: stepDownPageErrors,
       http5xxCount: stepDownHttp5xx,
+    });
+    return {
+      passed: assessment.passed,
+      observed: `${assessment.summary}${assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""}`,
+    };
+  });
+
+  await this.check({
+    scenario: "operator-journey-wan",
+    category: "rtl-dark-mobile-matrix",
+    action: `sweep RTL (${RTL_DARK_MOBILE_LOCALES.join(" & ")}) + Dark Mode + Mobile (${RTL_DARK_MOBILE_VIEWPORT.width}x${RTL_DARK_MOBILE_VIEWPORT.height}) across primary routes`,
+    target: `/, /map/, /event-log/, /lane-view/?name=${activeLane}, /health/ (ar & ur, dark, ${RTL_DARK_MOBILE_VIEWPORT.width}x${RTL_DARK_MOBILE_VIEWPORT.height})`,
+    expected: `every route in ar & ur sets dir="rtl" and matching lang, renders dark surface luminance < ${RTL_DARK_MOBILE_MAX_SURFACE_LUMINANCE}, achieves WCAG AA contrast >= ${RTL_DARK_MOBILE_MIN_CONTRAST_RATIO}:1 on sampled controls, keeps horizontal overflow <= ${RTL_DARK_MOBILE_MAX_OVERFLOW_PX}px, has 0 overlapping header buttons, 0 untranslated raw i18n keys, 0 page/5xx errors, and cleanly restores en/ltr`,
+  }, async () => {
+    const rtlRoutes: ReadonlyArray<{label: string; path: string; isMap?: boolean; isLaneView?: boolean}> = [
+      {label: "/", path: "/"},
+      {label: "/map/", path: "/map/", isMap: true},
+      {label: "/event-log/", path: "/event-log/"},
+      {label: "/lane-view/", path: `/lane-view/?name=${encodeURIComponent(activeLane)}`, isLaneView: true},
+      {label: "/health/", path: "/health/"},
+    ];
+    const rtlSamples: RtlDarkMobileRouteSample[] = [];
+    let rtlPageErrors = 0;
+    let rtlHttp5xx = 0;
+    let restoredLang = "";
+    let restoredDir = "";
+
+    await this.browser.withAuthenticatedUserContext(
+      this.config.oscarUsername,
+      this.config.oscarPassword,
+      async (rtlCtx) => {
+        const rtlPage = await rtlCtx.newPage();
+        const onRtlPageError = () => {
+          rtlPageErrors++;
+        };
+        const onRtlResponse = (response: Response) => {
+          if (response.status() >= 500) rtlHttp5xx++;
+        };
+        rtlPage.on("pageerror", onRtlPageError);
+        rtlPage.on("response", onRtlResponse);
+        try {
+          await rtlPage.emulateMedia({colorScheme: "dark"});
+          await rtlPage.setViewportSize({
+            width: RTL_DARK_MOBILE_VIEWPORT.width,
+            height: RTL_DARK_MOBILE_VIEWPORT.height,
+          });
+
+          for (const locale of RTL_DARK_MOBILE_LOCALES) {
+            await this.goto(rtlPage, "/");
+            await switchViewerLanguage(rtlPage, locale, "rtl", this.config.uiTimeoutMs);
+
+            for (const route of rtlRoutes) {
+              if (route.path !== "/") {
+                await this.goto(rtlPage, route.path);
+              }
+              await rtlPage.locator("header.MuiAppBar-root").first()
+                .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+                .catch(() => undefined);
+
+              if (route.isMap) {
+                const markers = rtlPage.locator("#mapcontainer .leaflet-marker-icon");
+                if (await markers.first().waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).then(() => true, () => false)) {
+                  const markerCount = await markers.count();
+                  const popupBtn = rtlPage.locator(
+                    ".leaflet-popup-content a.popup-button, .leaflet-popup-content .popup-button",
+                  ).first();
+                  for (let idx = 0; idx < Math.min(markerCount, 8); idx++) {
+                    await markers.nth(idx).click({force: true});
+                    if (await popupBtn.waitFor({state: "visible", timeout: 1_200}).then(() => true, () => false)) {
+                      await rtlPage.waitForTimeout(300);
+                      break;
+                    }
+                  }
+                }
+              } else if (route.isLaneView) {
+                await rtlPage.locator("main h4").first()
+                  .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+                  .catch(() => undefined);
+                await rtlPage.waitForTimeout(800);
+              } else {
+                await rtlPage.waitForTimeout(400);
+              }
+
+              const snapshot = await rtlPage.evaluate(() => {
+                const documentDir = document.documentElement.dir || "";
+                const documentLang = document.documentElement.lang || "";
+                const surfaceBackgroundStack: string[] = [];
+                const surfaceRoot = (document.querySelector("main") as HTMLElement | null) ?? document.body;
+                let cur: HTMLElement | null = surfaceRoot;
+                while (cur) {
+                  surfaceBackgroundStack.push(window.getComputedStyle(cur).backgroundColor);
+                  cur = cur.parentElement;
+                }
+                const horizontalOverflowPx = Math.max(
+                  0,
+                  Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth),
+                );
+                const visibleText = document.body?.innerText ?? "";
+
+                const headerCandidates = Array.from(
+                  document.querySelectorAll("header.MuiAppBar-root button, header.MuiAppBar-root a"),
+                ) as HTMLElement[];
+                const visibleHeaderEls: HTMLElement[] = [];
+                for (let i = 0; i < headerCandidates.length; i++) {
+                  const el = headerCandidates[i]!;
+                  const st = window.getComputedStyle(el);
+                  if (st.display === "none" || st.visibility === "hidden" || Number.parseFloat(st.opacity || "1") <= 0) {
+                    continue;
+                  }
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  visibleHeaderEls.push(el);
+                }
+                const headerControlBoxes: Array<{label: string; x: number; y: number; width: number; height: number}> = [];
+                for (let i = 0; i < visibleHeaderEls.length; i++) {
+                  const el = visibleHeaderEls[i]!;
+                  let isAncestorOfAnother = false;
+                  for (let j = 0; j < visibleHeaderEls.length; j++) {
+                    if (i !== j && el.contains(visibleHeaderEls[j]!)) {
+                      isAncestorOfAnother = true;
+                      break;
+                    }
+                  }
+                  if (isAncestorOfAnother) continue;
+                  const rect = el.getBoundingClientRect();
+                  const label = (
+                    el.getAttribute("data-testid") ||
+                    el.getAttribute("aria-label") ||
+                    (el.innerText || "").trim().slice(0, 24) ||
+                    el.tagName.toLowerCase()
+                  ).replace(/\s+/g, " ");
+                  headerControlBoxes.push({
+                    label,
+                    x: rect.left,
+                    y: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                  });
+                }
+
+                const contrastSelectors = [
+                  ".leaflet-popup-content a.popup-button",
+                  ".leaflet-popup-content .popup-button",
+                  "header.MuiAppBar-root button",
+                  "header.MuiAppBar-root a",
+                  "main h1",
+                  "main h2",
+                  "main h3",
+                  "main h4",
+                  "main h5",
+                  "main h6",
+                  "main [role='tab']",
+                  "main button",
+                  "main a",
+                ];
+                const seenElements = new Set<HTMLElement>();
+                const controlContrastSamples: Array<{
+                  label: string;
+                  foregroundColor: string;
+                  backgroundStack: string[];
+                }> = [];
+                for (let s = 0; s < contrastSelectors.length && controlContrastSamples.length < 16; s++) {
+                  const matches = Array.from(document.querySelectorAll(contrastSelectors[s]!)) as HTMLElement[];
+                  for (let m = 0; m < matches.length && controlContrastSamples.length < 16; m++) {
+                    const el = matches[m]!;
+                    if (seenElements.has(el)) continue;
+                    seenElements.add(el);
+                    if (
+                      el.hasAttribute("disabled") ||
+                      el.getAttribute("aria-disabled") === "true" ||
+                      el.classList.contains("Mui-disabled")
+                    ) {
+                      continue;
+                    }
+                    const st = window.getComputedStyle(el);
+                    if (
+                      st.display === "none" ||
+                      st.visibility === "hidden" ||
+                      Number.parseFloat(st.opacity || "1") < 0.5 ||
+                      st.color === "transparent" ||
+                      st.color === "rgba(0, 0, 0, 0)"
+                    ) {
+                      continue;
+                    }
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 8 || rect.height < 8) continue;
+                    const text = (el.innerText || "").replace(/\s+/g, " ").trim();
+                    if (text.length === 0) continue;
+                    const backgroundStack: string[] = [];
+                    let node: HTMLElement | null = el;
+                    while (node) {
+                      backgroundStack.push(window.getComputedStyle(node).backgroundColor);
+                      node = node.parentElement;
+                    }
+                    const tag = el.tagName.toLowerCase();
+                    const testId = el.getAttribute("data-testid");
+                    const label = testId
+                      ? `${tag}[${testId}]`
+                      : `${tag}("${text.slice(0, 28)}")`;
+                    controlContrastSamples.push({
+                      label,
+                      foregroundColor: st.color,
+                      backgroundStack,
+                    });
+                  }
+                }
+
+                return {
+                  documentDir,
+                  documentLang,
+                  surfaceBackgroundStack,
+                  horizontalOverflowPx,
+                  visibleText,
+                  headerControlBoxes,
+                  controlContrastSamples,
+                };
+              });
+
+              rtlSamples.push({
+                locale,
+                route: route.label,
+                width: RTL_DARK_MOBILE_VIEWPORT.width,
+                height: RTL_DARK_MOBILE_VIEWPORT.height,
+                documentDir: snapshot.documentDir,
+                documentLang: snapshot.documentLang,
+                surfaceBackgroundStack: snapshot.surfaceBackgroundStack,
+                horizontalOverflowPx: snapshot.horizontalOverflowPx,
+                controlContrastSamples: snapshot.controlContrastSamples as RtlControlContrastSample[],
+                headerControlBoxes: snapshot.headerControlBoxes as ControlBoundingBox[],
+                rawI18nKeys: findRawI18nNamespaceKeys(snapshot.visibleText),
+                corruptionTokens: findRenderedUiCorruptionTokens(snapshot.visibleText),
+              });
+            }
+          }
+        } finally {
+          try {
+            await this.goto(rtlPage, "/").catch(() => undefined);
+            const restored = await switchViewerLanguage(rtlPage, "en", "ltr", this.config.uiTimeoutMs);
+            restoredLang = restored.lang;
+            restoredDir = restored.dir;
+          } catch (err: unknown) {
+            console.warn(`[operator-journey-wan] failed to restore en/ltr after RTL sweep: ${describeError(err)}`);
+          }
+          await rtlPage.setViewportSize(DARK_MODE_DESKTOP_VIEWPORT).catch(() => undefined);
+          await rtlPage.emulateMedia({colorScheme: null}).catch(() => undefined);
+          rtlPage.off("pageerror", onRtlPageError);
+          rtlPage.off("response", onRtlResponse);
+          await rtlPage.close().catch(() => undefined);
+        }
+      },
+      {colorScheme: "dark", viewport: RTL_DARK_MOBILE_VIEWPORT},
+    );
+
+    const assessment = assessRtlDarkMobileSweep({
+      routes: rtlSamples,
+      restoredLang,
+      restoredDir,
+      pageErrorCount: rtlPageErrors,
+      http5xxCount: rtlHttp5xx,
+    });
+    return {
+      passed: assessment.passed,
+      observed: `${assessment.summary}; restored=${restoredLang || "unknown"}/${restoredDir || "unknown"}` +
+        (assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""),
+    };
+  });
+
+  await this.check({
+    scenario: "operator-journey-wan",
+    category: "cellular-reconnect-storm",
+    action: `cut CDP network (offline: true for ${CELLULAR_RECONNECT_OUTAGE_MS / 1000}s) then restore ${CELLULAR_RECONNECT_RESTORED_DOWN_MBPS} Mbps / ${CELLULAR_RECONNECT_RESTORED_LATENCY_MS} ms cellular without page reload`,
+    target: activeLane,
+    expected: `live HLS playback auto-recovers within ${CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS / 1000}s with zero manual reload (paused=false, readyState>=2, advance>=${CELLULAR_RECONNECT_MIN_ADVANCE_SEC}s, 0 error overlay), live telemetry/connection recovers Online, HTTP requests succeed with 0 5xx, and 0 page errors occur`,
+  }, async () => {
+    let preOutagePlaying = false;
+    let preOutageReadyState = 0;
+    let outageDurationMs = 0;
+    let pageReloaded = false;
+    let videoRecovered = false;
+    let recoveryDurationMs = 0;
+    let postReconnectPaused = true;
+    let postReconnectReadyState = 0;
+    let postReconnectAdvanceSec = 0;
+    let postReconnectErrorOverlayVisible = false;
+    let telemetryOnlineRecovered = false;
+    let postReconnectHttpSuccessCount = 0;
+    let postReconnectHttp5xxCount = 0;
+    let stormPageErrors = 0;
+    let preOutageWsFrames = 0;
+    let postReconnectWsFrames = 0;
+
+    await this.browser.withAuthenticatedUserContext(
+      this.config.oscarUsername,
+      this.config.oscarPassword,
+      async (stormCtx) => {
+        const stormPage = await stormCtx.newPage();
+        const stormCdp = await stormCtx.newCDPSession(stormPage);
+        let phase: "pre" | "outage" | "post" = "pre";
+
+        const onStormPageError = () => {
+          stormPageErrors++;
+        };
+        const onFrameNavigated = (frame: {parentFrame: () => unknown}) => {
+          if (frame.parentFrame() === null && phase !== "pre") {
+            pageReloaded = true;
+          }
+        };
+        const onStormResponse = (response: Response) => {
+          if (phase !== "post") return;
+          const status = response.status();
+          if (status >= 200 && status < 400) {
+            postReconnectHttpSuccessCount++;
+          } else if (status >= 500) {
+            postReconnectHttp5xxCount++;
+          }
+        };
+        const onWsFrameReceived = () => {
+          if (phase === "pre") preOutageWsFrames++;
+          else if (phase === "post") postReconnectWsFrames++;
+        };
+
+        stormPage.on("pageerror", onStormPageError);
+        stormPage.on("framenavigated", onFrameNavigated);
+        stormPage.on("response", onStormResponse);
+        stormCdp.on("Network.webSocketFrameReceived", onWsFrameReceived);
+        try {
+          await stormCdp.send("Network.enable");
+          if (wanProfile.enabled) {
+            await stormCdp.send("Network.emulateNetworkConditions", {
+              offline: false,
+              latency: wanProfile.latencyMs,
+              downloadThroughput: wanProfile.downloadBytesPerSec,
+              uploadThroughput: wanProfile.uploadBytesPerSec,
+            });
+          }
+
+          await this.goto(stormPage, `/lane-view/?name=${encodeURIComponent(activeLane)}`);
+          await this.waitForLiveVideoReady(stormPage, `${activeLane} cellular reconnect pre-outage HLS`, 15_000);
+          await stormPage.locator('[data-testid="live-video-preparing"]')
+            .waitFor({state: "hidden", timeout: 10_000})
+            .catch(() => undefined);
+          // Let pre-outage live WebSocket telemetry & HLS playback settle before cutting network.
+          await stormPage.waitForTimeout(2_000);
+
+          const video = stormPage.locator("video").first();
+          const preState = await video.evaluate((el: HTMLVideoElement) => {
+            (window as unknown as Record<string, unknown>).__oscarReconnectStormSentinel = "alive";
+            return {
+              paused: el.paused,
+              readyState: el.readyState,
+              currentTime: el.currentTime,
+            };
+          });
+          preOutagePlaying = !preState.paused && preState.readyState >= 2;
+          preOutageReadyState = preState.readyState;
+
+          // Simulate a complete 5-second cellular drop WITHOUT reloading the page.
+          phase = "outage";
+          const outageStartMs = Date.now();
+          await stormCdp.send("Network.emulateNetworkConditions", {
+            offline: true,
+            latency: 0,
+            downloadThroughput: 0,
+            uploadThroughput: 0,
+          });
+          await stormPage.waitForTimeout(CELLULAR_RECONNECT_OUTAGE_MS);
+          outageDurationMs = Date.now() - outageStartMs;
+
+          // Restore realistic 4 Mbps / 80 ms cellular connectivity WITHOUT reloading.
+          phase = "post";
+          const recoveryStartMs = Date.now();
+          await stormCdp.send("Network.emulateNetworkConditions", {
+            offline: false,
+            latency: CELLULAR_RECONNECT_RESTORED_LATENCY_MS,
+            downloadThroughput: Math.round((CELLULAR_RECONNECT_RESTORED_DOWN_MBPS * 1_000_000) / 8),
+            uploadThroughput: Math.round((CELLULAR_RECONNECT_RESTORED_UP_MBPS * 1_000_000) / 8),
+          });
+
+          const recoveryDeadlineMs = recoveryStartMs + CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS;
+          let baselineAfterReconnectTime = Number.NaN;
+          while (Date.now() < recoveryDeadlineMs) {
+            const errVisible = await stormPage.locator('[data-testid="live-video-error"]').isVisible().catch(() => false);
+            const prepVisible = await stormPage.locator('[data-testid="live-video-preparing"]').isVisible().catch(() => false);
+            const sample = await video.evaluate((el: HTMLVideoElement) => ({
+              paused: el.paused,
+              readyState: el.readyState,
+              currentTime: el.currentTime,
+            })).catch(() => ({paused: true, readyState: 0, currentTime: Number.NaN}));
+
+            if (!errVisible && !prepVisible && !sample.paused && sample.readyState >= 2) {
+              if (!Number.isFinite(baselineAfterReconnectTime) && Number.isFinite(sample.currentTime)) {
+                baselineAfterReconnectTime = sample.currentTime;
+              }
+              const advancedSinceReconnect =
+                Number.isFinite(baselineAfterReconnectTime) &&
+                Number.isFinite(sample.currentTime) &&
+                sample.currentTime - baselineAfterReconnectTime >= 0.5;
+              if (postReconnectHttpSuccessCount > 0 && advancedSinceReconnect) {
+                videoRecovered = true;
+                recoveryDurationMs = Date.now() - recoveryStartMs;
+                break;
+              }
+            }
+            await stormPage.waitForTimeout(500);
+          }
+          if (!videoRecovered) {
+            recoveryDurationMs = Date.now() - recoveryStartMs;
+          }
+
+          // Observe post-reconnect playback continuously to verify >= 2.0 s net advance beyond any pre-outage buffer.
+          let lastTime = await video.evaluate((el: HTMLVideoElement) => el.currentTime).catch(() => 0);
+          if (!Number.isFinite(lastTime)) lastTime = 0;
+          const obsStartMs = Date.now();
+          while (Date.now() - obsStartMs < CELLULAR_RECONNECT_OBSERVATION_MS) {
+            await stormPage.waitForTimeout(1_000);
+            const errVisible = await stormPage.locator('[data-testid="live-video-error"]').isVisible().catch(() => false);
+            if (errVisible) postReconnectErrorOverlayVisible = true;
+            const sample = await video.evaluate((el: HTMLVideoElement) => ({
+              paused: el.paused,
+              readyState: el.readyState,
+              currentTime: el.currentTime,
+            })).catch(() => ({paused: true, readyState: 0, currentTime: lastTime}));
+            postReconnectPaused = sample.paused;
+            postReconnectReadyState = sample.readyState;
+            if (Number.isFinite(sample.currentTime) && sample.currentTime > lastTime) {
+              postReconnectAdvanceSec += sample.currentTime - lastTime;
+            }
+            if (Number.isFinite(sample.currentTime)) {
+              lastTime = sample.currentTime;
+            }
+          }
+
+          const finalErrVisible = await stormPage.locator('[data-testid="live-video-error"]').isVisible().catch(() => false);
+          if (finalErrVisible) postReconnectErrorOverlayVisible = true;
+
+          // Verify the SPA document survived without reload and live ConSys connectivity is back Online.
+          const postOnlineCheck = await stormPage.evaluate(async () => {
+            const sentinelAlive =
+              (window as unknown as Record<string, unknown>).__oscarReconnectStormSentinel === "alive";
+            const navOnline = navigator.onLine === true;
+            let apiOk = false;
+            try {
+              const resp = await fetch("/sensorhub/api/datastreams?limit=1", {
+                credentials: "include",
+                cache: "no-store",
+              });
+              apiOk = resp.ok;
+            } catch {
+              apiOk = false;
+            }
+            const mainText = (document.querySelector("main")?.textContent ?? "").toLowerCase();
+            const stuckOfflineBanner = /\boffline\b|\bdisconnected\b/.test(
+              (document.querySelector("main h6")?.textContent ?? "").toLowerCase(),
+            );
+            return {sentinelAlive, navOnline, apiOk, stuckOfflineBanner, hasMainText: mainText.length > 0};
+          });
+
+          if (!postOnlineCheck.sentinelAlive) {
+            pageReloaded = true;
+          }
+          telemetryOnlineRecovered =
+            postOnlineCheck.navOnline &&
+            postOnlineCheck.apiOk &&
+            !postOnlineCheck.stuckOfflineBanner &&
+            postOnlineCheck.hasMainText;
+        } finally {
+          stormPage.off("pageerror", onStormPageError);
+          stormPage.off("framenavigated", onFrameNavigated);
+          stormPage.off("response", onStormResponse);
+          stormCdp.off("Network.webSocketFrameReceived", onWsFrameReceived);
+          await stormCdp.send("Network.emulateNetworkConditions", {
+            offline: false,
+            latency: wanProfile.enabled ? wanProfile.latencyMs : 0,
+            downloadThroughput: wanProfile.enabled ? wanProfile.downloadBytesPerSec : -1,
+            uploadThroughput: wanProfile.enabled ? wanProfile.uploadBytesPerSec : -1,
+          }).catch(() => undefined);
+          await stormCdp.send("Network.emulateNetworkConditions", {
+            offline: false,
+            latency: 0,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          }).catch(() => undefined);
+          await stormCdp.detach().catch(() => undefined);
+          await stormPage.close().catch(() => undefined);
+        }
+      },
+    );
+
+    const assessment = assessCellularReconnectStorm({
+      preOutagePlaying,
+      preOutageReadyState,
+      outageDurationMs,
+      pageReloaded,
+      videoRecovered,
+      recoveryDurationMs,
+      postReconnectPaused,
+      postReconnectReadyState,
+      postReconnectAdvanceSec,
+      postReconnectErrorOverlayVisible,
+      telemetryOnlineRecovered,
+      postReconnectHttpSuccessCount,
+      postReconnectHttp5xxCount,
+      pageErrorCount: stormPageErrors,
+      preOutageWsFrames,
+      postReconnectWsFrames,
+    });
+    return {
+      passed: assessment.passed,
+      observed: `${assessment.summary}${assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""}`,
+    };
+  });
+
+  await this.check({
+    scenario: "operator-journey-wan",
+    category: "swr-discovery-cache-invalidation",
+    action: "verify sessionStorage SWR discovery cache revalidation on stale fingerprint and clean purge on 401 + isolated logout",
+    target: `/lane-view/?name=${activeLane} (${DISCOVERY_CACHE_PREFIX}*)`,
+    expected: `${DISCOVERY_CACHE_PREFIX}* populates on initial load, stale sentinel fingerprint & marker are silently replaced by genuine live server metadata within <=${SWR_REVALIDATION_MAX_MS / 1000}s after reload, HTTP 401 and isolated Viewer logout each purge every ${DISCOVERY_CACHE_PREFIX}* key cleanly with 0 page/5xx errors`,
+  }, async () => {
+    let initialKeyCount = 0;
+    let initialFingerprint = "";
+    let sentinelInjected = false;
+    let reloadedCleanly = false;
+    let revalidatedWithinWindow = false;
+    let revalidationDurationMs = 0;
+    let postRevalidationFingerprint = "";
+    let sentinelMarkerCleared = false;
+    let timestampRefreshed = false;
+    let auth401Tested = false;
+    let keysBefore401 = 0;
+    let keysAfter401 = -1;
+    let logoutTested = false;
+    let keysBeforeLogout = 0;
+    let keysAfterLogout = -1;
+    let swrPageErrors = 0;
+    let swrHttp5xx = 0;
+
+    await this.browser.withAuthenticatedUserContext(
+      this.config.oscarUsername,
+      this.config.oscarPassword,
+      async (swrCtx) => {
+        const swrPage = await swrCtx.newPage();
+        const onSwrPageError = () => {
+          swrPageErrors++;
+        };
+        const onSwrResponse = (response: Response) => {
+          if (response.status() >= 500) swrHttp5xx++;
+        };
+        swrPage.on("pageerror", onSwrPageError);
+        swrPage.on("response", onSwrResponse);
+        try {
+          await this.goto(swrPage, `/lane-view/?name=${encodeURIComponent(activeLane)}`);
+          await swrPage.locator("header.MuiAppBar-root").first()
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+
+          // 1. Wait for initial cold load to populate sessionStorage oscar:discovery:v1:*
+          let targetKey = "";
+          const populateDeadlineMs = Date.now() + this.config.uiTimeoutMs;
+          while (Date.now() < populateDeadlineMs) {
+            const inspected = await swrPage.evaluate((prefix: string) => {
+              const keys: string[] = [];
+              let firstKey = "";
+              let firstFp = "";
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (!k || !k.startsWith(prefix)) continue;
+                keys.push(k);
+                if (!firstKey) {
+                  try {
+                    const parsed = JSON.parse(window.sessionStorage.getItem(k) ?? "null") as {
+                      v?: number;
+                      fingerprint?: string;
+                      snapshot?: {systems?: unknown[]; datastreams?: unknown[]; controlStreams?: unknown[]};
+                    } | null;
+                    if (
+                      parsed &&
+                      parsed.v === 1 &&
+                      typeof parsed.fingerprint === "string" &&
+                      parsed.snapshot &&
+                      Array.isArray(parsed.snapshot.systems)
+                    ) {
+                      firstKey = k;
+                      firstFp = parsed.fingerprint;
+                    }
+                  } catch {
+                    // Ignore malformed cache entry while polling
+                  }
+                }
+              }
+              return {count: keys.length, firstKey, firstFp};
+            }, DISCOVERY_CACHE_PREFIX);
+            if (inspected.count >= 1 && inspected.firstKey && inspected.firstFp) {
+              initialKeyCount = inspected.count;
+              targetKey = inspected.firstKey;
+              initialFingerprint = inspected.firstFp;
+              break;
+            }
+            await swrPage.waitForTimeout(250);
+          }
+
+          // 2. Mutate stored entry fingerprint + harmless synthetic marker while keeping ts fresh
+          let mutatedTs = 0;
+          if (targetKey) {
+            const injection = await swrPage.evaluate((args: {
+              prefix: string;
+              sentinelFp: string;
+              sentinelMarker: string;
+            }) => {
+              const nowTs = Date.now();
+              let injectedCount = 0;
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (!k || !k.startsWith(args.prefix)) continue;
+                const raw = window.sessionStorage.getItem(k);
+                if (!raw) continue;
+                const parsed = JSON.parse(raw) as {
+                  v: number;
+                  ts: number;
+                  fingerprint: string;
+                  snapshot: Record<string, unknown>;
+                };
+                parsed.ts = nowTs;
+                parsed.fingerprint = args.sentinelFp;
+                if (parsed.snapshot && typeof parsed.snapshot === "object") {
+                  parsed.snapshot.__swrRegressionMarker = args.sentinelMarker;
+                }
+                window.sessionStorage.setItem(k, JSON.stringify(parsed));
+                injectedCount++;
+              }
+              return {injectedCount, nowTs};
+            }, {
+              prefix: DISCOVERY_CACHE_PREFIX,
+              sentinelFp: SWR_STALE_SENTINEL_FINGERPRINT,
+              sentinelMarker: SWR_STALE_SENTINEL_MARKER,
+            });
+            sentinelInjected = injection.injectedCount >= 1;
+            mutatedTs = injection.nowTs;
+          }
+
+          // 3. Reload cleanly so warm read hydrates from mutated cache and triggers 3 s background SWR
+          const reloadResp = await swrPage.reload({waitUntil: "domcontentloaded"});
+          const swrStartMs = Date.now();
+          await swrPage.locator("header.MuiAppBar-root").first()
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          reloadedCleanly = (reloadResp?.status() ?? 0) >= 200 && (reloadResp?.status() ?? 0) < 400;
+
+          if (targetKey && sentinelInjected) {
+            const swrDeadlineMs = swrStartMs + SWR_REVALIDATION_MAX_MS;
+            while (Date.now() < swrDeadlineMs) {
+              const current = await swrPage.evaluate((key: string) => {
+                const raw = window.sessionStorage.getItem(key);
+                if (!raw) return null;
+                try {
+                  const parsed = JSON.parse(raw) as {
+                    ts?: number;
+                    fingerprint?: string;
+                    snapshot?: Record<string, unknown>;
+                  };
+                  return {
+                    ts: typeof parsed.ts === "number" ? parsed.ts : 0,
+                    fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : "",
+                    hasMarker: Boolean(
+                      parsed.snapshot &&
+                      typeof parsed.snapshot === "object" &&
+                      "__swrRegressionMarker" in parsed.snapshot,
+                    ),
+                  };
+                } catch {
+                  return null;
+                }
+              }, targetKey);
+
+              if (current) {
+                postRevalidationFingerprint = current.fingerprint;
+                sentinelMarkerCleared = !current.hasMarker;
+                timestampRefreshed = current.ts > mutatedTs;
+                if (
+                  current.fingerprint !== SWR_STALE_SENTINEL_FINGERPRINT &&
+                  isValidDiscoveryFingerprint(current.fingerprint) &&
+                  sentinelMarkerCleared &&
+                  timestampRefreshed
+                ) {
+                  revalidatedWithinWindow = true;
+                  revalidationDurationMs = Date.now() - swrStartMs;
+                  break;
+                }
+              }
+              await swrPage.waitForTimeout(250);
+            }
+            if (!revalidatedWithinWindow) {
+              revalidationDurationMs = Date.now() - swrStartMs;
+            }
+          }
+
+          // 4. Verify HTTP 401 on a same-origin /sensorhub/* fetch clears oscar:discovery:v1:* immediately
+          keysBefore401 = await swrPage.evaluate((prefix: string) => {
+            let count = 0;
+            for (let i = 0; i < window.sessionStorage.length; i++) {
+              const k = window.sessionStorage.key(i);
+              if (k && k.startsWith(prefix)) count++;
+            }
+            return count;
+          }, DISCOVERY_CACHE_PREFIX);
+
+          if (keysBefore401 >= 1) {
+            const routePattern = "**/sensorhub/api/systems*";
+            await swrPage.route(routePattern, async (route) => {
+              await route.fulfill({
+                status: 401,
+                contentType: "application/json",
+                body: JSON.stringify({error: "Unauthorized"}),
+              });
+            });
+            try {
+              const status401 = await swrPage.evaluate(async () => {
+                try {
+                  const res = await window.fetch("/sensorhub/api/systems?limit=1", {
+                    credentials: "include",
+                    cache: "no-store",
+                  });
+                  return res.status;
+                } catch {
+                  return 0;
+                }
+              });
+              auth401Tested = status401 === 401;
+              await swrPage.waitForTimeout(200);
+              keysAfter401 = await swrPage.evaluate((prefix: string) => {
+                let count = 0;
+                for (let i = 0; i < window.sessionStorage.length; i++) {
+                  const k = window.sessionStorage.key(i);
+                  if (k && k.startsWith(prefix)) count++;
+                }
+                return count;
+              }, DISCOVERY_CACHE_PREFIX);
+            } finally {
+              await swrPage.unroute(routePattern).catch(() => undefined);
+            }
+          }
+
+          // 5. Repopulate cache cleanly in the isolated context, then exercise real Viewer UI Logout
+          await this.goto(swrPage, "/");
+          await swrPage.locator("header.MuiAppBar-root").first()
+            .waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+          const repopDeadlineMs = Date.now() + this.config.uiTimeoutMs;
+          while (Date.now() < repopDeadlineMs) {
+            keysBeforeLogout = await swrPage.evaluate((prefix: string) => {
+              let count = 0;
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (k && k.startsWith(prefix)) count++;
+              }
+              return count;
+            }, DISCOVERY_CACHE_PREFIX);
+            if (keysBeforeLogout >= 1) break;
+            await swrPage.waitForTimeout(250);
+          }
+
+          const desktopLogoutBtn = swrPage
+            .locator("header.MuiAppBar-root button")
+            .filter({hasText: /^log\s*out$/i})
+            .first();
+          let clickedLogout = false;
+          if (await desktopLogoutBtn.isVisible().catch(() => false)) {
+            await Promise.all([
+              swrPage.waitForURL(/\/login/, {timeout: this.config.uiTimeoutMs}).catch(() => undefined),
+              desktopLogoutBtn.click(),
+            ]);
+            clickedLogout = true;
+          } else {
+            const drawerLogoutBtn = swrPage.locator('[data-testid="drawer-logout-btn"]').first();
+            if (!(await drawerLogoutBtn.isVisible().catch(() => false))) {
+              await swrPage.locator('header.MuiAppBar-root button[aria-label]').first().click().catch(() => undefined);
+            }
+            if (await drawerLogoutBtn.isVisible().catch(() => false)) {
+              await Promise.all([
+                swrPage.waitForURL(/\/login/, {timeout: this.config.uiTimeoutMs}).catch(() => undefined),
+                drawerLogoutBtn.click(),
+              ]);
+              clickedLogout = true;
+            }
+          }
+          if (clickedLogout) {
+            logoutTested = true;
+            await swrPage.waitForTimeout(300);
+            keysAfterLogout = await swrPage.evaluate((prefix: string) => {
+              let count = 0;
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (k && k.startsWith(prefix)) count++;
+              }
+              return count;
+            }, DISCOVERY_CACHE_PREFIX);
+          }
+        } finally {
+          swrPage.off("pageerror", onSwrPageError);
+          swrPage.off("response", onSwrResponse);
+          await swrPage.close().catch(() => undefined);
+        }
+      },
+    );
+
+    const assessment = assessSwrDiscoveryCacheInvalidation({
+      initialKeyCount,
+      initialFingerprint,
+      sentinelInjected,
+      reloadedCleanly,
+      revalidatedWithinWindow,
+      revalidationDurationMs,
+      postRevalidationFingerprint,
+      sentinelMarkerCleared,
+      timestampRefreshed,
+      auth401Tested,
+      keysBefore401,
+      keysAfter401,
+      logoutTested,
+      keysBeforeLogout,
+      keysAfterLogout,
+      pageErrorCount: swrPageErrors,
+      http5xxCount: swrHttp5xx,
     });
     return {
       passed: assessment.passed,

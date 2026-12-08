@@ -9,7 +9,16 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "../browser.js";
 import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
+import {isWindowsReleasePath} from "../config.js";
 import {sshMuxOptions} from "../ssh-mux.js";
+import {
+  assessStoppedHostContainerQuiescence,
+  buildWindowsStartDeploymentCommand,
+  buildWindowsStopQuiescenceCommand,
+  parseWindowsStopQuiescenceOutput,
+  WINDOWS_STOP_BRIDGE_PROJECTS,
+  type StoppedHostContainerQuiescenceObservation,
+} from "../windows-stop-quiescence.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -2003,4 +2012,125 @@ export async function measureConSysQueryLatencies(this: ScenarioRunnerHost, page
     unboundedWindowNonArchivedMs: windowNa.ms,
     fiftyLaneBurstMs,
   };
+}
+
+/**
+ * Opt-in Windows 11 host lifecycle guard (`ORNL/oscar#234`): executes `oscar.bat stop`
+ * on a disposable Windows target, monitors Docker containers and events over an idle
+ * quiescence window to prove zero `com.docker.compose.project=oscar` containers keep
+ * running/flapping and zero Windows bridge helpers (`oscar-usb-backup`,
+ * `oscar-sandbox-bridge`, `oscar-update-bridge`, `oscar-host-admin-bridge`) spawn,
+ * then unconditionally restores the deployment via `oscar.bat start` in `finally`.
+ */
+export async function windowsStopQuiescence(this: ScenarioRunnerHost): Promise<void> {
+  const meta: CheckMetadata = {
+    scenario: "windows-stop-quiescence",
+    category: "windows-lifecycle",
+    action: "run oscar.bat stop and verify stopped-host container quiescence across primary and Windows bridge helpers",
+    target: this.config.oscarSshTarget ?? this.config.targetHost,
+    expected: `oscar.bat stop exits 0, zero com.docker.compose.project=oscar containers stay active or flap, zero Windows bridge containers (${WINDOWS_STOP_BRIDGE_PROJECTS.join(", ")}) spawn during the idle window, and oscar.bat start restores service cleanly`,
+  };
+
+  if (this.config.windowsStopQuiescenceWorkflow === "disabled") {
+    this.skip(meta, "WINDOWS_STOP_QUIESCENCE_WORKFLOW=disabled (opt-in disposable Windows host guard)");
+    return;
+  }
+
+  const releaseDir = this.config.oscarReleaseDirectory;
+  const sshTarget = this.config.oscarSshTarget;
+  if (!sshTarget || !isWindowsReleasePath(releaseDir)) {
+    if (this.config.windowsStopQuiescenceWorkflow === "auto") {
+      this.skip(
+        meta,
+        "skipped on non-Windows host (requires OSCAR_SSH_TARGET and Windows OSCAR_RELEASE_DIR)",
+      );
+      return;
+    }
+    this.reporter.outcome(
+      meta.scenario,
+      meta.category,
+      meta.action,
+      meta.target,
+      meta.expected,
+      `missing Windows SSH target or release directory (ssh=${sshTarget ?? "unset"}, dir=${releaseDir ?? "unset"})`,
+      "incorrect",
+      0,
+    );
+    return;
+  }
+
+  const runSshPowerShell = async (encodedCmd: string, timeoutMs: number): Promise<{stdout: string; stderr: string}> => {
+    const sshArgs = [
+      "-o", "BatchMode=yes",
+      "-o", "StrictHostKeyChecking=yes",
+      "-o", "ConnectTimeout=15",
+      ...(this.config.sshIdentityFile ? ["-i", this.config.sshIdentityFile] : []),
+      ...sshMuxOptions(sshTarget, this.config.sshIdentityFile),
+      sshTarget,
+      encodedCmd,
+    ];
+    return execFileAsync("ssh", sshArgs, {timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024});
+  };
+
+  await this.check(meta, async () => {
+    const windowMs = this.config.windowsStopQuiescenceWindowMs;
+    const stopCommand = buildWindowsStopQuiescenceCommand(releaseDir!, {windowMs});
+    const startCommand = buildWindowsStartDeploymentCommand(releaseDir!);
+    let capturedStdout = "";
+    let restartSucceeded = false;
+
+    this.metrics.setPhase("windows-stop-quiescence-disruption");
+    try {
+      await this.browser.withExpectedDisruptionPhase(async () => {
+        try {
+          const {stdout} = await runSshPowerShell(stopCommand, windowMs + 180_000);
+          capturedStdout = stdout;
+        } finally {
+          // Always restore the stopped Windows deployment via oscar.bat start.
+          try {
+            await runSshPowerShell(startCommand, 180_000);
+            const readyDeadline = Date.now() + 90_000;
+            while (Date.now() < readyDeadline) {
+              try {
+                const probe = await this.browser.unauthenticatedOscarGet("/login");
+                if (probe.status >= 200 && probe.status < 500) {
+                  restartSucceeded = true;
+                  break;
+                }
+              } catch {
+                // Gateway still starting
+              }
+              await sleep(2_000);
+            }
+          } catch (restartErr: unknown) {
+            this.reporter.error(
+              "windows-stop-quiescence",
+              "restart-restore",
+              restartErr,
+            );
+          }
+        }
+      });
+    } finally {
+      this.metrics.setPhase("windows-stop-quiescence-post");
+    }
+
+    const parsedObs: StoppedHostContainerQuiescenceObservation | null = capturedStdout
+      ? parseWindowsStopQuiescenceOutput(capturedStdout)
+      : null;
+    if (!parsedObs) {
+      return {
+        passed: false,
+        observed: `windows stop quiescence probe produced no parseable output; restartOk=${restartSucceeded}`,
+      };
+    }
+    const assessment = assessStoppedHostContainerQuiescence(
+      {...parsedObs, restartSucceeded},
+      {minWindowMs: Math.min(windowMs, 5_000)},
+    );
+    return {
+      passed: assessment.passed,
+      observed: `${assessment.summary}${assessment.failures.length ? ` | failures=${assessment.failures.join("; ")}` : ""}`,
+    };
+  });
 }

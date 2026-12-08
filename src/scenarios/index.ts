@@ -278,6 +278,7 @@ import {
   storageHealth as _storageHealth,
   storageLifecycle as _storageLifecycle,
   storageRestoreDrill as _storageRestoreDrill,
+  windowsStopQuiescence as _windowsStopQuiescence,
   measureConSysQueryLatencies as _measureConSysQueryLatencies,
 } from "./storage.js";
 import {
@@ -362,6 +363,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
   async storageHealth(): Promise<void> { return _storageHealth.call(this); }
   async storageLifecycle(): Promise<void> { return _storageLifecycle.call(this); }
   async storageRestoreDrill(): Promise<void> { return _storageRestoreDrill.call(this); }
+  async windowsStopQuiescence(): Promise<void> { return _windowsStopQuiescence.call(this); }
   async measureConSysQueryLatencies(page: Page): Promise<{
     allSucceeded: boolean;
     datastreamsListMs: number;
@@ -444,6 +446,9 @@ export class RegressionScenarios extends RegressionScenariosBase {
     if (this.config.profile === "smoke" && this.config.scenarioFilter.has("academy-multi-tenant")) {
       await this.scenario("academy-multi-tenant", () => this.academyMultiTenant());
     }
+    if (this.config.profile === "smoke" && this.config.scenarioFilter.has("windows-stop-quiescence")) {
+      await this.scenario("windows-stop-quiescence", () => this.windowsStopQuiescence());
+    }
   }
 
   /** Windows 11 + WSL 2 acceptance profile: cross-platform UI, API, diagnostics, extensions, Cargo UFF, 10-year scale, concurrency & optional live adjudication parity. */
@@ -504,6 +509,11 @@ export class RegressionScenarios extends RegressionScenariosBase {
           "[scenario] adjudication omitted in read-only windows-acceptance (set RPM_EMULATOR_TARGET_ACK and RPM_LANE_MAPPING_ACK to enable reserved-lane bulk adjudication on Windows)\n",
         );
       }
+    }
+
+    if (this.config.windowsStopQuiescenceWorkflow !== "disabled" ||
+        this.config.scenarioFilter.has("windows-stop-quiescence")) {
+      await this.scenario("windows-stop-quiescence", () => this.windowsStopQuiescence());
     }
   }
 
@@ -572,6 +582,10 @@ export class RegressionScenarios extends RegressionScenariosBase {
             // make an orphan check nondeterministic.
             await this.scenario("storage-lifecycle", () => this.storageLifecycle());
           }
+        }
+        if (this.config.windowsStopQuiescenceWorkflow !== "disabled" ||
+            this.config.scenarioFilter.has("windows-stop-quiescence")) {
+          await this.scenario("windows-stop-quiescence", () => this.windowsStopQuiescence());
         }
       } finally {
         await this.restoreReservedLane();

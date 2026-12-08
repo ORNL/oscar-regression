@@ -1109,3 +1109,493 @@ export function assessMidStartupAbrStepDown(
       `errOverlays=${obs.fatalErrorOverlayCount}; pageErr=${obs.pageErrorCount}; http5xx=${obs.http5xxCount}`,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 1. Combined RTL (ar & ur) + Dark Mode + Mobile (412x915) E2E Matrix Oracle
+// ---------------------------------------------------------------------------
+
+export const RTL_DARK_MOBILE_LOCALES = ["ar", "ur"] as const;
+export const RTL_DARK_MOBILE_VIEWPORT = DARK_MODE_MOBILE_VIEWPORT;
+export const RTL_DARK_MOBILE_MIN_CONTRAST_RATIO = DARK_MODE_MIN_CONTRAST_RATIO;
+export const RTL_DARK_MOBILE_MAX_SURFACE_LUMINANCE = DARK_MODE_MAX_SURFACE_LUMINANCE;
+export const RTL_DARK_MOBILE_MAX_OVERFLOW_PX = DARK_MODE_MAX_OVERFLOW_PX;
+export const RTL_DARK_MOBILE_MAX_OVERLAP_PX = 4;
+
+const RAW_I18N_NAMESPACE_KEY_PATTERN =
+  /(?<![A-Za-z0-9_/-])\b(?:ui|help|diagnostics|rules|training|admin)\.[a-z0-9_.-]+\b/gi;
+const NON_I18N_FILENAME_SUFFIX_PATTERN =
+  /\.(?:json|js|mjs|cjs|ts|tsx|css|html|xml|yaml|yml|csv|pdf|png|jpg|jpeg|svg|jar|zip|gz|tar|mp4|m3u8|pmtiles)$/i;
+
+/**
+ * Scans rendered page copy for untranslated dot-namespaced i18n keys matching
+ * `/\b(?:ui|help|diagnostics|rules|training|admin)\.[a-z0-9_.-]+\b/i` while
+ * avoiding false positives on hyphenated filenames such as `diagnostics-rules.json`.
+ */
+export function findRawI18nNamespaceKeys(visibleText: string): string[] {
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  for (const match of visibleText.matchAll(RAW_I18N_NAMESPACE_KEY_PATTERN)) {
+    const token = match[0] ?? "";
+    if (!token || NON_I18N_FILENAME_SUFFIX_PATTERN.test(token)) continue;
+    const lowered = token.toLowerCase();
+    if (!seen.has(lowered)) {
+      seen.add(lowered);
+      hits.push(token);
+    }
+  }
+  return hits;
+}
+
+export interface ControlBoundingBox {
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Detects pairs of visible header/navigation controls whose bounding boxes overlap
+ * by strictly more than `maxOverlapPx` along both horizontal and vertical axes.
+ */
+export function findOverlappingControlBoxes(
+  boxes: readonly ControlBoundingBox[],
+  maxOverlapPx = RTL_DARK_MOBILE_MAX_OVERLAP_PX,
+): string[] {
+  const overlaps: string[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const a = boxes[i]!;
+    if (
+      !Number.isFinite(a.x) || !Number.isFinite(a.y) ||
+      !Number.isFinite(a.width) || !Number.isFinite(a.height) ||
+      a.width <= 0 || a.height <= 0
+    ) {
+      continue;
+    }
+    const aRight = a.x + a.width;
+    const aBottom = a.y + a.height;
+    for (let j = i + 1; j < boxes.length; j++) {
+      const b = boxes[j]!;
+      if (
+        !Number.isFinite(b.x) || !Number.isFinite(b.y) ||
+        !Number.isFinite(b.width) || !Number.isFinite(b.height) ||
+        b.width <= 0 || b.height <= 0
+      ) {
+        continue;
+      }
+      const overlapX = Math.min(aRight, b.x + b.width) - Math.max(a.x, b.x);
+      const overlapY = Math.min(aBottom, b.y + b.height) - Math.max(a.y, b.y);
+      if (overlapX > maxOverlapPx && overlapY > maxOverlapPx) {
+        overlaps.push(
+          `${a.label}<->${b.label}(${Math.round(overlapX)}x${Math.round(overlapY)}px)`,
+        );
+      }
+    }
+  }
+  return overlaps;
+}
+
+export interface RtlControlContrastSample {
+  label: string;
+  foregroundColor: string;
+  backgroundStack: readonly string[];
+}
+
+export interface RtlDarkMobileRouteSample {
+  locale: string;
+  route: string;
+  width: number;
+  height: number;
+  documentDir: string;
+  documentLang: string;
+  surfaceBackgroundStack: readonly string[];
+  horizontalOverflowPx: number;
+  controlContrastSamples: readonly RtlControlContrastSample[];
+  headerControlBoxes: readonly ControlBoundingBox[];
+  rawI18nKeys?: readonly string[];
+  corruptionTokens?: readonly string[];
+}
+
+export interface RtlDarkMobileSweepObservation {
+  routes: readonly RtlDarkMobileRouteSample[];
+  restoredLang?: string;
+  restoredDir?: string;
+  pageErrorCount: number;
+  http5xxCount: number;
+}
+
+export function assessRtlDarkMobileSweep(
+  obs: RtlDarkMobileSweepObservation,
+  options?: {
+    requiredLocales?: readonly string[];
+    minContrastRatio?: number;
+    maxSurfaceLuminance?: number;
+    maxOverflowPx?: number;
+    maxOverlapPx?: number;
+  },
+): OracleAssessment {
+  const requiredLocales = options?.requiredLocales ?? RTL_DARK_MOBILE_LOCALES;
+  const minContrastRatio = options?.minContrastRatio ?? RTL_DARK_MOBILE_MIN_CONTRAST_RATIO;
+  const maxSurfaceLuminance = options?.maxSurfaceLuminance ?? RTL_DARK_MOBILE_MAX_SURFACE_LUMINANCE;
+  const maxOverflowPx = options?.maxOverflowPx ?? RTL_DARK_MOBILE_MAX_OVERFLOW_PX;
+  const maxOverlapPx = options?.maxOverlapPx ?? RTL_DARK_MOBILE_MAX_OVERLAP_PX;
+  const failures: string[] = [];
+
+  if (obs.routes.length === 0) {
+    failures.push("no RTL dark-mode mobile routes sampled");
+  }
+
+  const seenLocales = new Set<string>();
+  let maxObservedSurfaceLum = 0;
+  let minObservedContrast = Number.POSITIVE_INFINITY;
+  let maxObservedOverflow = 0;
+  let totalControlSamples = 0;
+  let totalOverlapViolations = 0;
+  let totalRawI18nKeys = 0;
+
+  for (const sample of obs.routes) {
+    const localeLower = sample.locale.trim().toLowerCase();
+    if (localeLower) seenLocales.add(localeLower);
+    const tag = `${sample.locale}(${sample.width}x${sample.height}) ${sample.route}`;
+
+    if (sample.documentDir.trim().toLowerCase() !== "rtl") {
+      failures.push(`${tag} document.documentElement.dir="${sample.documentDir}" !== "rtl"`);
+    }
+    if (!sample.documentLang.trim().toLowerCase().startsWith(localeLower)) {
+      failures.push(`${tag} document.documentElement.lang="${sample.documentLang}" does not start with "${sample.locale}"`);
+    }
+
+    const surfaceColor = resolveEffectiveBackground(sample.surfaceBackgroundStack);
+    const surfaceLum = computeRelativeLuminance(surfaceColor);
+    if (!Number.isFinite(surfaceLum)) {
+      failures.push(`${tag} dark surface luminance could not be computed`);
+    } else {
+      if (surfaceLum > maxObservedSurfaceLum) maxObservedSurfaceLum = surfaceLum;
+      if (surfaceLum >= maxSurfaceLuminance) {
+        failures.push(`${tag} dark surface luminance=${surfaceLum.toFixed(3)} >= ${maxSurfaceLuminance}`);
+      }
+    }
+
+    if (!Number.isFinite(sample.horizontalOverflowPx)) {
+      failures.push(`${tag} invalid horizontalOverflowPx`);
+    } else {
+      if (sample.horizontalOverflowPx > maxObservedOverflow) {
+        maxObservedOverflow = sample.horizontalOverflowPx;
+      }
+      if (sample.horizontalOverflowPx > maxOverflowPx) {
+        failures.push(`${tag} horizontalOverflowPx=${sample.horizontalOverflowPx} > ${maxOverflowPx}`);
+      }
+    }
+
+    if (sample.controlContrastSamples.length === 0) {
+      failures.push(`${tag} no visible controls sampled for WCAG AA contrast`);
+    } else {
+      for (const ctrl of sample.controlContrastSamples) {
+        totalControlSamples++;
+        const effectiveBg = resolveEffectiveBackground(ctrl.backgroundStack);
+        const contrast = computeWcagContrastRatio(ctrl.foregroundColor, effectiveBg);
+        if (!Number.isFinite(contrast)) {
+          failures.push(`${tag} control "${ctrl.label}" contrast could not be computed (fg="${ctrl.foregroundColor}")`);
+        } else {
+          if (contrast < minObservedContrast) minObservedContrast = contrast;
+          if (contrast < minContrastRatio) {
+            failures.push(
+              `${tag} control "${ctrl.label}" contrast=${contrast.toFixed(2)}:1 < ${minContrastRatio}:1 ` +
+              `(fg="${ctrl.foregroundColor}", bg=rgb(${Math.round(effectiveBg.r)},${Math.round(effectiveBg.g)},${Math.round(effectiveBg.b)}))`,
+            );
+          }
+        }
+      }
+    }
+
+    const overlaps = findOverlappingControlBoxes(sample.headerControlBoxes, maxOverlapPx);
+    if (overlaps.length > 0) {
+      totalOverlapViolations += overlaps.length;
+      failures.push(`${tag} overlapping header/nav controls: ${overlaps.slice(0, 4).join(", ")}`);
+    }
+
+    if (sample.rawI18nKeys && sample.rawI18nKeys.length > 0) {
+      totalRawI18nKeys += sample.rawI18nKeys.length;
+      failures.push(`${tag} untranslated raw i18n keys: ${sample.rawI18nKeys.slice(0, 6).join(", ")}`);
+    }
+
+    if (sample.corruptionTokens && sample.corruptionTokens.length > 0) {
+      failures.push(`${tag} UI corruption tokens=${sample.corruptionTokens.join(",")}`);
+    }
+  }
+
+  for (const requiredLocale of requiredLocales) {
+    if (!seenLocales.has(requiredLocale.toLowerCase())) {
+      failures.push(`missing required RTL locale "${requiredLocale}"`);
+    }
+  }
+
+  if (obs.restoredLang !== undefined && !obs.restoredLang.trim().toLowerCase().startsWith("en")) {
+    failures.push(`restoredLang="${obs.restoredLang}" did not return to "en"`);
+  }
+  if (obs.restoredDir !== undefined && obs.restoredDir.trim().toLowerCase() !== "ltr") {
+    failures.push(`restoredDir="${obs.restoredDir}" did not return to "ltr"`);
+  }
+  if (obs.pageErrorCount > 0) {
+    failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
+  }
+  if (obs.http5xxCount > 0) {
+    failures.push(`http5xxCount=${obs.http5xxCount} > 0`);
+  }
+
+  const contrastText = Number.isFinite(minObservedContrast)
+    ? `${minObservedContrast.toFixed(2)}:1`
+    : "none";
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: `routes=${obs.routes.length}; locales=${[...seenLocales].sort().join(",") || "none"}; ` +
+      `controls=${totalControlSamples}; maxSurfaceLum=${maxObservedSurfaceLum.toFixed(3)}; ` +
+      `minContrast=${contrastText}; maxOverflow=${maxObservedOverflow}px; ` +
+      `overlaps=${totalOverlapViolations}; rawI18nKeys=${totalRawI18nKeys}; ` +
+      `pageErr=${obs.pageErrorCount}; http5xx=${obs.http5xxCount}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cellular Drop / Reconnect Storm E2E Oracle (5s offline -> online)
+// ---------------------------------------------------------------------------
+
+export const CELLULAR_RECONNECT_OUTAGE_MS = 5_000;
+export const CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS = 30_000;
+export const CELLULAR_RECONNECT_OBSERVATION_MS = 8_000;
+export const CELLULAR_RECONNECT_MIN_ADVANCE_SEC = 2.0;
+export const CELLULAR_RECONNECT_RESTORED_DOWN_MBPS = 4;
+export const CELLULAR_RECONNECT_RESTORED_UP_MBPS = 2;
+export const CELLULAR_RECONNECT_RESTORED_LATENCY_MS = 80;
+
+export interface CellularReconnectStormObservation {
+  preOutagePlaying: boolean;
+  preOutageReadyState: number;
+  outageDurationMs: number;
+  pageReloaded: boolean;
+  videoRecovered: boolean;
+  recoveryDurationMs: number;
+  postReconnectPaused: boolean;
+  postReconnectReadyState: number;
+  postReconnectAdvanceSec: number;
+  postReconnectErrorOverlayVisible: boolean;
+  telemetryOnlineRecovered: boolean;
+  postReconnectHttpSuccessCount: number;
+  postReconnectHttp5xxCount: number;
+  pageErrorCount: number;
+  preOutageWsFrames?: number;
+  postReconnectWsFrames?: number;
+  emulatorTriggerAttempted?: boolean;
+  emulatorPostReconnectObserved?: boolean;
+}
+
+export function assessCellularReconnectStorm(
+  obs: CellularReconnectStormObservation,
+  options?: {
+    minOutageMs?: number;
+    maxRecoveryTimeoutMs?: number;
+    minAdvanceSec?: number;
+  },
+): OracleAssessment {
+  const minOutageMs = options?.minOutageMs ?? (CELLULAR_RECONNECT_OUTAGE_MS - 250);
+  const maxRecoveryTimeoutMs = options?.maxRecoveryTimeoutMs ?? CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS;
+  const minAdvanceSec = options?.minAdvanceSec ?? CELLULAR_RECONNECT_MIN_ADVANCE_SEC;
+  const failures: string[] = [];
+
+  if (!obs.preOutagePlaying) {
+    failures.push("live HLS video was not actively playing before cellular outage");
+  }
+  if (!Number.isFinite(obs.preOutageReadyState) || obs.preOutageReadyState < 2) {
+    failures.push(`preOutageReadyState=${obs.preOutageReadyState} < 2`);
+  }
+  if (!Number.isFinite(obs.outageDurationMs) || obs.outageDurationMs < minOutageMs) {
+    failures.push(`outageDurationMs=${obs.outageDurationMs} < ${minOutageMs}`);
+  }
+  if (obs.pageReloaded) {
+    failures.push("page reloaded during cellular outage/reconnect (must recover in-place without reload)");
+  }
+  if (!obs.videoRecovered) {
+    failures.push(`live HLS video failed to auto-recover within ${maxRecoveryTimeoutMs}ms after reconnect`);
+  }
+  if (!Number.isFinite(obs.recoveryDurationMs) || obs.recoveryDurationMs < 0) {
+    failures.push(`recoveryDurationMs=${obs.recoveryDurationMs} invalid`);
+  } else if (obs.recoveryDurationMs > maxRecoveryTimeoutMs) {
+    failures.push(`recoveryDurationMs=${obs.recoveryDurationMs} > ${maxRecoveryTimeoutMs}`);
+  }
+  if (obs.postReconnectPaused) {
+    failures.push(`video remained paused after reconnect (readyState=${obs.postReconnectReadyState})`);
+  }
+  if (!Number.isFinite(obs.postReconnectReadyState) || obs.postReconnectReadyState < 2) {
+    failures.push(`postReconnectReadyState=${obs.postReconnectReadyState} < 2`);
+  }
+  if (!Number.isFinite(obs.postReconnectAdvanceSec) || obs.postReconnectAdvanceSec < minAdvanceSec) {
+    failures.push(`postReconnectAdvanceSec=${obs.postReconnectAdvanceSec.toFixed(1)} < ${minAdvanceSec}`);
+  }
+  if (obs.postReconnectErrorOverlayVisible) {
+    failures.push("live-video-error overlay remained visible after reconnect");
+  }
+  if (!obs.telemetryOnlineRecovered) {
+    failures.push("live telemetry / connection state did not recover to Online after reconnect");
+  }
+  if (
+    obs.preOutageWsFrames !== undefined &&
+    obs.preOutageWsFrames > 0 &&
+    (obs.postReconnectWsFrames ?? 0) <= 0
+  ) {
+    failures.push(
+      `live WebSocket telemetry did not resume after reconnect (preOutageWsFrames=${obs.preOutageWsFrames}, postReconnectWsFrames=${obs.postReconnectWsFrames ?? 0})`,
+    );
+  }
+  if (!Number.isFinite(obs.postReconnectHttpSuccessCount) || obs.postReconnectHttpSuccessCount <= 0) {
+    failures.push(`postReconnectHttpSuccessCount=${obs.postReconnectHttpSuccessCount} <= 0`);
+  }
+  if (obs.postReconnectHttp5xxCount > 0) {
+    failures.push(`postReconnectHttp5xxCount=${obs.postReconnectHttp5xxCount} > 0`);
+  }
+  if (obs.pageErrorCount > 0) {
+    failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
+  }
+  if (obs.emulatorTriggerAttempted && obs.emulatorPostReconnectObserved === false) {
+    failures.push("post-reconnect emulator telemetry/event was not observed on Viewer");
+  }
+
+  const wsSummary = obs.preOutageWsFrames !== undefined
+    ? `; wsFrames=${obs.preOutageWsFrames}->${obs.postReconnectWsFrames ?? 0}`
+    : "";
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: `outage=${Math.round(obs.outageDurationMs)}ms; reloaded=${obs.pageReloaded}; ` +
+      `recovered=${obs.videoRecovered}(${Math.round(obs.recoveryDurationMs)}ms); ` +
+      `paused=${obs.postReconnectPaused}; readyState=${obs.postReconnectReadyState}; ` +
+      `advance=${obs.postReconnectAdvanceSec.toFixed(1)}s; online=${obs.telemetryOnlineRecovered}${wsSummary}; ` +
+      `httpOk=${obs.postReconnectHttpSuccessCount}; http5xx=${obs.postReconnectHttp5xxCount}; ` +
+      `errOverlay=${obs.postReconnectErrorOverlayVisible}; pageErr=${obs.pageErrorCount}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. SWR Discovery-Cache Invalidation E2E Oracle
+// ---------------------------------------------------------------------------
+
+export const DISCOVERY_CACHE_PREFIX = "oscar:discovery:v1:";
+export const SWR_REVALIDATE_DELAY_MS = 3_000;
+export const SWR_REVALIDATION_MAX_MS = 12_000;
+export const SWR_STALE_SENTINEL_FINGERPRINT =
+  "0:deadbeef00000000:0:deadbeef00000000:0:deadbeef00000000";
+export const SWR_STALE_SENTINEL_MARKER = "oscar-regression-swr-stale-sentinel";
+
+const DISCOVERY_FINGERPRINT_PATTERN =
+  /^\d+:[0-9a-f]{16}:\d+:[0-9a-f]{16}:\d+:[0-9a-f]{16}$/i;
+
+/**
+ * Validates the 6-part structural fingerprint emitted by Viewer's
+ * `computeDiscoverySnapshotFingerprint` (`sysCount:hex16:dsCount:hex16:csCount:hex16`).
+ */
+export function isValidDiscoveryFingerprint(fingerprint: string | null | undefined): boolean {
+  if (!fingerprint) return false;
+  return DISCOVERY_FINGERPRINT_PATTERN.test(fingerprint.trim());
+}
+
+export interface SwrDiscoveryCacheInvalidationObservation {
+  initialKeyCount: number;
+  initialFingerprint: string;
+  sentinelInjected: boolean;
+  reloadedCleanly: boolean;
+  revalidatedWithinWindow: boolean;
+  revalidationDurationMs: number;
+  postRevalidationFingerprint: string;
+  sentinelMarkerCleared: boolean;
+  timestampRefreshed: boolean;
+  auth401Tested?: boolean;
+  keysBefore401?: number;
+  keysAfter401?: number;
+  logoutTested: boolean;
+  keysBeforeLogout: number;
+  keysAfterLogout: number;
+  pageErrorCount: number;
+  http5xxCount: number;
+}
+
+export function assessSwrDiscoveryCacheInvalidation(
+  obs: SwrDiscoveryCacheInvalidationObservation,
+  options?: {
+    maxRevalidationMs?: number;
+    sentinelFingerprint?: string;
+  },
+): OracleAssessment {
+  const maxRevalidationMs = options?.maxRevalidationMs ?? SWR_REVALIDATION_MAX_MS;
+  const sentinelFingerprint = options?.sentinelFingerprint ?? SWR_STALE_SENTINEL_FINGERPRINT;
+  const failures: string[] = [];
+
+  if (!Number.isFinite(obs.initialKeyCount) || obs.initialKeyCount < 1) {
+    failures.push(`initialKeyCount=${obs.initialKeyCount} < 1 (oscar:discovery:v1:* not populated in sessionStorage)`);
+  }
+  if (!isValidDiscoveryFingerprint(obs.initialFingerprint)) {
+    failures.push(`initialFingerprint="${obs.initialFingerprint}" is not a valid discovery fingerprint`);
+  }
+  if (!obs.sentinelInjected) {
+    failures.push("stale sentinel fingerprint was not injected into sessionStorage");
+  }
+  if (!obs.reloadedCleanly) {
+    failures.push("page reload with warm discovery cache did not complete cleanly");
+  }
+  if (!obs.revalidatedWithinWindow) {
+    failures.push(`background SWR revalidation did not overwrite stale cache within ${maxRevalidationMs}ms`);
+  }
+  if (!Number.isFinite(obs.revalidationDurationMs) || obs.revalidationDurationMs < 0) {
+    failures.push(`revalidationDurationMs=${obs.revalidationDurationMs} invalid`);
+  } else if (obs.revalidationDurationMs > maxRevalidationMs) {
+    failures.push(`revalidationDurationMs=${obs.revalidationDurationMs} > ${maxRevalidationMs}`);
+  }
+  if (obs.postRevalidationFingerprint === sentinelFingerprint) {
+    failures.push("postRevalidationFingerprint still equals stale sentinel after SWR window");
+  } else if (!isValidDiscoveryFingerprint(obs.postRevalidationFingerprint)) {
+    failures.push(`postRevalidationFingerprint="${obs.postRevalidationFingerprint}" is not a valid live fingerprint`);
+  }
+  if (!obs.sentinelMarkerCleared) {
+    failures.push("synthetic snapshot sentinel marker remained in sessionStorage after SWR revalidation");
+  }
+  if (!obs.timestampRefreshed) {
+    failures.push("discovery cache timestamp was not refreshed during SWR revalidation");
+  }
+
+  if (obs.auth401Tested) {
+    if (!Number.isFinite(obs.keysBefore401) || (obs.keysBefore401 ?? 0) < 1) {
+      failures.push(`keysBefore401=${obs.keysBefore401 ?? 0} < 1`);
+    }
+    if (!Number.isFinite(obs.keysAfter401) || (obs.keysAfter401 ?? -1) !== 0) {
+      failures.push(`keysAfter401=${obs.keysAfter401 ?? -1} !== 0 (HTTP 401 did not purge oscar:discovery:v1:*)`);
+    }
+  }
+
+  if (!obs.logoutTested) {
+    failures.push("isolated logout cache purge check was not executed");
+  } else {
+    if (!Number.isFinite(obs.keysBeforeLogout) || obs.keysBeforeLogout < 1) {
+      failures.push(`keysBeforeLogout=${obs.keysBeforeLogout} < 1`);
+    }
+    if (!Number.isFinite(obs.keysAfterLogout) || obs.keysAfterLogout !== 0) {
+      failures.push(`keysAfterLogout=${obs.keysAfterLogout} !== 0 (logout did not purge oscar:discovery:v1:*)`);
+    }
+  }
+
+  if (obs.pageErrorCount > 0) {
+    failures.push(`pageErrorCount=${obs.pageErrorCount} > 0`);
+  }
+  if (obs.http5xxCount > 0) {
+    failures.push(`http5xxCount=${obs.http5xxCount} > 0`);
+  }
+
+  const auth401Summary = obs.auth401Tested
+    ? `; 401Purge=${obs.keysBefore401 ?? 0}->${obs.keysAfter401 ?? -1}`
+    : "";
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: `initKeys=${obs.initialKeyCount}; swrRevalidated=${obs.revalidatedWithinWindow}(${Math.round(obs.revalidationDurationMs)}ms); ` +
+      `markerCleared=${obs.sentinelMarkerCleared}; tsRefreshed=${obs.timestampRefreshed}${auth401Summary}; ` +
+      `logoutPurge=${obs.keysBeforeLogout}->${obs.keysAfterLogout}; pageErr=${obs.pageErrorCount}; http5xx=${obs.http5xxCount}`,
+  };
+}

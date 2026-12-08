@@ -3,12 +3,18 @@ import test from "node:test";
 import {
   analyzeHlsSegmentContinuity,
   assessCellularAbrDowngrade,
+  assessCellularReconnectStorm,
   assessClickDrivenMapJourney,
   assessDarkModeContrastSweep,
   assessMidStartupAbrStepDown,
+  assessRtlDarkMobileSweep,
   assessSustainedWanHlsPlayback,
+  assessSwrDiscoveryCacheInvalidation,
   assessViewportSweep,
   assessWanHttpHygiene,
+  CELLULAR_RECONNECT_MIN_ADVANCE_SEC,
+  CELLULAR_RECONNECT_OUTAGE_MS,
+  CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS,
   compositeRgbaOver,
   computeRelativeLuminance,
   computeWcagContrastRatio,
@@ -18,6 +24,8 @@ import {
   DARK_MODE_MOBILE_VIEWPORT,
   detectDuplicateLaneTrendsRequests,
   extractMediaTypeEssence,
+  findOverlappingControlBoxes,
+  findRawI18nNamespaceKeys,
   findRenderedUiCorruptionTokens,
   findUncompressedGatewayTargets,
   GATEWAY_GZIP_MIN_BYTES,
@@ -26,6 +34,7 @@ import {
   isHlsManifestUrl,
   isLaneDiagnosticsTrendsUrl,
   isSensorhubPath,
+  isValidDiscoveryFingerprint,
   isValidHlsManifestContentType,
   isValidRfc9110ContentType,
   MAX_MASTER_PLAYLIST_404_RETRIES,
@@ -34,8 +43,12 @@ import {
   parseHlsSegmentSequence,
   resolveEffectiveBackground,
   resolveWanEmulationProfile,
+  RTL_DARK_MOBILE_VIEWPORT,
+  SWR_REVALIDATION_MAX_MS,
+  SWR_STALE_SENTINEL_FINGERPRINT,
   WAN_VIDEO_MAX_STARTUP_MS,
   type DarkModeRouteSample,
+  type RtlDarkMobileRouteSample,
   type WanHttpResponseSample,
 } from "../src/operator-journey-wan-oracle.js";
 
@@ -806,4 +819,322 @@ test("assessMidStartupAbrStepDown validates dual-stream and single-stream contin
   assert.equal(assessMidStartupAbrStepDown({...healthyDual, finalReadyState: 1}).passed, false);
   assert.equal(assessMidStartupAbrStepDown({...healthyDual, pageErrorCount: 1}).passed, false);
   assert.equal(assessMidStartupAbrStepDown({...healthyDual, http5xxCount: 1}).passed, false);
+});
+
+test("findRawI18nNamespaceKeys and findOverlappingControlBoxes detect untranslated keys and mobile header collisions", () => {
+  assert.deepEqual(
+    findRawI18nNamespaceKeys("لوحة التحكم · المسار 01 · خلفية · diagnostics-rules.json"),
+    [],
+  );
+  assert.deepEqual(
+    findRawI18nNamespaceKeys("ui.dashboardTitle help.glossary.item diagnostics.rule_1 rules.rpmHigh training.lab1 admin.users.title"),
+    [
+      "ui.dashboardTitle",
+      "help.glossary.item",
+      "diagnostics.rule_1",
+      "rules.rpmHigh",
+      "training.lab1",
+      "admin.users.title",
+    ],
+  );
+  // Deduplicates repeated leaks case-insensitively
+  assert.deepEqual(
+    findRawI18nNamespaceKeys("ui.laneHeader and UI.laneHeader"),
+    ["ui.laneHeader"],
+  );
+
+  // Adjacent or lightly touching (<= 4px) controls pass
+  assert.deepEqual(
+    findOverlappingControlBoxes([
+      {label: "menu", x: 356, y: 8, width: 44, height: 44},
+      {label: "lang", x: 304, y: 8, width: 52, height: 44},
+      {label: "settings", x: 258, y: 8, width: 44, height: 44},
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    findOverlappingControlBoxes([
+      {label: "a", x: 10, y: 10, width: 44, height: 44},
+      {label: "b", x: 50, y: 10, width: 44, height: 44}, // exactly 4px overlap -> allowed boundary
+    ]),
+    [],
+  );
+  // Severe overlap (> 4px in both X and Y) is flagged with exact pixel intersection
+  const overlaps = findOverlappingControlBoxes([
+    {label: "navbar-language-selector", x: 20, y: 8, width: 52, height: 44},
+    {label: "navbar-settings", x: 52, y: 12, width: 44, height: 44},
+  ]);
+  assert.equal(overlaps.length, 1);
+  assert.match(overlaps[0]!, /navbar-language-selector<->navbar-settings\(20x40px\)/);
+});
+
+test("assessRtlDarkMobileSweep validates ar/ur RTL + dark mode + 412x915 matrix and catches contrast, dir, overflow, overlap, and i18n regressions", () => {
+  const buildHealthyRtlRoutes = (): RtlDarkMobileRouteSample[] => {
+    const routes = ["/", "/map/", "/event-log/", "/lane-view/", "/health/"];
+    const out: RtlDarkMobileRouteSample[] = [];
+    for (const locale of ["ar", "ur"]) {
+      for (const route of routes) {
+        out.push({
+          locale,
+          route,
+          width: RTL_DARK_MOBILE_VIEWPORT.width,
+          height: RTL_DARK_MOBILE_VIEWPORT.height,
+          documentDir: "rtl",
+          documentLang: locale,
+          surfaceBackgroundStack: ["rgba(0, 0, 0, 0)", "rgb(18, 18, 18)"],
+          horizontalOverflowPx: 0,
+          controlContrastSamples: [
+            {
+              label: "button[navbar-language-selector]",
+              foregroundColor: "rgb(255, 255, 255)",
+              backgroundStack: ["rgba(0, 0, 0, 0)", "rgb(18, 18, 18)"],
+            },
+            {
+              label: "a[popup-button]",
+              foregroundColor: "rgb(144, 202, 249)",
+              backgroundStack: ["rgb(15, 23, 42)", "rgb(30, 41, 59)"],
+            },
+          ],
+          headerControlBoxes: [
+            {label: "menu", x: 360, y: 8, width: 44, height: 44},
+            {label: "navbar-language-selector", x: 300, y: 8, width: 52, height: 44},
+            {label: "settings", x: 248, y: 8, width: 44, height: 44},
+          ],
+          rawI18nKeys: [],
+          corruptionTokens: [],
+        });
+      }
+    }
+    return out;
+  };
+
+  const clean = assessRtlDarkMobileSweep({
+    routes: buildHealthyRtlRoutes(),
+    restoredLang: "en",
+    restoredDir: "ltr",
+    pageErrorCount: 0,
+    http5xxCount: 0,
+  });
+  assert.equal(clean.passed, true);
+  assert.match(clean.summary, /routes=10; locales=ar,ur; controls=20;/);
+  assert.match(clean.summary, /maxOverflow=0px; overlaps=0; rawI18nKeys=0;/);
+
+  // Boundary: 2px horizontal overflow passes, 3px fails
+  const borderOverflow = buildHealthyRtlRoutes();
+  borderOverflow[0]!.horizontalOverflowPx = 2;
+  assert.equal(
+    assessRtlDarkMobileSweep({routes: borderOverflow, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0}).passed,
+    true,
+  );
+  borderOverflow[0]!.horizontalOverflowPx = 3;
+  const failOverflow = assessRtlDarkMobileSweep({routes: borderOverflow, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failOverflow.passed, false);
+  assert.ok(failOverflow.failures.some((f) => f.includes("horizontalOverflowPx=3 > 2")));
+
+  // Missing dir="rtl" or mismatched lang fails
+  const wrongDir = buildHealthyRtlRoutes();
+  wrongDir[5]!.documentDir = "ltr";
+  wrongDir[5]!.documentLang = "en";
+  const failDir = assessRtlDarkMobileSweep({routes: wrongDir, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failDir.passed, false);
+  assert.ok(failDir.failures.some((f) => f.includes('dir="ltr" !== "rtl"')));
+  assert.ok(failDir.failures.some((f) => f.includes('lang="en" does not start with "ur"')));
+
+  // Dark surface luminance >= 0.15 fails
+  const brightSurface = buildHealthyRtlRoutes();
+  brightSurface[2]!.surfaceBackgroundStack = ["rgb(250, 250, 250)"];
+  const failLum = assessRtlDarkMobileSweep({routes: brightSurface, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failLum.passed, false);
+  assert.ok(failLum.failures.some((f) => f.includes("dark surface luminance=")));
+
+  // Low contrast control (e.g. black #000 on dark green #2E7D324D over #121212) fails WCAG AA < 4.5:1
+  const lowContrast = buildHealthyRtlRoutes();
+  lowContrast[3]!.controlContrastSamples = [
+    {
+      label: 'h6("Lane01: خلفية")',
+      foregroundColor: "rgb(0, 0, 0)",
+      backgroundStack: ["rgba(46, 125, 50, 0.30)", "rgb(18, 18, 18)"],
+    },
+  ];
+  const failContrast = assessRtlDarkMobileSweep({routes: lowContrast, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failContrast.passed, false);
+  assert.ok(failContrast.failures.some((f) => f.includes("contrast=") && f.includes("< 4.5:1")));
+
+  // Severe header button overlap fails
+  const overlapRoutes = buildHealthyRtlRoutes();
+  overlapRoutes[1]!.headerControlBoxes = [
+    {label: "menu", x: 10, y: 8, width: 44, height: 44},
+    {label: "lang", x: 25, y: 8, width: 52, height: 44},
+  ];
+  const failOverlap = assessRtlDarkMobileSweep({routes: overlapRoutes, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failOverlap.passed, false);
+  assert.ok(failOverlap.failures.some((f) => f.includes("overlapping header/nav controls")));
+
+  // Untranslated raw i18n keys fail
+  const rawKeyRoutes = buildHealthyRtlRoutes();
+  rawKeyRoutes[4]!.rawI18nKeys = ["diagnostics.subsystemHealthTitle"];
+  const failRawKey = assessRtlDarkMobileSweep({routes: rawKeyRoutes, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failRawKey.passed, false);
+  assert.ok(failRawKey.failures.some((f) => f.includes("untranslated raw i18n keys")));
+
+  // Missing required locale ("ur") fails
+  const arOnly = buildHealthyRtlRoutes().filter((r) => r.locale === "ar");
+  const failLocale = assessRtlDarkMobileSweep({routes: arOnly, restoredLang: "en", restoredDir: "ltr", pageErrorCount: 0, http5xxCount: 0});
+  assert.equal(failLocale.passed, false);
+  assert.ok(failLocale.failures.some((f) => f.includes('missing required RTL locale "ur"')));
+
+  // Failed restoration back to en/ltr or uncaught pageerror fails
+  assert.equal(
+    assessRtlDarkMobileSweep({routes: buildHealthyRtlRoutes(), restoredLang: "ur", restoredDir: "rtl", pageErrorCount: 0, http5xxCount: 0}).passed,
+    false,
+  );
+  assert.equal(
+    assessRtlDarkMobileSweep({routes: buildHealthyRtlRoutes(), restoredLang: "en", restoredDir: "ltr", pageErrorCount: 1, http5xxCount: 0}).passed,
+    false,
+  );
+});
+
+test("assessCellularReconnectStorm enforces zero-reload 5s drop recovery, playback advance, telemetry Online, and WS resume", () => {
+  const healthy = {
+    preOutagePlaying: true,
+    preOutageReadyState: 4,
+    outageDurationMs: CELLULAR_RECONNECT_OUTAGE_MS + 40,
+    pageReloaded: false,
+    videoRecovered: true,
+    recoveryDurationMs: 6_200,
+    postReconnectPaused: false,
+    postReconnectReadyState: 4,
+    postReconnectAdvanceSec: 6.8,
+    postReconnectErrorOverlayVisible: false,
+    telemetryOnlineRecovered: true,
+    postReconnectHttpSuccessCount: 14,
+    postReconnectHttp5xxCount: 0,
+    pageErrorCount: 0,
+    preOutageWsFrames: 4,
+    postReconnectWsFrames: 9,
+  };
+
+  const pass = assessCellularReconnectStorm(healthy);
+  assert.equal(pass.passed, true);
+  assert.match(pass.summary, /reloaded=false; recovered=true\(6200ms\); paused=false; readyState=4; advance=6\.8s; online=true; wsFrames=4->9/);
+
+  // Exact inclusive boundaries pass
+  assert.equal(
+    assessCellularReconnectStorm({
+      ...healthy,
+      outageDurationMs: CELLULAR_RECONNECT_OUTAGE_MS - 250,
+      recoveryDurationMs: CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS,
+      postReconnectAdvanceSec: CELLULAR_RECONNECT_MIN_ADVANCE_SEC,
+      postReconnectReadyState: 2,
+      preOutageReadyState: 2,
+    }).passed,
+    true,
+  );
+
+  // Page reload during outage/recovery fails loudly
+  const reloaded = assessCellularReconnectStorm({...healthy, pageReloaded: true});
+  assert.equal(reloaded.passed, false);
+  assert.ok(reloaded.failures.some((f) => f.includes("page reloaded")));
+
+  // Video fails to recover, exceeds 30s timeout, ends paused, stalls < 2.0s, or keeps error overlay
+  assert.equal(assessCellularReconnectStorm({...healthy, videoRecovered: false}).passed, false);
+  assert.equal(
+    assessCellularReconnectStorm({...healthy, recoveryDurationMs: CELLULAR_RECONNECT_RECOVERY_TIMEOUT_MS + 1}).passed,
+    false,
+  );
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectPaused: true}).passed, false);
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectReadyState: 1}).passed, false);
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectAdvanceSec: 1.9}).passed, false);
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectErrorOverlayVisible: true}).passed, false);
+
+  // Telemetry stuck Offline or WebSocket dead after reconnect fails
+  assert.equal(assessCellularReconnectStorm({...healthy, telemetryOnlineRecovered: false}).passed, false);
+  const wsDead = assessCellularReconnectStorm({...healthy, preOutageWsFrames: 5, postReconnectWsFrames: 0});
+  assert.equal(wsDead.passed, false);
+  assert.ok(wsDead.failures.some((f) => f.includes("live WebSocket telemetry did not resume")));
+
+  // Zero post-reconnect HTTP successes, HTTP 5xx, page errors, or failed emulator trigger fail
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectHttpSuccessCount: 0}).passed, false);
+  assert.equal(assessCellularReconnectStorm({...healthy, postReconnectHttp5xxCount: 1}).passed, false);
+  assert.equal(assessCellularReconnectStorm({...healthy, pageErrorCount: 1}).passed, false);
+  assert.equal(
+    assessCellularReconnectStorm({...healthy, emulatorTriggerAttempted: true, emulatorPostReconnectObserved: false}).passed,
+    false,
+  );
+  assert.equal(
+    assessCellularReconnectStorm({...healthy, emulatorTriggerAttempted: true, emulatorPostReconnectObserved: true}).passed,
+    true,
+  );
+});
+
+test("isValidDiscoveryFingerprint and assessSwrDiscoveryCacheInvalidation enforce SWR revalidation <=12s and 401/logout cache purge", () => {
+  const validLiveFp = "50:1a2b3c4d5e6f7081:250:89abcdef01234567:50:fedcba9876543210";
+  const refreshedLiveFp = "50:1a2b3c4d5e6f7081:250:0011223344556677:50:fedcba9876543210";
+  assert.equal(isValidDiscoveryFingerprint(validLiveFp), true);
+  assert.equal(isValidDiscoveryFingerprint(SWR_STALE_SENTINEL_FINGERPRINT), true);
+  assert.equal(isValidDiscoveryFingerprint(""), false);
+  assert.equal(isValidDiscoveryFingerprint("not-a-fingerprint"), false);
+  assert.equal(isValidDiscoveryFingerprint("50:short:250:short:50:short"), false);
+
+  const healthy = {
+    initialKeyCount: 1,
+    initialFingerprint: validLiveFp,
+    sentinelInjected: true,
+    reloadedCleanly: true,
+    revalidatedWithinWindow: true,
+    revalidationDurationMs: 4_350,
+    postRevalidationFingerprint: refreshedLiveFp,
+    sentinelMarkerCleared: true,
+    timestampRefreshed: true,
+    auth401Tested: true,
+    keysBefore401: 1,
+    keysAfter401: 0,
+    logoutTested: true,
+    keysBeforeLogout: 1,
+    keysAfterLogout: 0,
+    pageErrorCount: 0,
+    http5xxCount: 0,
+  };
+
+  const pass = assessSwrDiscoveryCacheInvalidation(healthy);
+  assert.equal(pass.passed, true);
+  assert.match(pass.summary, /initKeys=1; swrRevalidated=true\(4350ms\); markerCleared=true; tsRefreshed=true; 401Purge=1->0; logoutPurge=1->0/);
+
+  // Exact 12 s upper boundary passes; 12,001 ms fails
+  assert.equal(
+    assessSwrDiscoveryCacheInvalidation({...healthy, revalidationDurationMs: SWR_REVALIDATION_MAX_MS}).passed,
+    true,
+  );
+  assert.equal(
+    assessSwrDiscoveryCacheInvalidation({...healthy, revalidationDurationMs: SWR_REVALIDATION_MAX_MS + 1}).passed,
+    false,
+  );
+
+  // Stale sentinel still in sessionStorage or marker not cleared fails
+  const staleLeft = assessSwrDiscoveryCacheInvalidation({
+    ...healthy,
+    revalidatedWithinWindow: false,
+    postRevalidationFingerprint: SWR_STALE_SENTINEL_FINGERPRINT,
+    sentinelMarkerCleared: false,
+    timestampRefreshed: false,
+  });
+  assert.equal(staleLeft.passed, false);
+  assert.ok(staleLeft.failures.some((f) => f.includes("still equals stale sentinel")));
+  assert.ok(staleLeft.failures.some((f) => f.includes("synthetic snapshot sentinel marker remained")));
+  assert.ok(staleLeft.failures.some((f) => f.includes("timestamp was not refreshed")));
+
+  // 401 or logout failing to clear oscar:discovery:v1:* fails loudly
+  const leak401 = assessSwrDiscoveryCacheInvalidation({...healthy, keysAfter401: 1});
+  assert.equal(leak401.passed, false);
+  assert.ok(leak401.failures.some((f) => f.includes("keysAfter401=1 !== 0")));
+
+  const leakLogout = assessSwrDiscoveryCacheInvalidation({...healthy, keysAfterLogout: 1});
+  assert.equal(leakLogout.passed, false);
+  assert.ok(leakLogout.failures.some((f) => f.includes("keysAfterLogout=1 !== 0")));
+
+  // Missing initial cache or page/5xx errors fail cleanly
+  assert.equal(assessSwrDiscoveryCacheInvalidation({...healthy, initialKeyCount: 0}).passed, false);
+  assert.equal(assessSwrDiscoveryCacheInvalidation({...healthy, logoutTested: false}).passed, false);
+  assert.equal(assessSwrDiscoveryCacheInvalidation({...healthy, pageErrorCount: 1}).passed, false);
+  assert.equal(assessSwrDiscoveryCacheInvalidation({...healthy, http5xxCount: 1}).passed, false);
 });

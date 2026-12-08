@@ -827,6 +827,24 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
 
 
 
+/**
+ * Resolves the host address that the target OSCAR container should reach for
+ * the runner's ephemeral mock ControlByWeb WebRelay responder (`/stateFull.xml`).
+ * Allows `MOCK_WEBRELAY_HOST` to override auto-detected outbound IP for
+ * isolated Docker-bridge local certification runs.
+ */
+export async function resolveMockWebRelayHost(
+  targetHost: string,
+  resolveOutboundIp: (host: string) => Promise<string>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const override = env.MOCK_WEBRELAY_HOST?.trim();
+  if (override) {
+    return override;
+  }
+  return resolveOutboundIp(targetHost);
+}
+
 export async function resolveRunnerOutboundIp(this: ScenarioRunnerHost, targetHost: string): Promise<string> {
   return await new Promise<string>((resolveIp, rejectIp) => {
     const sock = createSocket("udp4");
@@ -936,7 +954,10 @@ export async function laneWebRelay(this: ScenarioRunnerHost): Promise<void> {
   });
   const mockAddr = mockServer.address();
   const mockPort = typeof mockAddr === "object" && mockAddr ? mockAddr.port : 0;
-  const runnerIp = await this.resolveRunnerOutboundIp(this.config.targetHost);
+  const runnerIp = await resolveMockWebRelayHost(
+    this.config.targetHost,
+    (host) => this.resolveRunnerOutboundIp(host),
+  );
   const originalRpmQuieted = this.originalRpmConfig ? this.emulator.quietConfig(this.originalRpmConfig) : undefined;
 
   try {

@@ -123,7 +123,7 @@ test("BrowserHarness.withExpectedDisruptionPhase unwinds depth on throw and stor
   const matches = storageSrc.match(/this\.browser\.withExpectedDisruptionPhase\(/g) ?? [];
   assert.equal(
     matches.length,
-    4,
-    "expected storage.ts to wrap stage-lifecycle-witness, restart, backup, and restore-drill disruption phases with withExpectedDisruptionPhase",
+    5,
+    "expected storage.ts to wrap stage-lifecycle-witness, restart, backup, restore-drill, and windows-stop-quiescence disruption phases with withExpectedDisruptionPhase",
   );
 });
