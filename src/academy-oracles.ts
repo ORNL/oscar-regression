@@ -707,3 +707,599 @@ export function assessAcademyZeroResidue(
       : failures.join("; "),
   };
 }
+
+// ============================================================================
+// v4.3.9 Academy & Training Sandbox UX / Correctness & Ghost-Respawn Oracles
+// ============================================================================
+
+export const SANDBOX_PDF_WATERMARK_TEXT = "TRAINING SANDBOX — NON-OPERATIONAL";
+export const SANDBOX_PDF_STALE_VERSION_PATTERN = /\bOSCAR\s+4\.0\.0\b/i;
+export const LANE_ID_NULL_PATTERN = /Lane\s*ID\s*:\s*null\b|[?&](?:laneId|name|id)=null\b/i;
+
+export const ACADEMY_FOUR_TRACK_SPECS: ReadonlyArray<{
+  readonly key: "operator" | "supervisor" | "administrator" | "specialty";
+  readonly expectedTitle: string;
+  readonly labelPattern: RegExp;
+}> = [
+  {key: "operator", expectedTitle: "Operator Core", labelPattern: /\boperator\s+core\b/i},
+  {key: "supervisor", expectedTitle: "Supervisor Core", labelPattern: /\bsupervisor\s+core\b/i},
+  {key: "administrator", expectedTitle: "Admin Core", labelPattern: /\badmin(?:istrator)?\s+core\b/i},
+  {key: "specialty", expectedTitle: "Optional Specialty", labelPattern: /\boptional\s+specialty\b|\bspecialty\b/i},
+];
+
+export function isV439AcademyRelease(release: string): boolean {
+  return isReleaseAtLeast(release, 4, 3, 9);
+}
+
+/**
+ * Parses a localized or English progress pair such as `"0 / 8"`, `"4/8"`, `"0 of 23"`, or `"8 / 23 labs"`.
+ */
+export function parseCompletedCountPair(text: string): {completed: number; total: number} | null {
+  const match = text.match(/(\d+)\s*(?:\/|\bof\b)\s*(\d+)/i);
+  if (!match) return null;
+  const completed = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isInteger(completed) || !Number.isInteger(total) || total < 1) {
+    return null;
+  }
+  return {completed, total};
+}
+
+export interface FreshSandboxBootProgressObservation {
+  trackProgressValue: number;
+  trackProgressText: string;
+  overallProgressText?: string;
+  verifiedOrCompletedChipCount: number;
+  activeLabStatusText?: string;
+}
+
+/**
+ * Verifies a fresh v4.3.9+ Training Sandbox session boots with 0 completed/verified labs
+ * (catching regressions where 4/8 or 8/23 labs auto-checked before any student action).
+ */
+export function assessFreshSandboxBootProgress(
+  obs: FreshSandboxBootProgressObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+
+  if (!Number.isFinite(obs.trackProgressValue) || obs.trackProgressValue !== 0) {
+    failures.push(`fresh sandbox <progress> value expected 0, observed=${String(obs.trackProgressValue)}`);
+  }
+
+  const trackPair = parseCompletedCountPair(obs.trackProgressText);
+  if (!trackPair) {
+    failures.push(`unable to parse track completed/total progress from ${JSON.stringify(obs.trackProgressText)}`);
+  } else if (trackPair.completed !== 0) {
+    failures.push(
+      `fresh sandbox track progress prematurely completed ${trackPair.completed}/${trackPair.total} (expected 0/${trackPair.total})`,
+    );
+  }
+
+  if (obs.overallProgressText !== undefined && obs.overallProgressText.trim().length > 0) {
+    const overallPair = parseCompletedCountPair(obs.overallProgressText);
+    if (!overallPair) {
+      failures.push(`unable to parse overall completed/total progress from ${JSON.stringify(obs.overallProgressText)}`);
+    } else if (overallPair.completed !== 0) {
+      failures.push(
+        `fresh sandbox overall progress prematurely completed ${overallPair.completed}/${overallPair.total} (expected 0/${overallPair.total})`,
+      );
+    }
+  }
+
+  if (!Number.isInteger(obs.verifiedOrCompletedChipCount) || obs.verifiedOrCompletedChipCount !== 0) {
+    failures.push(
+      `fresh sandbox rendered ${String(obs.verifiedOrCompletedChipCount)} pre-verified/completed lab chip(s) (expected 0)`,
+    );
+  }
+
+  if (obs.activeLabStatusText && /\b(?:auto-verified|verified|completed)\b/i.test(obs.activeLabStatusText)) {
+    failures.push(
+      `fresh sandbox active lab status prematurely marked "${obs.activeLabStatusText.trim()}" (expected pending/unverified)`,
+    );
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `freshBootCompleted=0; progressValue=${obs.trackProgressValue}; trackText=${JSON.stringify(obs.trackProgressText.trim())}; chipsDone=0`
+      : failures.join("; "),
+  };
+}
+
+export interface WelcomePrimerAndFourTrackObservation {
+  primerVisible: boolean;
+  primerStepCount: number;
+  trackButtons: ReadonlyArray<{testId: string; label: string}>;
+  perTrackLabCounts?: Readonly<Record<string, number>>;
+  minTotalLabs?: number;
+}
+
+/**
+ * Verifies the v4.3.9+ 3-step Welcome Primer renders on fresh boot and all 4 curriculum tracks
+ * (`Operator Core`, `Supervisor Core`, `Admin Core`, `Optional Specialty`) exist cleanly.
+ */
+export function assessWelcomePrimerAndFourTrackLayout(
+  obs: WelcomePrimerAndFourTrackObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+
+  if (!obs.primerVisible) {
+    failures.push("3-step Welcome Primer is not visible on fresh sandbox boot");
+  }
+  if (!Number.isInteger(obs.primerStepCount) || obs.primerStepCount < 3) {
+    failures.push(`Welcome Primer expected >= 3 steps, observed=${String(obs.primerStepCount)}`);
+  }
+
+  if (obs.trackButtons.length !== 4) {
+    failures.push(
+      `expected exactly 4 curriculum track buttons, observed=${obs.trackButtons.length} (${obs.trackButtons.map((b) => b.label).join(", ")})`,
+    );
+  }
+
+  const matchedTracks: string[] = [];
+  for (const spec of ACADEMY_FOUR_TRACK_SPECS) {
+    const matches = obs.trackButtons.filter((btn) => spec.labelPattern.test(btn.label.trim()));
+    if (matches.length === 0) {
+      failures.push(`missing required curriculum track "${spec.expectedTitle}"`);
+    } else if (matches.length > 1) {
+      failures.push(`duplicate curriculum track matching "${spec.expectedTitle}" (${matches.length} buttons)`);
+    } else {
+      matchedTracks.push(matches[0]!.label.trim());
+    }
+  }
+
+  if (obs.perTrackLabCounts) {
+    const entries = Object.entries(obs.perTrackLabCounts);
+    const totalLabs = entries.reduce((sum, [, count]) => sum + count, 0);
+    const minTotal = obs.minTotalLabs ?? 23;
+    for (const [trackId, count] of entries) {
+      if (!Number.isInteger(count) || count < 1) {
+        failures.push(`curriculum track "${trackId}" has ${String(count)} labs (expected >= 1)`);
+      }
+    }
+    if (totalLabs < minTotal) {
+      failures.push(`total labs across 4 tracks=${totalLabs} (expected >= ${minTotal})`);
+    }
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `primerVisible=true(steps=${obs.primerStepCount}); tracks=[${matchedTracks.join(" | ")}]${
+        obs.perTrackLabCounts
+          ? `; labCounts=${Object.entries(obs.perTrackLabCounts).map(([k, v]) => `${k}:${v}`).join(",")}`
+          : ""
+      }`
+      : failures.join("; "),
+  };
+}
+
+export interface Lab13LaneViewObservation {
+  navigatedUrl: string;
+  pageText: string;
+  expectedLaneName?: string;
+}
+
+/**
+ * Verifies clicking Lab 1.3's `Go to Lab Page` opens `/lane-view` bound to `DemoLane01`
+ * with zero `Lane ID: null` errors.
+ */
+export function assessLab13LaneViewNavigation(obs: Lab13LaneViewObservation): OracleAssessment {
+  const failures: string[] = [];
+  const expectedLane = obs.expectedLaneName ?? "DemoLane01";
+
+  let pathname = obs.navigatedUrl;
+  try {
+    pathname = new URL(obs.navigatedUrl, "https://sandbox.example.test").pathname;
+  } catch {
+    // Keep raw string for failure reporting
+  }
+
+  if (!pathname.includes("/lane-view")) {
+    failures.push(`Lab 1.3 navigation did not land on /lane-view (url=${obs.navigatedUrl})`);
+  }
+  if (LANE_ID_NULL_PATTERN.test(obs.navigatedUrl)) {
+    failures.push(`Lab 1.3 URL contains null lane identifier: ${obs.navigatedUrl}`);
+  }
+  if (LANE_ID_NULL_PATTERN.test(obs.pageText)) {
+    failures.push('Lab 1.3 /lane-view page rendered "Lane ID: null"');
+  }
+  if (!obs.pageText.toLowerCase().includes(expectedLane.toLowerCase())) {
+    failures.push(`Lab 1.3 /lane-view page did not display expected lane "${expectedLane}"`);
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `url=${obs.navigatedUrl}; lane=${expectedLane}; laneIdNull=false`
+      : failures.join("; "),
+  };
+}
+
+export interface DistinctSpotlightLabelsObservation {
+  labId: string;
+  labels: readonly string[];
+  expectedCount?: number;
+}
+
+/**
+ * Verifies a lab (e.g. Supervisor Subsystem Health `sup-health`) renders distinct spotlight button labels
+ * with zero duplicate labels (catching regressions like 4x `"Highlight Status of Health Icon"`).
+ */
+export function assessDistinctSpotlightLabels(
+  obs: DistinctSpotlightLabelsObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+  const expectedCount = obs.expectedCount ?? 4;
+  const normalizedLabels = obs.labels.map((label) => label.replace(/\s+/g, " ").trim());
+
+  if (normalizedLabels.length !== expectedCount) {
+    failures.push(
+      `lab "${obs.labId}" rendered ${normalizedLabels.length} spotlight button(s) (expected ${expectedCount})`,
+    );
+  }
+
+  const counts = new Map<string, {display: string; count: number}>();
+  for (const [idx, label] of normalizedLabels.entries()) {
+    if (!label) {
+      failures.push(`lab "${obs.labId}" spotlight button[${idx}] has an empty label`);
+      continue;
+    }
+    const key = label.toLowerCase();
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(key, {display: label, count: 1});
+    }
+  }
+
+  const duplicates = [...counts.values()]
+    .filter((entry) => entry.count > 1)
+    .map((entry) => `"${entry.display}" (x${entry.count})`);
+  if (duplicates.length > 0) {
+    failures.push(`lab "${obs.labId}" has duplicate spotlight button labels: ${duplicates.join(", ")}`);
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `lab=${obs.labId}; distinctSpotlights=${normalizedLabels.length}/${expectedCount}; labels=[${normalizedLabels.join(" | ")}]`
+      : failures.join("; "),
+  };
+}
+
+export interface CoachActiveLabPersistenceObservation {
+  expectedLabBadge: string;
+  forbiddenResetBadge?: string;
+  beforeBadgeText: string;
+  beforeLabId?: string;
+  navigatedPathname: string;
+  afterBadgeText: string;
+  afterLabId?: string;
+  coachVisibleAfterNav: boolean;
+}
+
+function badgeMatchesNumber(badgeText: string, labNumber: string): boolean {
+  const escaped = labNumber.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^\\d.])${escaped}([^\\d.]|$)`).test(badgeText);
+}
+
+/**
+ * Verifies navigating to `/event-details` from Lab 1.4 preserves active lab state
+ * in the Training Coach rather than resetting back to Lab 1.1.
+ */
+export function assessCoachActiveLabPersistence(
+  obs: CoachActiveLabPersistenceObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+  const forbidden = obs.forbiddenResetBadge ?? "1.1";
+
+  if (!badgeMatchesNumber(obs.beforeBadgeText, obs.expectedLabBadge)) {
+    failures.push(
+      `pre-navigation active lab badge expected "${obs.expectedLabBadge}", observed=${JSON.stringify(obs.beforeBadgeText)}`,
+    );
+  }
+  if (!obs.navigatedPathname.includes("/event-details")) {
+    failures.push(`expected navigation to /event-details, observed pathname=${JSON.stringify(obs.navigatedPathname)}`);
+  }
+  if (!obs.coachVisibleAfterNav) {
+    failures.push("Training Coach dock was not accessible after navigating to /event-details");
+  }
+  if (badgeMatchesNumber(obs.afterBadgeText, forbidden) && forbidden !== obs.expectedLabBadge) {
+    failures.push(
+      `active lab reset to Lab ${forbidden} after navigating to ${obs.navigatedPathname} (observed=${JSON.stringify(obs.afterBadgeText)})`,
+    );
+  }
+  if (!badgeMatchesNumber(obs.afterBadgeText, obs.expectedLabBadge)) {
+    failures.push(
+      `active lab did not preserve Lab ${obs.expectedLabBadge} after navigating to ${obs.navigatedPathname} (observed=${JSON.stringify(obs.afterBadgeText)})`,
+    );
+  }
+  if (obs.beforeLabId && obs.afterLabId && obs.beforeLabId !== obs.afterLabId) {
+    failures.push(
+      `active lab ID changed from "${obs.beforeLabId}" to "${obs.afterLabId}" across /event-details navigation`,
+    );
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `preservedLab=${obs.expectedLabBadge}(${obs.afterLabId ?? obs.afterBadgeText.trim()}) across ${obs.navigatedPathname}`
+      : failures.join("; "),
+  };
+}
+
+export interface TrainingCompletionPdfObservation {
+  httpStatus: number;
+  contentDisposition?: string | null;
+  pdfBytes: Uint8Array;
+  extractedText: string;
+  minBytes?: number;
+  requireNoStale400Version?: boolean;
+  requireNoMarkdownBackticks?: boolean;
+  expectedSubstrings?: readonly string[];
+}
+
+/**
+ * Verifies exported `oscar-training-completion-record.pdf` integrity and typography:
+ * starts with `%PDF-`, >= 4 KiB, includes `TRAINING SANDBOX — NON-OPERATIONAL`,
+ * does NOT include hardcoded stale `OSCAR 4.0.0`, and contains zero raw Markdown backticks.
+ */
+export function assessTrainingCompletionPdf(
+  obs: TrainingCompletionPdfObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+  const minBytes = obs.minBytes ?? 4096;
+
+  if (obs.httpStatus !== 200) {
+    failures.push(`certificate endpoint returned HTTP ${obs.httpStatus} (expected 200)`);
+  }
+  if (obs.pdfBytes.byteLength < minBytes) {
+    failures.push(`certificate PDF byte length=${obs.pdfBytes.byteLength} (expected >= ${minBytes})`);
+  }
+  const magic = Buffer.from(obs.pdfBytes.subarray(0, 5)).toString("ascii");
+  if (magic !== "%PDF-") {
+    failures.push(`certificate PDF header mismatch (expected "%PDF-", observed ${JSON.stringify(magic)})`);
+  }
+  if (
+    obs.contentDisposition &&
+    !obs.contentDisposition.toLowerCase().includes("oscar-training-completion-record.pdf")
+  ) {
+    failures.push(
+      `Content-Disposition missing "oscar-training-completion-record.pdf" (got ${JSON.stringify(obs.contentDisposition)})`,
+    );
+  }
+
+  const normalizedText = obs.extractedText.replace(/\s+/g, " ");
+  if (!normalizedText.includes(SANDBOX_PDF_WATERMARK_TEXT)) {
+    failures.push(`certificate PDF text missing watermark "${SANDBOX_PDF_WATERMARK_TEXT}"`);
+  }
+
+  if (obs.requireNoStale400Version !== false && SANDBOX_PDF_STALE_VERSION_PATTERN.test(normalizedText)) {
+    failures.push('certificate PDF contains hardcoded stale "OSCAR 4.0.0" version string');
+  }
+
+  if (obs.requireNoMarkdownBackticks !== false && obs.extractedText.includes("`")) {
+    failures.push("certificate PDF contains raw Markdown backticks (`) in extracted text / lab titles");
+  }
+
+  for (const required of obs.expectedSubstrings ?? []) {
+    if (required && !normalizedText.includes(required)) {
+      failures.push(`certificate PDF text missing expected content ${JSON.stringify(required)}`);
+    }
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `pdfValid=true(bytes=${obs.pdfBytes.byteLength}); watermark=true; noStale400=${obs.requireNoStale400Version !== false}; noBackticks=${obs.requireNoMarkdownBackticks !== false}`
+      : failures.join("; "),
+  };
+}
+
+export interface AcademyGhostRespawnObservation {
+  endSessionStatus: number;
+  endSessionBody?: Record<string, unknown> | null;
+  presenceAfterEndStatus: number;
+  presenceAfterEndLocation?: string | null;
+  statusAfterPresenceHttpStatus?: number;
+  statusAfterPresencePayload?: AcademyPublicStatusPayload | null;
+  activeSessionsBeforeEnd?: number;
+}
+
+/**
+ * Pure oracle verifying that `POST /_academy/api/session/end` followed immediately by a background
+ * `POST /sensorhub/oscar/sandbox/presence` beacon returns HTTP `503` without respawning a ghost session.
+ */
+export function assessAcademyNoGhostSessionRespawn(
+  obs: AcademyGhostRespawnObservation,
+): OracleAssessment {
+  const failures: string[] = [];
+
+  if (obs.endSessionStatus !== 200) {
+    failures.push(`POST /_academy/api/session/end expected HTTP 200, observed=${obs.endSessionStatus}`);
+  }
+  if (obs.endSessionBody) {
+    if (obs.endSessionBody.ok === false) {
+      failures.push("POST /_academy/api/session/end returned ok=false");
+    }
+    if (
+      typeof obs.endSessionBody.status === "string" &&
+      obs.endSessionBody.status.trim().toLowerCase() !== "stopped"
+    ) {
+      failures.push(
+        `POST /_academy/api/session/end expected status="stopped", observed=${JSON.stringify(obs.endSessionBody.status)}`,
+      );
+    }
+  }
+
+  if (obs.presenceAfterEndStatus !== 503) {
+    failures.push(
+      `background POST /sensorhub/oscar/sandbox/presence immediately after End Session expected HTTP 503 (no ghost respawn), observed=${obs.presenceAfterEndStatus}`,
+    );
+  }
+  if (
+    obs.presenceAfterEndLocation &&
+    obs.presenceAfterEndLocation.includes("/_academy/starting")
+  ) {
+    failures.push(
+      `background POST /sensorhub/oscar/sandbox/presence redirected to ${obs.presenceAfterEndLocation} (ghost session respawn)`,
+    );
+  }
+
+  if (obs.statusAfterPresencePayload) {
+    const postStatus = (obs.statusAfterPresencePayload.status ?? "").trim().toLowerCase();
+    if (postStatus === "starting" || postStatus === "ready") {
+      failures.push(
+        `ghost session respawned after presence beacon: GET /_academy/api/status reported status="${postStatus}"`,
+      );
+    }
+    if (
+      typeof obs.activeSessionsBeforeEnd === "number" &&
+      typeof obs.statusAfterPresencePayload.activeSessions === "number" &&
+      obs.statusAfterPresencePayload.activeSessions >= obs.activeSessionsBeforeEnd &&
+      obs.activeSessionsBeforeEnd > 0
+    ) {
+      failures.push(
+        `activeSessions did not decrease after End Session + presence beacon (before=${obs.activeSessionsBeforeEnd}, after=${obs.statusAfterPresencePayload.activeSessions})`,
+      );
+    }
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `endStatus=${obs.endSessionStatus}; presenceAfterEndStatus=${obs.presenceAfterEndStatus}; postStatus=${String(obs.statusAfterPresencePayload?.status ?? `http-${String(obs.statusAfterPresenceHttpStatus ?? "n/a")}`)}`
+      : failures.join("; "),
+  };
+}
+
+export interface AcademyHttpTransportResponse {
+  status: number;
+  headers: Record<string, string | undefined>;
+  json: unknown;
+}
+
+export interface VerifyAcademyNoGhostSessionRespawnOptions {
+  academyBaseUrl: string;
+  /** Pre-end session Cookie header (e.g. `OSCAR_ACADEMY_SESSION=...`) simulating a racing tab/keepalive beacon. */
+  cookieHeader?: string;
+  /** Additional auth headers (e.g. hub/proxy headers) when applicable. */
+  extraHeaders?: Record<string, string>;
+  /** Active sessions count observed prior to calling End Session, if available. */
+  activeSessionsBeforeEnd?: number;
+  /** Optional custom HTTP requester; defaults to global `fetch` with `redirect: "manual"`. */
+  requestFn?: (args: {
+    method: "GET" | "POST";
+    url: string;
+    headers: Record<string, string>;
+    body?: string;
+  }) => Promise<AcademyHttpTransportResponse>;
+}
+
+async function defaultAcademyRequestFn(args: {
+  method: "GET" | "POST";
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}): Promise<AcademyHttpTransportResponse> {
+  const init: RequestInit = {
+    method: args.method,
+    headers: args.headers,
+    redirect: "manual",
+    ...(args.body !== undefined ? {body: args.body} : {}),
+  };
+  const res = await fetch(args.url, init);
+  const headers: Record<string, string | undefined> = {};
+  res.headers.forEach((value, key) => {
+    headers[key.toLowerCase()] = value;
+  });
+  const json: unknown = await res.json().catch(() => null);
+  return {status: res.status, headers, json};
+}
+
+/**
+ * Reusable live/unit verification helper confirming that `POST /_academy/api/session/end`
+ * followed immediately by a background `POST /sensorhub/oscar/sandbox/presence` beacon
+ * returns HTTP `503` without respawning a ghost session.
+ */
+export async function verifyAcademyNoGhostSessionRespawn(
+  options: VerifyAcademyNoGhostSessionRespawnOptions,
+): Promise<OracleAssessment> {
+  const baseUrl = options.academyBaseUrl.replace(/\/+$/, "");
+  const origin = new URL(baseUrl).origin;
+  const requester = options.requestFn ?? defaultAcademyRequestFn;
+
+  const baseHeaders: Record<string, string> = {
+    Accept: "application/json",
+    Origin: origin,
+    ...(options.cookieHeader ? {Cookie: options.cookieHeader} : {}),
+    ...(options.extraHeaders ?? {}),
+  };
+
+  const endRes = await requester({
+    method: "POST",
+    url: `${baseUrl}/_academy/api/session/end`,
+    headers: {
+      ...baseHeaders,
+      "X-Requested-With": "XMLHttpRequest",
+    },
+  });
+
+  // Immediately fire a background presence leave/heartbeat using the pre-end credentials
+  // (reproducing an in-flight tab heartbeat or pagehide keepalive beacon).
+  const presenceRes = await requester({
+    method: "POST",
+    url: `${baseUrl}/sensorhub/oscar/sandbox/presence`,
+    headers: {
+      ...baseHeaders,
+      "Content-Type": "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+    },
+    body: JSON.stringify({
+      tabId: "ghost-respawn-probe-01",
+      activeTrack: "operator",
+      leaving: true,
+    }),
+  });
+
+  // Query status WITHOUT ?ensure=1 to verify no ghost container respawned.
+  const statusRes = await requester({
+    method: "GET",
+    url: `${baseUrl}/_academy/api/status`,
+    headers: baseHeaders,
+  });
+
+  return assessAcademyNoGhostSessionRespawn({
+    endSessionStatus: endRes.status,
+    endSessionBody:
+      endRes.json && typeof endRes.json === "object" && !Array.isArray(endRes.json)
+        ? (endRes.json as Record<string, unknown>)
+        : null,
+    presenceAfterEndStatus: presenceRes.status,
+    presenceAfterEndLocation: presenceRes.headers.location ?? null,
+    statusAfterPresenceHttpStatus: statusRes.status,
+    statusAfterPresencePayload:
+      statusRes.json && typeof statusRes.json === "object" && !Array.isArray(statusRes.json)
+        ? (statusRes.json as AcademyPublicStatusPayload)
+        : null,
+    ...(options.activeSessionsBeforeEnd !== undefined
+      ? {activeSessionsBeforeEnd: options.activeSessionsBeforeEnd}
+      : {}),
+  });
+}

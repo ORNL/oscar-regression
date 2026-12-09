@@ -8,6 +8,7 @@ import {
   assessAcademyTenantIsolation,
   assessAcademyZeroResidue,
   parseAcademyDockerResidueInventory,
+  verifyAcademyNoGhostSessionRespawn,
   type AcademyDockerResidueInventory,
   type AcademyPublicStatusPayload,
   type SandboxActiveStatusPayload,
@@ -836,48 +837,91 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       }
     });
 
-    // Step 5: User A and User B click End Session -> clean /_academy/ended confirmation.
+    // Step 5a: User A clicks End Session -> clean /_academy/ended confirmation.
     await this.check({
       scenario: "academy-multi-tenant",
       category: "end-session-teardown",
-      action: "verify User A and User B End Session controls land cleanly on /_academy/ended",
+      action: "verify User A End Session control lands cleanly on /_academy/ended",
       target: `${academyBaseUrl}/_academy/ended`,
-      expected: "both trainees reach /_academy/ended with session-wiped confirmation",
+      expected: "trainee reaches /_academy/ended with session-wiped confirmation",
     }, async () => {
-      const results: string[] = [];
-      let allEndedCleanly = true;
-
-      for (const session of [sessionA!, sessionB!]) {
-        if (!(await session.page.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
-          await session.page.getByTestId("navbar-training-coach-toggle").click().catch(() => {});
-        }
-        await session.page.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
-        await session.page.getByTestId("academy-end-session-btn").click();
-        await session.page.getByTestId("academy-confirm-bar").waitFor({state: "visible", timeout: 10_000});
-        await session.page.getByTestId("academy-confirm-action-btn").click();
-
-        const reachedEnded = await session.page
-          .waitForURL((u) => u.pathname.startsWith("/_academy/ended"), {timeout: 30_000})
-          .then(() => true)
-          .catch(() => false);
-        const bodyText = await session.page.evaluate(() => document.body?.innerText || "");
-        const hasConfirmation = ACADEMY_ENDED_NOTICE_PATTERNS.some((pattern) => pattern.test(bodyText));
-        if (reachedEnded) {
-          session.ended = true;
-        }
-        const ok = reachedEnded && hasConfirmation;
-        if (!ok) allEndedCleanly = false;
-        results.push(`${session.traineeId}(endedUrl=${reachedEnded},confirmed=${hasConfirmation})`);
+      const session = sessionA!;
+      if (!(await session.page.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+        await session.page.getByTestId("navbar-training-coach-toggle").click().catch(() => {});
       }
+      await session.page.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
+      await session.page.getByTestId("academy-end-session-btn").click();
+      await session.page.getByTestId("academy-confirm-bar").waitFor({state: "visible", timeout: 10_000});
+      await session.page.getByTestId("academy-confirm-action-btn").click();
 
-      const evidence = allEndedCleanly
+      const reachedEnded = await session.page
+        .waitForURL((u) => u.pathname.startsWith("/_academy/ended"), {timeout: 30_000})
+        .then(() => true)
+        .catch(() => false);
+      const bodyText = await session.page.evaluate(() => document.body?.innerText || "");
+      const hasConfirmation = ACADEMY_ENDED_NOTICE_PATTERNS.some((pattern) => pattern.test(bodyText));
+      if (reachedEnded) {
+        session.ended = true;
+      }
+      const ok = reachedEnded && hasConfirmation;
+      const evidence = ok
         ? ""
-        : await this.screenshotOnFailure(sessionA!.page, "academy-end-session-failed");
+        : await this.screenshotOnFailure(session.page, "academy-end-session-failed");
       return {
-        passed: allEndedCleanly,
-        observed: results.join("; "),
+        passed: ok,
+        observed: `${session.traineeId}(endedUrl=${reachedEnded},confirmed=${hasConfirmation})`,
         evidence,
       };
+    });
+
+    // Step 5b: User B ends session via API and immediately fires a racing background
+    // POST /sensorhub/oscar/sandbox/presence beacon using the pre-end Cookie header ->
+    // must return HTTP 503 without respawning a ghost session (v4.3.9+).
+    await this.check({
+      scenario: "academy-multi-tenant",
+      category: "no-ghost-session-respawn",
+      action: "verify POST /_academy/api/session/end followed immediately by background POST /sensorhub/oscar/sandbox/presence returns HTTP 503 without respawning a ghost session",
+      target: `${academyBaseUrl}/sensorhub/oscar/sandbox/presence`,
+      expected: "POST /_academy/api/session/end returns 200, immediate background POST /sandbox/presence returns 503, and GET /_academy/api/status stays stopped without ghost respawn",
+    }, async () => {
+      const preCookies = await sessionB!.ctx.cookies(academyBaseUrl);
+      const preEndCookieHeader = preCookies.map((c) => `${c.name}=${c.value}`).join("; ");
+      const preStatus = await fetchAcademyPublicStatus(sessionB!.ctx.request, academyBaseUrl, false);
+      const activeBefore = typeof preStatus.payload?.activeSessions === "number"
+        ? preStatus.payload.activeSessions
+        : undefined;
+
+      const rawCtx = await browser.newContext({ignoreHTTPSErrors: true});
+      try {
+        const assessment = await verifyAcademyNoGhostSessionRespawn({
+          academyBaseUrl,
+          ...(preEndCookieHeader ? {cookieHeader: preEndCookieHeader} : {}),
+          ...(activeBefore !== undefined ? {activeSessionsBeforeEnd: activeBefore} : {}),
+          requestFn: async ({method, url, headers, body}) => {
+            const res = await rawCtx.request.fetch(url, {
+              method,
+              headers,
+              ...(body !== undefined ? {data: body} : {}),
+              maxRedirects: 0,
+            });
+            try {
+              const status = res.status();
+              const resHeaders = res.headers();
+              const json: unknown = await res.json().catch(() => null);
+              return {status, headers: resHeaders, json};
+            } finally {
+              await res.dispose();
+            }
+          },
+        });
+        sessionB!.ended = true;
+        return {
+          passed: assessment.passed,
+          observed: assessment.summary,
+        };
+      } finally {
+        await rawCtx.close().catch(() => {});
+      }
     });
   } finally {
     for (const session of activeSessions) {
