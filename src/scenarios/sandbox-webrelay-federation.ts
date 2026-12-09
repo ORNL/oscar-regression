@@ -367,6 +367,22 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
       const detectedTrackBtnCount = await sbPage.locator('[data-testid^="training-track-btn-"]').count();
       const verifyV439Academy = requireV439Academy || detectedTrackBtnCount >= 4;
 
+      const selectTrainingTrack = async (trackBtn: ReturnType<typeof sbPage.locator>): Promise<void> => {
+        await trackBtn.click();
+        const confirmBtn = sbPage.getByTestId("training-track-switch-confirm-btn");
+        if (await confirmBtn.waitFor({state: "visible", timeout: 1_500}).then(() => true).catch(() => false)) {
+          await confirmBtn.click();
+          await sbPage.getByTestId("training-track-switch-confirm").waitFor({state: "hidden", timeout: 15_000}).catch(() => {});
+        }
+        await sbPage.waitForFunction(
+          () => {
+            const btns = Array.from(document.querySelectorAll('[data-testid^="training-track-btn-"]'));
+            return btns.length > 0 && btns.every((b) => !(b as HTMLButtonElement).disabled);
+          },
+          {timeout: 15_000},
+        ).catch(() => {});
+      };
+
       if (verifyV439Academy) {
         await this.check({
           scenario: "training-sandbox",
@@ -413,7 +429,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
               const rect = primerEl.getBoundingClientRect();
               primerVisible = rect.width > 0 && rect.height > 0;
               const explicitSteps = primerEl.querySelectorAll(
-                '[data-testid^="training-primer-step-"], [data-testid^="training-welcome-step-"], [data-testid^="coach-primer-step-"], [data-testid*="-step-"], li',
+                '.oscar-coach-welcome-step, [data-testid^="training-primer-step-"], [data-testid^="training-welcome-step-"], [data-testid^="coach-primer-step-"], [data-testid*="-step-"], li',
               ).length;
               primerStepCount = explicitSteps;
               if (primerStepCount < 3) {
@@ -426,10 +442,17 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             }
 
             const trackButtons = Array.from(document.querySelectorAll('[data-testid^="training-track-btn-"]')).map(
-              (btn) => ({
-                testId: btn.getAttribute("data-testid") || "",
-                label: (btn.textContent || "").replace(/\s+/g, " ").trim(),
-              }),
+              (btn) => {
+                const htmlBtn = btn as HTMLElement;
+                const childParts = Array.from(btn.children)
+                  .map((c) => (c.textContent || "").trim())
+                  .filter(Boolean);
+                const rawLabel = (htmlBtn.innerText || childParts.join(" ") || btn.textContent || "");
+                return {
+                  testId: btn.getAttribute("data-testid") || "",
+                  label: rawLabel.replace(/\s+/g, " ").trim(),
+                };
+              },
             );
 
             return {
@@ -476,7 +499,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           expected: "Lab 1.3 loads DemoLane01 without 'Lane ID: null'; sup-health renders 4 distinct spotlight labels; navigating to /event-details from Lab 1.4 keeps Lab 1.4 active instead of resetting to Lab 1.1",
         }, async () => {
           // 1. Lab 1.3 -> Go to Lab Page -> /lane-view DemoLane01 (zero "Lane ID: null")
-          await sbPage.getByTestId("training-track-btn-operator").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
           const lab13Chip = sbPage.getByTestId("training-lab-chip-op-lane-map");
           if (await lab13Chip.isVisible().catch(() => false)) {
             await lab13Chip.click();
@@ -498,7 +521,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           });
 
           // 2. Supervisor Subsystem Health (sup-health) renders 4 distinct spotlight labels
-          await sbPage.getByTestId("training-track-btn-supervisor").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-supervisor"));
           const supHealthChip = sbPage.getByTestId("training-lab-chip-sup-health");
           if (await supHealthChip.isVisible().catch(() => false)) {
             await supHealthChip.click();
@@ -516,7 +539,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           });
 
           // 3. Coach Active-Lab Persistence: select Lab 1.4 -> navigate to /event-details -> Lab 1.4 stays active
-          await sbPage.getByTestId("training-track-btn-operator").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
           const lab14Chip = sbPage.getByTestId("training-lab-chip-op-2");
           let beforeLabId = "op-2";
           if (await lab14Chip.isVisible().catch(() => false)) {
@@ -601,7 +624,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             await sbPage.getByTestId("navbar-training-coach-toggle").click();
           }
           await sbPage.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
-          await sbPage.getByTestId("training-track-btn-operator").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
           await sbPage.getByTestId("training-lab-chip-op-3").click();
           await sbPage.waitForURL((u) => u.pathname.includes("/event-log"), {timeout: 10_000});
           await sbPage.getByTestId("training-inject-norm_eml").click();
@@ -707,7 +730,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           expectedSubstrings: ["Regression Operator", "DemoLane01"],
         });
 
-        await sbPage.getByTestId("training-track-btn-administrator").click();
+        await selectTrainingTrack(sbPage.getByTestId("training-track-btn-administrator"));
         const splitBtn = sbPage.getByTestId("training-toggle-split-admin");
         await splitBtn.waitFor({state: "visible", timeout: 15_000});
         await splitBtn.click();
@@ -721,7 +744,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             .locator('[data-testid^="training-track-btn-"]:not([data-testid="training-track-btn-operator"]):not([data-testid="training-track-btn-supervisor"]):not([data-testid="training-track-btn-administrator"])')
             .first();
           if (await specialtyTrackBtn.isVisible().catch(() => false)) {
-            await specialtyTrackBtn.click();
+            await selectTrainingTrack(specialtyTrackBtn);
             adm5Chip = sbPage.getByTestId("training-lab-chip-adm-5");
           }
         }
@@ -761,7 +784,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             ? `4 curriculum tracks expose >= ${expectedTotalLabs} total labs with >= 1 lab per track, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Release Channels lab covers Release Channels`
             : `tracks expose 8 Operator + ${expectedSupCount} Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades`,
         }, async () => {
-          await sbPage.getByTestId("training-track-btn-operator").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
           const opCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
           const roleScopeVisible = await sbPage.getByTestId("training-track-role-scope").isVisible();
           const nativeProgressVisible = (await sbPage.locator('[data-testid="training-track-progress"] progress').count()) >= 1;
@@ -774,10 +797,10 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           }
           const keyTermsDtCount = await keyTermsDetails.locator("dl dt").count();
 
-          await sbPage.getByTestId("training-track-btn-supervisor").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-supervisor"));
           const supCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
 
-          await sbPage.getByTestId("training-track-btn-administrator").click();
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-administrator"));
           const admCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
 
           let specialtyCount = 0;
@@ -786,14 +809,14 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             .first();
           const hasSpecialtyTrack = await specialtyTrackBtn.isVisible().catch(() => false);
           if (hasSpecialtyTrack) {
-            await specialtyTrackBtn.click();
+            await selectTrainingTrack(specialtyTrackBtn);
             specialtyCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
           }
 
           // Locate adm-lifecycle across Admin Core and Optional Specialty tracks.
           let lifecycleChip = sbPage.getByTestId("training-lab-chip-adm-lifecycle");
           if (!(await lifecycleChip.isVisible().catch(() => false))) {
-            await sbPage.getByTestId("training-track-btn-administrator").click();
+            await selectTrainingTrack(sbPage.getByTestId("training-track-btn-administrator"));
             lifecycleChip = sbPage.getByTestId("training-lab-chip-adm-lifecycle");
           }
           await lifecycleChip.click();
