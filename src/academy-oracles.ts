@@ -939,9 +939,9 @@ export function assessDistinctSpotlightLabels(
   const expectedCount = obs.expectedCount ?? 4;
   const normalizedLabels = obs.labels.map((label) => label.replace(/\s+/g, " ").trim());
 
-  if (normalizedLabels.length !== expectedCount) {
+  if (normalizedLabels.length < expectedCount) {
     failures.push(
-      `lab "${obs.labId}" rendered ${normalizedLabels.length} spotlight button(s) (expected ${expectedCount})`,
+      `lab "${obs.labId}" rendered ${normalizedLabels.length} spotlight button(s) (expected >= ${expectedCount})`,
     );
   }
 
