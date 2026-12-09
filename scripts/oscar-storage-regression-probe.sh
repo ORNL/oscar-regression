@@ -2436,7 +2436,7 @@ case $action in
       flock -w "${OSCAR_STORAGE_LOCK_WAIT_SECONDS:-300}" 8 ||
         fail 'Could not acquire the idle deployment lock for its concurrency oracle.'
       set +e
-      (exec 8>&-; bash oscar.sh archive status) >"$lock_log" 2>&1
+      (exec 8>&-; bash oscar.sh archive verify) >"$lock_log" 2>&1
       concurrent_status=$?
       set -e
       flock -u 8
