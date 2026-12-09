@@ -92,12 +92,19 @@ import {
 } from "../diagnostics-extension.js";
 import {
   assessSopRuntimeExtension,
+  buildTrainingFlowCustomSopPack,
   buildValidCustomSopPack,
   buildXssSopPack,
+  buildXssTrainingFlowSopPack,
   extractSopSource,
+  extractSopTrainingFlow,
   isV439Release,
   MALFORMED_SOP_JSON_PAYLOAD,
+  SOP_CANARY_HIDDEN_LAB_IDS,
   SOP_CANARY_ORGANIZATION_NAME,
+  SOP_CANARY_PROMOTED_LAB_IDS,
+  SOP_CANARY_SITE_NOTE_LAB_ID,
+  SOP_CANARY_SITE_NOTE_TEXT,
   SOP_EXTENSION_ENDPOINTS,
   type SopExtHttpObservation,
 } from "../sop-extension.js";
@@ -1284,14 +1291,14 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       });
     }
 
-    // v4.3.9+ Pluggable Organization SOP Extension (GET/POST/DELETE /sensorhub/oscar/extensions/sop + UI)
+    // v4.3.9+ Pluggable Organization SOP Extension & Training Flow (GET/POST/DELETE /sensorhub/oscar/extensions/sop + UI)
     if (expectSopTab) {
       await this.check({
         scenario: "runtime-extensions",
         category: "sop",
-        action: "verify Pluggable Organization SOP Extension default pack, template download, malformed/XSS 400 rejection, custom upload, DELETE/reset restoration, /extensions SOP tab, and Help (?) Triage Playbook & Org SOP viewer",
+        action: "verify Pluggable Organization SOP Extension & Training Flow default pack, template download, malformed/XSS/site-note-XSS 400 rejection, custom upload with trainingFlow, DELETE/reset restoration, /extensions SOP tab + training-flow editor, and Help (?) Triage Playbook & Org SOP viewer",
         target: `${SOP_EXTENSION_ENDPOINTS.active}, ${SOP_EXTENSION_ENDPOINTS.template}, /extensions?tab=sop, and Help (?)`,
-        expected: "GET /sop returns HTTP 200 source='default' with 6 required triage scenarios and 11 dispositionGuidance codes (1-11); GET /sop/template returns valid JSON; malformed JSON and <script> XSS return HTTP 400 with zero mutation; valid custom SOP activates source='custom' with organizationName; DELETE/reset restores source='default'; /extensions SOP tab and Help (?) Triage Playbook & Org SOP viewer render cleanly with 0 page errors",
+        expected: "GET /sop returns HTTP 200 source='default' with 6 required triage scenarios and 11 dispositionGuidance codes (1-11); GET /sop/template returns valid JSON; malformed JSON, <script> XSS, and trainingFlow.siteNotesByLabId XSS return HTTP 400 with zero mutation; valid custom SOP activates source='custom' with organizationName and trainingFlow overrides (hidden op-5, promoted op-4, siteNotesByLabId['op-2']); DELETE/reset restores source='default' with empty trainingFlow overrides; /extensions SOP tab (including sop-training-flow-editor when supported) and Help (?) Triage Playbook & Org SOP viewer render cleanly with 0 page errors",
       }, async () => {
         const fetchSopObs = async (path: string): Promise<SopExtHttpObservation> => {
           const res = await page.context().request.get(this.viewerUrl(path), {
@@ -1355,6 +1362,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           fetchSopObs(SOP_EXTENSION_ENDPOINTS.active),
           fetchSopObs(SOP_EXTENSION_ENDPOINTS.template),
         ]);
+        const trainingFlowSupported = extractSopTrainingFlow(initialGet.body) !== null;
 
         const malformedRes = await page.context().request.post(
           this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
@@ -1377,6 +1385,20 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         const xssPayloadPostStatus = xssRes.status();
         await xssRes.dispose();
 
+        let xssSiteNotePostStatus: number | undefined;
+        if (trainingFlowSupported) {
+          const xssSiteNotePack = buildXssTrainingFlowSopPack(templateGet.body ?? initialGet.body);
+          const xssSiteNoteRes = await page.context().request.post(
+            this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+            {
+              headers: {...extHeaders, Accept: "application/json", "Content-Type": "application/json"},
+              data: Buffer.from(JSON.stringify(xssSiteNotePack), "utf8"),
+            },
+          );
+          xssSiteNotePostStatus = xssSiteNoteRes.status();
+          await xssSiteNoteRes.dispose();
+        }
+
         const postInvalidGet = await fetchSopObs(SOP_EXTENSION_ENDPOINTS.active);
 
         let customUploadPost: SopExtHttpObservation | undefined;
@@ -1388,10 +1410,15 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           let uploadedCustomSop = false;
           let resetCompleted = false;
           try {
-            const customPack = buildValidCustomSopPack(
-              templateGet.body ?? initialGet.body,
-              SOP_CANARY_ORGANIZATION_NAME,
-            );
+            const customPack = trainingFlowSupported
+              ? buildTrainingFlowCustomSopPack(
+                templateGet.body ?? initialGet.body,
+                SOP_CANARY_ORGANIZATION_NAME,
+              )
+              : buildValidCustomSopPack(
+                templateGet.body ?? initialGet.body,
+                SOP_CANARY_ORGANIZATION_NAME,
+              );
             uploadedCustomSop = true;
             const upRes = await page.context().request.post(
               this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
@@ -1417,10 +1444,18 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
 
             resetOrDeleteResponse = await resetSopToDefault();
             afterResetGet = await fetchSopObs(SOP_EXTENSION_ENDPOINTS.active);
+            const restoredTrainingFlow = extractSopTrainingFlow(afterResetGet.body);
+            const trainingFlowRestoredClean =
+              !trainingFlowSupported ||
+              (restoredTrainingFlow !== null &&
+                restoredTrainingFlow.hiddenLabIds.length === 0 &&
+                restoredTrainingFlow.promotedSpecialtyLabIds.length === 0 &&
+                Object.keys(restoredTrainingFlow.siteNotesByLabId).length === 0);
             if (
               (resetOrDeleteResponse.status === 200 || resetOrDeleteResponse.status === 204) &&
               afterResetGet.status === 200 &&
-              extractSopSource(afterResetGet.body) === "default"
+              extractSopSource(afterResetGet.body) === "default" &&
+              trainingFlowRestoredClean
             ) {
               resetCompleted = true;
             }
@@ -1497,6 +1532,16 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
             /Template|Upload|Default/i.test(extBodyText);
         }
 
+        let trainingFlowEditorVisible: boolean | undefined;
+        if (trainingFlowSupported) {
+          trainingFlowEditorVisible = await page
+            .getByTestId("sop-training-flow-editor")
+            .first()
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+        }
+
         let helpDialogOpened = false;
         let helpSopViewerVisible = false;
         const helpBtn = page.getByTestId("navbar-help-button");
@@ -1557,9 +1602,18 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           templateGet,
           malformedJsonPostStatus,
           xssPayloadPostStatus,
+          ...(xssSiteNotePostStatus !== undefined ? {xssSiteNotePostStatus} : {}),
           postInvalidGet,
           ...(preSopCustom ? {preservedPreExistingCustom: true} : {}),
           expectedCustomOrganizationName: SOP_CANARY_ORGANIZATION_NAME,
+          ...(trainingFlowSupported
+            ? {
+              expectedHiddenLabIds: SOP_CANARY_HIDDEN_LAB_IDS,
+              expectedPromotedLabIds: SOP_CANARY_PROMOTED_LAB_IDS,
+              expectedSiteNoteLabId: SOP_CANARY_SITE_NOTE_LAB_ID,
+              expectedSiteNoteSubstring: SOP_CANARY_SITE_NOTE_TEXT,
+            }
+            : {}),
           ...(customUploadPost !== undefined ? {customUploadPost} : {}),
           ...(afterCustomUploadGet !== undefined ? {afterCustomUploadGet} : {}),
           ...(resetOrDeleteResponse !== undefined ? {resetOrDeleteResponse} : {}),
@@ -1568,6 +1622,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
             extensionsNavStatus,
             extensionsSopTabVisible,
             extensionsSopPanelVisible,
+            ...(trainingFlowEditorVisible !== undefined ? {trainingFlowEditorVisible} : {}),
             helpDialogOpened,
             helpSopViewerVisible,
             newPageErrors: afterPageErrors - beforePageErrors,
@@ -1655,6 +1710,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     const code = res.status();
     await res.dispose();
     let sopSourceAfterReset: string | null = null;
+    let sopTrainingFlowClean = true;
     let sopOk = true;
     if ((requireSopExtension || sopSupported) && !preSopCustom) {
       const sopRes = await page.context().request.get(
@@ -1665,7 +1721,13 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       const sopCode = sopRes.status();
       await sopRes.dispose();
       sopSourceAfterReset = extractSopSource(sopBody);
-      sopOk = sopCode === 200 && sopSourceAfterReset === "default";
+      const sopTrainingFlowAfterReset = extractSopTrainingFlow(sopBody);
+      sopTrainingFlowClean =
+        sopTrainingFlowAfterReset === null ||
+        (sopTrainingFlowAfterReset.hiddenLabIds.length === 0 &&
+          sopTrainingFlowAfterReset.promotedSpecialtyLabIds.length === 0 &&
+          Object.keys(sopTrainingFlowAfterReset.siteNotesByLabId).length === 0);
+      sopOk = sopCode === 200 && sopSourceAfterReset === "default" && sopTrainingFlowClean;
     }
     const ocrOk = preOcrCustom || st.ocr?.customActive === false;
     const mapsOk = preMapsCustom || st.maps?.customActive === false;
@@ -1676,7 +1738,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     const passed = code === 200 && ocrOk && mapsOk && specOk && trustOk && polOk && diagOk && sopOk;
     return {
       passed,
-      observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}${requireDiagnosticsExtension ? `; diagnostics=${String(st.diagnostics?.customActive)}` : ""}${requireSopExtension || sopSupported ? `; sopSource=${String(sopSourceAfterReset ?? (preSopCustom ? "preserved-custom" : "unknown"))}` : ""}`,
+      observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}${requireDiagnosticsExtension ? `; diagnostics=${String(st.diagnostics?.customActive)}` : ""}${requireSopExtension || sopSupported ? `; sopSource=${String(sopSourceAfterReset ?? (preSopCustom ? "preserved-custom" : "unknown"))}; sopTrainingFlowClean=${String(sopTrainingFlowClean)}` : ""}`,
     };
   });
 
