@@ -40,10 +40,27 @@ export const SOP_REQUIRED_DISPOSITION_CODES = [
 
 export const SOP_CANARY_ORGANIZATION_NAME = "Regression Port Radiation Authority SOP";
 
+export const SOP_CANARY_HIDDEN_LAB_IDS = ["op-5"] as const;
+export const SOP_CANARY_PROMOTED_LAB_IDS = ["op-4"] as const;
+export const SOP_CANARY_SITE_NOTE_LAB_ID = "op-2";
+export const SOP_CANARY_SITE_NOTE_TEXT =
+  "Regression Site Note: Divert gamma alarms over 500 cps to Secondary Bay 2.";
+
 export const MALFORMED_SOP_JSON_PAYLOAD =
   '{"organizationName": "Regression Malformed SOP", "triageScenarios": [';
 
 export const XSS_SCRIPT_PATTERN = /<\s*\/?\s*script\b/i;
+
+export interface SopTrainingFlow {
+  autoHideDisabledFeatures: boolean;
+  hiddenLabIds: string[];
+  promotedSpecialtyLabIds: string[];
+  siteNotesByLabId: Record<string, string>;
+}
+
+export interface SopSiteFeatures {
+  cargoUffEnabled: boolean | null;
+}
 
 export interface SopExtHttpObservation {
   status: number;
@@ -55,6 +72,8 @@ export interface SopExtensionUiObservation {
   extensionsNavStatus: number;
   extensionsSopTabVisible: boolean;
   extensionsSopPanelVisible: boolean;
+  /** Optional visibility check for /extensions?tab=sop Organization Training Flow editor (`sop-training-flow-editor`) */
+  trainingFlowEditorVisible?: boolean;
   helpDialogOpened: boolean;
   helpSopViewerVisible: boolean;
   newPageErrors: number;
@@ -69,6 +88,8 @@ export interface SopRuntimeExtensionObservation {
   malformedJsonPostStatus: number;
   /** POST /sensorhub/oscar/extensions/sop with <script> XSS payload (expected HTTP 400) */
   xssPayloadPostStatus: number;
+  /** Optional POST /sensorhub/oscar/extensions/sop with <script> XSS in trainingFlow.siteNotesByLabId (expected HTTP 400) */
+  xssSiteNotePostStatus?: number;
   /** GET /sensorhub/oscar/extensions/sop immediately after invalid POSTs to confirm zero mutation */
   postInvalidGet: SopExtHttpObservation;
   /**
@@ -78,6 +99,14 @@ export interface SopRuntimeExtensionObservation {
   preservedPreExistingCustom?: boolean;
   /** Expected custom organizationName submitted in valid custom SOP upload */
   expectedCustomOrganizationName?: string;
+  /** Optional expected hidden lab IDs reflected in trainingFlow.hiddenLabIds after custom upload and cleared on reset */
+  expectedHiddenLabIds?: readonly string[];
+  /** Optional expected promoted lab IDs reflected in trainingFlow.promotedSpecialtyLabIds after custom upload and cleared on reset */
+  expectedPromotedLabIds?: readonly string[];
+  /** Optional lab ID expected to carry a site note in trainingFlow.siteNotesByLabId after custom upload and cleared on reset */
+  expectedSiteNoteLabId?: string;
+  /** Optional substring expected within trainingFlow.siteNotesByLabId[expectedSiteNoteLabId] after custom upload */
+  expectedSiteNoteSubstring?: string;
   /** POST /sensorhub/oscar/extensions/sop with valid custom organization SOP pack (expected HTTP 200) */
   customUploadPost?: SopExtHttpObservation;
   /** Follow-up GET /sensorhub/oscar/extensions/sop confirming source="custom" and organizationName */
@@ -102,7 +131,9 @@ export interface SopRuntimeExtensionAssessment {
   scenarioCount: number;
   dispositionCodeCount: number;
   customOrganizationName: string | null;
+  customTrainingFlow: SopTrainingFlow | null;
   restoredSource: string | null;
+  restoredTrainingFlow: SopTrainingFlow | null;
   summary: string;
   failures: string[];
 }
@@ -261,6 +292,120 @@ export function extractSopDispositionCodes(body: unknown): string[] {
     }
   }
   return [...codes].sort((a, b) => Number(a) - Number(b));
+}
+
+/**
+ * Extracts normalized Organization Training Flow (`trainingFlow`) customization
+ * settings from top-level or nested `pack` / `sop` / `activePack` envelopes.
+ * Returns `null` when `trainingFlow` is absent or not an object.
+ */
+export function extractSopTrainingFlow(body: unknown): SopTrainingFlow | null {
+  if (!isRecord(body)) return null;
+  const payload = extractSopPayload(body);
+  const raw =
+    (isRecord(body.trainingFlow) ? body.trainingFlow : undefined) ??
+    (payload && isRecord(payload.trainingFlow) ? payload.trainingFlow : undefined) ??
+    (payload && isRecord(payload.pack) && isRecord(payload.pack.trainingFlow)
+      ? payload.pack.trainingFlow
+      : undefined) ??
+    (payload && isRecord(payload.sop) && isRecord(payload.sop.trainingFlow)
+      ? payload.sop.trainingFlow
+      : undefined) ??
+    (payload && isRecord(payload.activePack) && isRecord(payload.activePack.trainingFlow)
+      ? payload.activePack.trainingFlow
+      : undefined);
+  if (!raw) return null;
+
+  const hiddenLabIds: string[] = [];
+  if (Array.isArray(raw.hiddenLabIds)) {
+    const seen = new Set<string>();
+    for (const item of raw.hiddenLabIds) {
+      if (isNonEmptyString(item)) {
+        const trimmed = item.trim();
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          hiddenLabIds.push(trimmed);
+        }
+      }
+    }
+  }
+
+  const promotedSpecialtyLabIds: string[] = [];
+  if (Array.isArray(raw.promotedSpecialtyLabIds)) {
+    const seen = new Set<string>();
+    for (const item of raw.promotedSpecialtyLabIds) {
+      if (isNonEmptyString(item)) {
+        const trimmed = item.trim();
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          promotedSpecialtyLabIds.push(trimmed);
+        }
+      }
+    }
+  }
+
+  const siteNotesByLabId: Record<string, string> = {};
+  if (isRecord(raw.siteNotesByLabId)) {
+    for (const [key, value] of Object.entries(raw.siteNotesByLabId)) {
+      const trimmedKey = key.trim();
+      if (trimmedKey.length > 0 && isNonEmptyString(value)) {
+        siteNotesByLabId[trimmedKey] = value.trim();
+      }
+    }
+  }
+
+  return {
+    autoHideDisabledFeatures:
+      typeof raw.autoHideDisabledFeatures === "boolean" ? raw.autoHideDisabledFeatures : false,
+    hiddenLabIds,
+    promotedSpecialtyLabIds,
+    siteNotesByLabId,
+  };
+}
+
+/**
+ * Extracts read-only runtime `siteFeatures` metadata (e.g. `cargoUffEnabled`) from
+ * top-level or nested `pack` / `sop` / `activePack` SOP envelopes when present.
+ */
+export function extractSopSiteFeatures(body: unknown): SopSiteFeatures | null {
+  if (!isRecord(body)) return null;
+  const payload = extractSopPayload(body);
+  const raw =
+    (isRecord(body.siteFeatures) ? body.siteFeatures : undefined) ??
+    (payload && isRecord(payload.siteFeatures) ? payload.siteFeatures : undefined) ??
+    (payload && isRecord(payload.pack) && isRecord(payload.pack.siteFeatures)
+      ? payload.pack.siteFeatures
+      : undefined) ??
+    (payload && isRecord(payload.sop) && isRecord(payload.sop.siteFeatures)
+      ? payload.sop.siteFeatures
+      : undefined) ??
+    (payload && isRecord(payload.activePack) && isRecord(payload.activePack.siteFeatures)
+      ? payload.activePack.siteFeatures
+      : undefined);
+  if (!raw) return null;
+  return {
+    cargoUffEnabled: typeof raw.cargoUffEnabled === "boolean" ? raw.cargoUffEnabled : null,
+  };
+}
+
+function trainingFlowsEqual(a: SopTrainingFlow, b: SopTrainingFlow): boolean {
+  if (a.autoHideDisabledFeatures !== b.autoHideDisabledFeatures) return false;
+  const aHidden = [...a.hiddenLabIds].sort();
+  const bHidden = [...b.hiddenLabIds].sort();
+  if (aHidden.length !== bHidden.length || aHidden.some((v, i) => v !== bHidden[i])) {
+    return false;
+  }
+  const aPromoted = [...a.promotedSpecialtyLabIds].sort();
+  const bPromoted = [...b.promotedSpecialtyLabIds].sort();
+  if (aPromoted.length !== bPromoted.length || aPromoted.some((v, i) => v !== bPromoted[i])) {
+    return false;
+  }
+  const aNoteKeys = Object.keys(a.siteNotesByLabId).sort();
+  const bNoteKeys = Object.keys(b.siteNotesByLabId).sort();
+  if (aNoteKeys.length !== bNoteKeys.length) return false;
+  return aNoteKeys.every(
+    (k, i) => k === bNoteKeys[i] && a.siteNotesByLabId[k] === b.siteNotesByLabId[k],
+  );
 }
 
 function containsScriptTagDeep(value: unknown): boolean {
@@ -435,8 +580,30 @@ export function buildValidCustomSopPack(
   delete cloned.customActive;
   delete cloned.loadedAt;
   delete cloned.sha256;
+  delete cloned.siteFeatures;
   cloned.organizationName = organizationName;
   return cloned;
+}
+
+/**
+ * Clones a downloaded SOP template (via {@link buildValidCustomSopPack}) and populates
+ * a canary `trainingFlow` customization contract (hiding `op-5`, promoting `op-4`, and
+ * attaching a per-lab site note on `op-2`) for single-pass SOP + Training Flow validation.
+ */
+export function buildTrainingFlowCustomSopPack(
+  templateBody: unknown,
+  organizationName: string = SOP_CANARY_ORGANIZATION_NAME,
+): Record<string, unknown> {
+  const pack = buildValidCustomSopPack(templateBody, organizationName);
+  pack.trainingFlow = {
+    autoHideDisabledFeatures: true,
+    hiddenLabIds: [...SOP_CANARY_HIDDEN_LAB_IDS],
+    promotedSpecialtyLabIds: [...SOP_CANARY_PROMOTED_LAB_IDS],
+    siteNotesByLabId: {
+      [SOP_CANARY_SITE_NOTE_LAB_ID]: SOP_CANARY_SITE_NOTE_TEXT,
+    },
+  };
+  return pack;
 }
 
 /**
@@ -452,10 +619,28 @@ export function buildXssSopPack(templateBody?: unknown): Record<string, unknown>
 }
 
 /**
+ * Builds an adversarial SOP payload embedding `<script>` XSS markup inside
+ * `trainingFlow.siteNotesByLabId["op-2"]` (with a clean `organizationName`) so
+ * `POST /sensorhub/oscar/extensions/sop` XSS validation of per-lab site notes is
+ * explicitly verified to return HTTP 400.
+ */
+export function buildXssTrainingFlowSopPack(templateBody?: unknown): Record<string, unknown> {
+  const pack = buildTrainingFlowCustomSopPack(
+    templateBody ?? null,
+    SOP_CANARY_ORGANIZATION_NAME,
+  );
+  const tf = pack.trainingFlow as Record<string, unknown>;
+  tf.siteNotesByLabId = {
+    [SOP_CANARY_SITE_NOTE_LAB_ID]: 'Divert gamma alarms <script>alert("xss")</script> to Secondary Bay 2.',
+  };
+  return pack;
+}
+
+/**
  * Pure oracle assessing the complete OSCAR v4.3.9+ Pluggable Organization SOP Extension
  * lifecycle: default GET, template download, malformed JSON + XSS 400 rejection with zero
- * state mutation, custom pack upload + reflection, DELETE/reset restoration to default, and
- * optional Playwright UI checks on `/extensions` and Help (`?`).
+ * state mutation, custom pack upload + reflection (including optional `trainingFlow` overrides),
+ * DELETE/reset restoration to default, and optional Playwright UI checks on `/extensions` and Help (`?`).
  */
 export function assessSopRuntimeExtension(
   obs: SopRuntimeExtensionObservation,
@@ -467,6 +652,7 @@ export function assessSopRuntimeExtension(
   const initErrStart = failures.length;
   const initialSource = extractSopSource(obs.initialGet.body);
   const initialOrgName = extractSopOrganizationName(obs.initialGet.body);
+  const initialTrainingFlow = extractSopTrainingFlow(obs.initialGet.body);
   const scenarioIds = extractSopScenarioIds(obs.initialGet.body);
   const dispositionCodes = extractSopDispositionCodes(obs.initialGet.body);
 
@@ -497,7 +683,7 @@ export function assessSopRuntimeExtension(
   }
   const templateOk = failures.length === tplErrStart;
 
-  // 3. Invalid payload rejection (malformed JSON -> 400, XSS <script> -> 400, zero mutation)
+  // 3. Invalid payload rejection (malformed JSON -> 400, XSS <script> -> 400, optional site-note XSS -> 400, zero mutation)
   const invalidErrStart = failures.length;
   if (obs.malformedJsonPostStatus !== 400) {
     failures.push(
@@ -507,6 +693,11 @@ export function assessSopRuntimeExtension(
   if (obs.xssPayloadPostStatus !== 400) {
     failures.push(
       `XSS <script> POST ${SOP_EXTENSION_ENDPOINTS.active} HTTP ${obs.xssPayloadPostStatus} (expected 400)`,
+    );
+  }
+  if (obs.xssSiteNotePostStatus !== undefined && obs.xssSiteNotePostStatus !== 400) {
+    failures.push(
+      `XSS <script> trainingFlow.siteNotesByLabId POST ${SOP_EXTENSION_ENDPOINTS.active} HTTP ${obs.xssSiteNotePostStatus} (expected 400)`,
     );
   }
   if (obs.postInvalidGet.status !== 200) {
@@ -524,14 +715,33 @@ export function assessSopRuntimeExtension(
         `invalid SOP POST mutated organizationName (${JSON.stringify(initialOrgName)} -> ${JSON.stringify(postInvalidOrg)})`,
       );
     }
+    if (containsScriptTagDeep(obs.postInvalidGet.body)) {
+      failures.push("post-invalid SOP unexpectedly contains raw <script> tag content");
+    }
+    if (initialTrainingFlow !== null) {
+      const postInvalidTrainingFlow = extractSopTrainingFlow(obs.postInvalidGet.body);
+      if (postInvalidTrainingFlow === null) {
+        failures.push("invalid SOP POST dropped trainingFlow");
+      } else if (!trainingFlowsEqual(initialTrainingFlow, postInvalidTrainingFlow)) {
+        failures.push("invalid SOP POST mutated trainingFlow");
+      }
+    }
   }
   const invalidRejectionOk = failures.length === invalidErrStart;
 
-  // 4 & 5. Valid custom upload -> source:"custom" + organizationName; DELETE/reset -> source:"default"
+  // 4 & 5. Valid custom upload -> source:"custom" + organizationName (+ optional trainingFlow); DELETE/reset -> source:"default"
   let customUploadOk = true;
   let resetRestoreOk = true;
   let customOrganizationName: string | null = null;
+  let customTrainingFlow: SopTrainingFlow | null = null;
   let restoredSource: string | null = initialSource;
+  let restoredTrainingFlow: SopTrainingFlow | null = null;
+
+  const hasTrainingFlowChecks =
+    obs.expectedHiddenLabIds !== undefined ||
+    obs.expectedPromotedLabIds !== undefined ||
+    obs.expectedSiteNoteLabId !== undefined ||
+    obs.expectedSiteNoteSubstring !== undefined;
 
   if (!obs.preservedPreExistingCustom) {
     const uploadErrStart = failures.length;
@@ -550,6 +760,7 @@ export function assessSopRuntimeExtension(
       );
     } else {
       customOrganizationName = extractSopOrganizationName(customReadObs.body);
+      customTrainingFlow = extractSopTrainingFlow(customReadObs.body);
       failures.push(
         ...validateSopDocument(customReadObs.body, "customSop", {
           expectedSource: "custom",
@@ -558,6 +769,54 @@ export function assessSopRuntimeExtension(
           requireAllDispositionCodes: true,
         }),
       );
+      if (hasTrainingFlowChecks) {
+        if (!customTrainingFlow) {
+          failures.push("customSop missing trainingFlow object");
+        } else {
+          if (obs.expectedHiddenLabIds !== undefined) {
+            const hiddenSet = new Set(customTrainingFlow.hiddenLabIds);
+            const missingHidden = obs.expectedHiddenLabIds.filter((id) => !hiddenSet.has(id));
+            if (missingHidden.length > 0) {
+              failures.push(
+                `customSop.trainingFlow.hiddenLabIds missing expected lab(s): ${missingHidden.join(", ")} (got ${JSON.stringify(customTrainingFlow.hiddenLabIds)})`,
+              );
+            }
+          }
+          if (obs.expectedPromotedLabIds !== undefined) {
+            const promotedSet = new Set(customTrainingFlow.promotedSpecialtyLabIds);
+            const missingPromoted = obs.expectedPromotedLabIds.filter((id) => !promotedSet.has(id));
+            if (missingPromoted.length > 0) {
+              failures.push(
+                `customSop.trainingFlow.promotedSpecialtyLabIds missing expected lab(s): ${missingPromoted.join(", ")} (got ${JSON.stringify(customTrainingFlow.promotedSpecialtyLabIds)})`,
+              );
+            }
+          }
+          if (obs.expectedSiteNoteLabId !== undefined) {
+            const actualNote = customTrainingFlow.siteNotesByLabId[obs.expectedSiteNoteLabId];
+            if (!isNonEmptyString(actualNote)) {
+              failures.push(
+                `customSop.trainingFlow.siteNotesByLabId missing site note for lab ${JSON.stringify(obs.expectedSiteNoteLabId)}`,
+              );
+            } else if (
+              obs.expectedSiteNoteSubstring !== undefined &&
+              !actualNote.includes(obs.expectedSiteNoteSubstring)
+            ) {
+              failures.push(
+                `customSop.trainingFlow.siteNotesByLabId[${JSON.stringify(obs.expectedSiteNoteLabId)}] missing expected substring ${JSON.stringify(obs.expectedSiteNoteSubstring)} (got ${JSON.stringify(actualNote)})`,
+              );
+            }
+          } else if (obs.expectedSiteNoteSubstring !== undefined) {
+            const matched = Object.values(customTrainingFlow.siteNotesByLabId).some((note) =>
+              note.includes(obs.expectedSiteNoteSubstring!),
+            );
+            if (!matched) {
+              failures.push(
+                `customSop.trainingFlow.siteNotesByLabId missing any note containing ${JSON.stringify(obs.expectedSiteNoteSubstring)}`,
+              );
+            }
+          }
+        }
+      }
     }
     customUploadOk = failures.length === uploadErrStart;
 
@@ -579,6 +838,7 @@ export function assessSopRuntimeExtension(
     } else {
       restoredSource = extractSopSource(obs.afterResetGet.body);
       const restoredOrg = extractSopOrganizationName(obs.afterResetGet.body);
+      restoredTrainingFlow = extractSopTrainingFlow(obs.afterResetGet.body);
       failures.push(
         ...validateSopDocument(obs.afterResetGet.body, "restoredSop", {
           expectedSource: "default",
@@ -590,6 +850,41 @@ export function assessSopRuntimeExtension(
         failures.push(
           `post-reset SOP still reflects custom regression organizationName (${JSON.stringify(restoredOrg)})`,
         );
+      }
+      if (hasTrainingFlowChecks) {
+        if (!restoredTrainingFlow) {
+          if (initialTrainingFlow !== null) {
+            failures.push("post-reset SOP missing trainingFlow object");
+          }
+        } else {
+          if (obs.expectedHiddenLabIds !== undefined && restoredTrainingFlow.hiddenLabIds.length > 0) {
+            failures.push(
+              `post-reset SOP trainingFlow.hiddenLabIds not restored to empty: ${JSON.stringify(restoredTrainingFlow.hiddenLabIds)}`,
+            );
+          }
+          if (
+            obs.expectedPromotedLabIds !== undefined &&
+            restoredTrainingFlow.promotedSpecialtyLabIds.length > 0
+          ) {
+            failures.push(
+              `post-reset SOP trainingFlow.promotedSpecialtyLabIds not restored to empty: ${JSON.stringify(restoredTrainingFlow.promotedSpecialtyLabIds)}`,
+            );
+          }
+          if (obs.expectedSiteNoteLabId !== undefined || obs.expectedSiteNoteSubstring !== undefined) {
+            if (
+              obs.expectedSiteNoteLabId !== undefined &&
+              isNonEmptyString(restoredTrainingFlow.siteNotesByLabId[obs.expectedSiteNoteLabId])
+            ) {
+              failures.push(
+                `post-reset SOP trainingFlow.siteNotesByLabId still retains note for lab ${JSON.stringify(obs.expectedSiteNoteLabId)}`,
+              );
+            } else if (Object.keys(restoredTrainingFlow.siteNotesByLabId).length > 0) {
+              failures.push(
+                `post-reset SOP trainingFlow.siteNotesByLabId not restored to empty: ${JSON.stringify(restoredTrainingFlow.siteNotesByLabId)}`,
+              );
+            }
+          }
+        }
       }
     }
     resetRestoreOk = failures.length === resetErrStart;
@@ -608,6 +903,11 @@ export function assessSopRuntimeExtension(
     if (!obs.ui.extensionsSopPanelVisible) {
       failures.push("/extensions SOP tab panel did not render cleanly");
     }
+    if (obs.ui.trainingFlowEditorVisible === false) {
+      failures.push(
+        "/extensions SOP tab did not expose the Organization Training Flow editor (sop-training-flow-editor)",
+      );
+    }
     if (!obs.ui.helpDialogOpened) {
       failures.push("Help (?) dialog did not open");
     }
@@ -623,13 +923,13 @@ export function assessSopRuntimeExtension(
   const summary = [
     `initial=${initialGetOk}(src=${String(initialSource)},scenarios=${scenarioIds.length},dispCodes=${dispositionCodes.length})`,
     `template=${templateOk}`,
-    `invalid400=${invalidRejectionOk}(malformed=${obs.malformedJsonPostStatus},xss=${obs.xssPayloadPostStatus})`,
+    `invalid400=${invalidRejectionOk}(malformed=${obs.malformedJsonPostStatus},xss=${obs.xssPayloadPostStatus}${obs.xssSiteNotePostStatus !== undefined ? `,xssSiteNote=${obs.xssSiteNotePostStatus}` : ""})`,
     obs.preservedPreExistingCustom
       ? "lifecycle=preserved-custom"
-      : `custom=${customUploadOk}(org=${JSON.stringify(customOrganizationName)}); reset=${resetRestoreOk}(src=${String(restoredSource)})`,
+      : `custom=${customUploadOk}(org=${JSON.stringify(customOrganizationName)}${hasTrainingFlowChecks ? `,hidden=${customTrainingFlow?.hiddenLabIds.length ?? "missing"},promoted=${customTrainingFlow?.promotedSpecialtyLabIds.length ?? "missing"},notes=${customTrainingFlow ? Object.keys(customTrainingFlow.siteNotesByLabId).length : "missing"}` : ""}); reset=${resetRestoreOk}(src=${String(restoredSource)})`,
     ...(obs.ui
       ? [
-        `ui=${uiOk}(extTab=${obs.ui.extensionsSopTabVisible},extPanel=${obs.ui.extensionsSopPanelVisible},helpSop=${obs.ui.helpSopViewerVisible},errs=${obs.ui.newPageErrors})`,
+        `ui=${uiOk}(extTab=${obs.ui.extensionsSopTabVisible},extPanel=${obs.ui.extensionsSopPanelVisible}${obs.ui.trainingFlowEditorVisible !== undefined ? `,trainingFlowEditor=${obs.ui.trainingFlowEditorVisible}` : ""},helpSop=${obs.ui.helpSopViewerVisible},errs=${obs.ui.newPageErrors})`,
       ]
       : []),
   ].join("; ");
@@ -646,7 +946,9 @@ export function assessSopRuntimeExtension(
     scenarioCount: scenarioIds.length,
     dispositionCodeCount: dispositionCodes.length,
     customOrganizationName,
+    customTrainingFlow,
     restoredSource,
+    restoredTrainingFlow,
     summary,
     failures,
   };

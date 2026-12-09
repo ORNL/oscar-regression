@@ -5,15 +5,23 @@ import test from "node:test";
 import {
   assessSopRuntimeExtension,
   buildDefaultValidSopPack,
+  buildTrainingFlowCustomSopPack,
   buildValidCustomSopPack,
   buildXssSopPack,
+  buildXssTrainingFlowSopPack,
   extractSopDispositionCodes,
   extractSopOrganizationName,
   extractSopScenarioIds,
+  extractSopSiteFeatures,
   extractSopSource,
+  extractSopTrainingFlow,
   isV439Release,
   MALFORMED_SOP_JSON_PAYLOAD,
+  SOP_CANARY_HIDDEN_LAB_IDS,
   SOP_CANARY_ORGANIZATION_NAME,
+  SOP_CANARY_PROMOTED_LAB_IDS,
+  SOP_CANARY_SITE_NOTE_LAB_ID,
+  SOP_CANARY_SITE_NOTE_TEXT,
   SOP_EXTENSION_ENDPOINTS,
   SOP_REQUIRED_DISPOSITION_CODES,
   SOP_REQUIRED_SCENARIO_IDS,
@@ -245,13 +253,290 @@ test("buildValidCustomSopPack clones downloaded template fields cleanly while st
   assert.equal("sha256" in custom, false);
 });
 
-test("runtime-extensions scenario wires SOP extension endpoints, cleanup, and UI checks cleanly", () => {
+test("extractSopTrainingFlow reads trainingFlow from top-level, pack, sop, and activePack envelopes", () => {
+  const sampleFlow = {
+    autoHideDisabledFeatures: true,
+    hiddenLabIds: [" op-5 ", "op-5", "", 42],
+    promotedSpecialtyLabIds: ["op-4", " op-4 "],
+    siteNotesByLabId: {
+      " op-2 ": "  Secondary Bay 2 hold note  ",
+      "op-3": "   ",
+    },
+  };
+  const expected = {
+    autoHideDisabledFeatures: true,
+    hiddenLabIds: ["op-5"],
+    promotedSpecialtyLabIds: ["op-4"],
+    siteNotesByLabId: {"op-2": "Secondary Bay 2 hold note"},
+  };
+
+  assert.deepEqual(extractSopTrainingFlow({source: "default", trainingFlow: sampleFlow}), expected);
+  assert.deepEqual(extractSopTrainingFlow({source: "default", pack: {trainingFlow: sampleFlow}}), expected);
+  assert.deepEqual(extractSopTrainingFlow({sop: {trainingFlow: sampleFlow}}), expected);
+  assert.deepEqual(extractSopTrainingFlow({activePack: {trainingFlow: sampleFlow}}), expected);
+  assert.deepEqual(extractSopTrainingFlow({trainingFlow: {autoHideDisabledFeatures: false}}), {
+    autoHideDisabledFeatures: false,
+    hiddenLabIds: [],
+    promotedSpecialtyLabIds: [],
+    siteNotesByLabId: {},
+  });
+  assert.equal(extractSopTrainingFlow({source: "default"}), null);
+  assert.equal(extractSopTrainingFlow({source: "default", trainingFlow: null}), null);
+  assert.equal(extractSopTrainingFlow(null), null);
+});
+
+test("extractSopSiteFeatures reads siteFeatures.cargoUffEnabled across top-level and nested envelopes", () => {
+  assert.deepEqual(extractSopSiteFeatures({source: "default", siteFeatures: {cargoUffEnabled: true}}), {
+    cargoUffEnabled: true,
+  });
+  assert.deepEqual(extractSopSiteFeatures({source: "default", siteFeatures: {cargoUffEnabled: false}}), {
+    cargoUffEnabled: false,
+  });
+  assert.deepEqual(extractSopSiteFeatures({pack: {siteFeatures: {cargoUffEnabled: true}}}), {
+    cargoUffEnabled: true,
+  });
+  assert.deepEqual(extractSopSiteFeatures({sop: {siteFeatures: {cargoUffEnabled: false}}}), {
+    cargoUffEnabled: false,
+  });
+  assert.deepEqual(extractSopSiteFeatures({activePack: {siteFeatures: {}}}), {
+    cargoUffEnabled: null,
+  });
+  assert.equal(extractSopSiteFeatures({source: "default"}), null);
+  assert.equal(extractSopSiteFeatures(null), null);
+});
+
+test("buildTrainingFlowCustomSopPack and buildXssTrainingFlowSopPack build valid and adversarial trainingFlow packs", () => {
+  const template = {
+    source: "default",
+    customActive: false,
+    loadedAt: "2026-12-08T00:00:00Z",
+    sha256: "b".repeat(64),
+    siteFeatures: {cargoUffEnabled: false},
+    ...buildDefaultValidSopPack("Template Org"),
+    customSiteBanner: "Preserve Template Banner",
+  };
+  const custom = buildTrainingFlowCustomSopPack(template, "Custom Flow Port");
+  assert.equal(custom.organizationName, "Custom Flow Port");
+  assert.equal(custom.customSiteBanner, "Preserve Template Banner");
+  assert.equal("source" in custom, false);
+  assert.equal("siteFeatures" in custom, false);
+  assert.deepEqual(extractSopTrainingFlow(custom), {
+    autoHideDisabledFeatures: true,
+    hiddenLabIds: ["op-5"],
+    promotedSpecialtyLabIds: ["op-4"],
+    siteNotesByLabId: {
+      "op-2": "Regression Site Note: Divert gamma alarms over 500 cps to Secondary Bay 2.",
+    },
+  });
+  assert.deepEqual(validateSopDocument(custom, "customTrainingFlow"), []);
+
+  const xssFlowPack = buildXssTrainingFlowSopPack(template);
+  assert.doesNotMatch(String(xssFlowPack.organizationName), /<script/i);
+  const xssFlow = extractSopTrainingFlow(xssFlowPack);
+  assert.ok(xssFlow !== null);
+  assert.match(xssFlow.siteNotesByLabId["op-2"] ?? "", /<script>alert\("xss"\)<\/script>/i);
+  const validationErrors = validateSopDocument(xssFlowPack, "xssFlowPack");
+  assert.ok(validationErrors.some((e) => e.includes("<script>")));
+});
+
+function makeEmptyTrainingFlow() {
+  return {
+    autoHideDisabledFeatures: true,
+    hiddenLabIds: [] as string[],
+    promotedSpecialtyLabIds: [] as string[],
+    siteNotesByLabId: {} as Record<string, string>,
+  };
+}
+
+function makeHappyTrainingFlowObservation(
+  overrides: Partial<SopRuntimeExtensionObservation> = {},
+): SopRuntimeExtensionObservation {
+  const defaultBody = makeDefaultSopResponse({
+    trainingFlow: makeEmptyTrainingFlow(),
+    siteFeatures: {cargoUffEnabled: false},
+  });
+  const customBody = {
+    source: "custom",
+    ...buildTrainingFlowCustomSopPack(defaultBody, SOP_CANARY_ORGANIZATION_NAME),
+    siteFeatures: {cargoUffEnabled: false},
+  };
+  return makeHappySopObservation({
+    initialGet: {status: 200, body: defaultBody},
+    templateGet: {
+      status: 200,
+      body: {
+        ...buildDefaultValidSopPack("Your Organization Name"),
+        trainingFlow: makeEmptyTrainingFlow(),
+      },
+    },
+    xssSiteNotePostStatus: 400,
+    postInvalidGet: {status: 200, body: defaultBody},
+    expectedHiddenLabIds: SOP_CANARY_HIDDEN_LAB_IDS,
+    expectedPromotedLabIds: SOP_CANARY_PROMOTED_LAB_IDS,
+    expectedSiteNoteLabId: SOP_CANARY_SITE_NOTE_LAB_ID,
+    expectedSiteNoteSubstring: SOP_CANARY_SITE_NOTE_TEXT,
+    customUploadPost: {status: 200, body: customBody},
+    afterCustomUploadGet: {status: 200, body: customBody},
+    resetOrDeleteResponse: {status: 200, body: defaultBody},
+    afterResetGet: {status: 200, body: defaultBody},
+    ui: {
+      extensionsNavStatus: 200,
+      extensionsSopTabVisible: true,
+      extensionsSopPanelVisible: true,
+      trainingFlowEditorVisible: true,
+      helpDialogOpened: true,
+      helpSopViewerVisible: true,
+      newPageErrors: 0,
+    },
+    ...overrides,
+  });
+}
+
+test("assessSopRuntimeExtension passes on full SOP + trainingFlow round-trip", () => {
+  const result = assessSopRuntimeExtension(makeHappyTrainingFlowObservation());
+  assert.equal(result.passed, true, result.failures.join(" | "));
+  assert.equal(result.invalidRejectionOk, true);
+  assert.equal(result.customUploadOk, true);
+  assert.equal(result.resetRestoreOk, true);
+  assert.equal(result.uiOk, true);
+  assert.deepEqual(result.customTrainingFlow?.hiddenLabIds, ["op-5"]);
+  assert.deepEqual(result.customTrainingFlow?.promotedSpecialtyLabIds, ["op-4"]);
+  assert.equal(result.customTrainingFlow?.siteNotesByLabId["op-2"], SOP_CANARY_SITE_NOTE_TEXT);
+  assert.deepEqual(result.restoredTrainingFlow?.hiddenLabIds, []);
+  assert.deepEqual(result.restoredTrainingFlow?.promotedSpecialtyLabIds, []);
+  assert.deepEqual(result.restoredTrainingFlow?.siteNotesByLabId, {});
+  assert.deepEqual(result.failures, []);
+});
+
+test("assessSopRuntimeExtension fails when custom trainingFlow drops hidden op-5, promoted op-4, or op-2 site note", () => {
+  const droppedHiddenBody = makeCustomSopResponse(SOP_CANARY_ORGANIZATION_NAME, {
+    trainingFlow: {
+      autoHideDisabledFeatures: true,
+      hiddenLabIds: [],
+      promotedSpecialtyLabIds: ["op-4"],
+      siteNotesByLabId: {"op-2": SOP_CANARY_SITE_NOTE_TEXT},
+    },
+  });
+  const droppedHidden = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      afterCustomUploadGet: {status: 200, body: droppedHiddenBody},
+    }),
+  );
+  assert.equal(droppedHidden.passed, false);
+  assert.equal(droppedHidden.customUploadOk, false);
+  assert.ok(droppedHidden.failures.some((f) => f.includes("hiddenLabIds") && f.includes("op-5")));
+
+  const missingPromotedAndNoteBody = makeCustomSopResponse(SOP_CANARY_ORGANIZATION_NAME, {
+    trainingFlow: {
+      autoHideDisabledFeatures: true,
+      hiddenLabIds: ["op-5"],
+      promotedSpecialtyLabIds: [],
+      siteNotesByLabId: {"op-2": "Unrelated note"},
+    },
+  });
+  const missingPromotedAndNote = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      afterCustomUploadGet: {status: 200, body: missingPromotedAndNoteBody},
+    }),
+  );
+  assert.equal(missingPromotedAndNote.passed, false);
+  assert.equal(missingPromotedAndNote.customUploadOk, false);
+  assert.ok(missingPromotedAndNote.failures.some((f) => f.includes("promotedSpecialtyLabIds") && f.includes("op-4")));
+  assert.ok(missingPromotedAndNote.failures.some((f) => f.includes("siteNotesByLabId") && f.includes("op-2")));
+});
+
+test("assessSopRuntimeExtension fails when XSS trainingFlow site note returns 200 instead of 400", () => {
+  const acceptedSiteNoteXss = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      xssSiteNotePostStatus: 200,
+      postInvalidGet: {
+        status: 200,
+        body: makeDefaultSopResponse({
+          trainingFlow: {
+            autoHideDisabledFeatures: true,
+            hiddenLabIds: [],
+            promotedSpecialtyLabIds: [],
+            siteNotesByLabId: {"op-2": '<script>alert("xss")</script>'},
+          },
+        }),
+      },
+    }),
+  );
+  assert.equal(acceptedSiteNoteXss.passed, false);
+  assert.equal(acceptedSiteNoteXss.invalidRejectionOk, false);
+  assert.ok(
+    acceptedSiteNoteXss.failures.some(
+      (f) => f.includes("trainingFlow.siteNotesByLabId") && f.includes("HTTP 200"),
+    ),
+  );
+  assert.ok(acceptedSiteNoteXss.failures.some((f) => f.includes("mutated trainingFlow")));
+});
+
+test("assessSopRuntimeExtension fails when DELETE/reset leaves trainingFlow residue or drops trainingFlow", () => {
+  const residueAfterReset = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      afterResetGet: {
+        status: 200,
+        body: makeDefaultSopResponse({
+          trainingFlow: {
+            autoHideDisabledFeatures: true,
+            hiddenLabIds: ["op-5"],
+            promotedSpecialtyLabIds: ["op-4"],
+            siteNotesByLabId: {"op-2": SOP_CANARY_SITE_NOTE_TEXT},
+          },
+        }),
+      },
+    }),
+  );
+  assert.equal(residueAfterReset.passed, false);
+  assert.equal(residueAfterReset.resetRestoreOk, false);
+  assert.ok(residueAfterReset.failures.some((f) => f.includes("hiddenLabIds not restored to empty")));
+  assert.ok(residueAfterReset.failures.some((f) => f.includes("promotedSpecialtyLabIds not restored to empty")));
+  assert.ok(residueAfterReset.failures.some((f) => f.includes("siteNotesByLabId still retains note")));
+
+  const missingAfterReset = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      afterResetGet: {
+        status: 200,
+        body: makeDefaultSopResponse(),
+      },
+    }),
+  );
+  assert.equal(missingAfterReset.passed, false);
+  assert.equal(missingAfterReset.resetRestoreOk, false);
+  assert.ok(missingAfterReset.failures.some((f) => f.includes("post-reset SOP missing trainingFlow")));
+});
+
+test("assessSopRuntimeExtension fails UI check when trainingFlowEditorVisible is explicitly false", () => {
+  const missingEditor = assessSopRuntimeExtension(
+    makeHappyTrainingFlowObservation({
+      ui: {
+        extensionsNavStatus: 200,
+        extensionsSopTabVisible: true,
+        extensionsSopPanelVisible: true,
+        trainingFlowEditorVisible: false,
+        helpDialogOpened: true,
+        helpSopViewerVisible: true,
+        newPageErrors: 0,
+      },
+    }),
+  );
+  assert.equal(missingEditor.passed, false);
+  assert.equal(missingEditor.uiOk, false);
+  assert.ok(missingEditor.failures.some((f) => f.includes("sop-training-flow-editor")));
+});
+
+test("runtime-extensions scenario wires SOP extension endpoints, trainingFlow probes, cleanup, and UI checks cleanly", () => {
   const src = readFileSync(join(REPO_ROOT, "src/scenarios/extensions-and-uff.ts"), "utf8");
   assert.match(src, /SOP_EXTENSION_ENDPOINTS/);
   assert.match(src, /assessSopRuntimeExtension/);
   assert.match(src, /MALFORMED_SOP_JSON_PAYLOAD/);
   assert.match(src, /buildXssSopPack/);
+  assert.match(src, /buildXssTrainingFlowSopPack/);
   assert.match(src, /buildValidCustomSopPack/);
+  assert.match(src, /buildTrainingFlowCustomSopPack/);
+  assert.match(src, /extractSopTrainingFlow/);
+  assert.match(src, /sop-training-flow-editor/);
   assert.match(src, /navbar-help-button/);
   assert.match(src, /\/extensions\?tab=sop/);
   assert.equal(SOP_EXTENSION_ENDPOINTS.active, "/sensorhub/oscar/extensions/sop");
