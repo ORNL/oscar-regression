@@ -241,7 +241,7 @@ import {
   isV440Release,
   isYearMonthShardedKey,
   stripYearMonthPrefix,
-} from "../v440-gelato-oracles.js";
+} from "../scada-runtime-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -1730,7 +1730,7 @@ export async function reporting(this: ScenarioRunnerHost, cases: ReportCase[]): 
         verifiedV440ShardedReportDualRead = true;
         await this.check({
           scenario: reportType === "ADJUDICATION" ? "adjudication-report" : "reporting",
-          category: "gelato-44",
+          category: "scada-hardening",
           action: "verify v4.4.0 sharded YYYY/MM/ report bucket key and legacy flat dual-read fallback",
           target: generatedReport.src,
           expected: "newly generated report URL uses /sensorhub/buckets/reports/YYYY/MM/<file> and returns identical HTTP 200 bytes via both sharded and flat bucket paths",

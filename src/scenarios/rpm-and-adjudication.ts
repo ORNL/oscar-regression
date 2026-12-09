@@ -237,7 +237,7 @@ import {execLinuxTargetShell} from "../ssh-mux.js";
 import {
   assessN42NginxAndZeroBaseUrlErrors,
   isV440Release,
-} from "../v440-gelato-oracles.js";
+} from "../scada-runtime-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 
@@ -2516,8 +2516,8 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
             }
           }
 
-          let gelatoN42CheckSummary = "";
-          let gelatoN42Passed = true;
+          let scadaN42CheckSummary = "";
+          let scadaN42Passed = true;
           if (isV440Release(this.config.storageExpectedRelease)) {
             let nginxLogLines: string[] = [];
             if (
@@ -2539,7 +2539,7 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
                 nginxLogLines = [];
               }
             }
-            const gelatoN42Check = assessN42NginxAndZeroBaseUrlErrors({
+            const scadaN42Check = assessN42NginxAndZeroBaseUrlErrors({
               nginxLogLines,
               consoleErrors: n42ConsoleErrors,
               pageErrors: n42PageErrors,
@@ -2547,13 +2547,13 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
               n42UploadSucceeded: n42Visible,
               n42PersistedOnReload: n42Persisted,
             });
-            gelatoN42Passed = gelatoN42Check.passed;
-            gelatoN42CheckSummary = `; gelato44=(${gelatoN42Check.summary})`;
+            scadaN42Passed = scadaN42Check.passed;
+            scadaN42CheckSummary = `; scadaN42=(${scadaN42Check.summary})`;
           }
 
           const passedSpec = autoPretoggledCompleted && n42Visible && n42Persisted && specPassCount >= 1 &&
             body.includes(specVehicleId) && new RegExp(disposition.expectedCodePrefix, "i").test(body) &&
-            gelatoN42Passed;
+            scadaN42Passed;
           const evidence = passedSpec
             ? await this.browser.screenshot(page, "spectroscopic-secondary-inspection-adjudicated")
             : await this.screenshotOnFailure(page, "spectroscopic-secondary-inspection-failed");
@@ -2562,7 +2562,7 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
             observed: `file=${sample.primary.relativePath}; autoPretoggledCompleted=${autoPretoggledCompleted}; ` +
               `specPassCount=${specPassCount}; n42Visible=${n42Visible}; n42Persisted=${n42Persisted}; ` +
               `isoSource=${isoSource}; isotopes=${selectedIsoText || "none"}; code=${disposition.expectedCodePrefix}` +
-              gelatoN42CheckSummary,
+              scadaN42CheckSummary,
             evidence,
           };
           } finally {

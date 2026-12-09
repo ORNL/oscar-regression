@@ -856,7 +856,7 @@ export function assessNationalStatisticsRefreshLatency(
 }
 
 // ============================================================================
-// Combined gelato-44-health Storage Probe Parser & Assessor
+// Combined scada-storage-health Storage Probe Parser & Assessor
 // ============================================================================
 
 export interface Gelato44StorageProbe {
@@ -876,7 +876,7 @@ export interface Gelato44StorageProbe {
 
 export function parseGelato44StorageProbe(value: unknown): Gelato44StorageProbe {
   if (!isRecord(value)) {
-    throw new Error("gelato-44-health probe must be a JSON object");
+    throw new Error("scada-storage-health probe must be a JSON object");
   }
   const bool = (v: unknown, field: string): boolean => {
     if (typeof v !== "boolean") throw new Error(`${field} must be a boolean`);
@@ -989,7 +989,7 @@ export function assessGelato44StorageProbe(
 }
 
 // ============================================================================
-// Live Read-Only Linux gelato-44-health Probe Builder (Nimo Local & Remote SSH)
+// Live Read-Only Linux scada-storage-health Probe Builder (Nimo Local & Remote SSH)
 // ============================================================================
 
 /**

@@ -240,7 +240,7 @@ import {
   isYearMonthShardedKey,
   stripYearMonthPrefix,
   type BucketDualReadSample,
-} from "../v440-gelato-oracles.js";
+} from "../scada-runtime-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 
@@ -789,12 +789,12 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
     if (isV440Release(this.config.storageExpectedRelease)) {
       await this.check({
         scenario: "storage-health",
-        category: "gelato-44",
+        category: "scada-hardening",
         action: "verify OSCAR 4.4.0 PG 19 commandstatus BRIN & zero-spill EXPLAIN, bind-mounted /run/oscar-host-ipc, retained-media/v2 & sharded queues, and gateway client_body_buffer_size",
         target: this.config.targetHost,
         expected: "commandstatus_reporttime_brin_idx exists (USING brin, pages_per_range=32) with 0 growing obs/overlay indexes and 0 Materialize/temp-spill CTE barriers in EXPLAIN (FORMAT JSON); /run/oscar-host-ipc bind mount and all 4 control dirs exist non-symlinked; retained-media/v2 has 0 symlinks and 0 legacy lanes/cameras wrappers; gateway client_body_buffer_size >= 512k with 0 /tmp/client_temp warnings",
       }, async () => {
-        const raw = await probe.runJson<unknown>("gelato-44-health");
+        const raw = await probe.runJson<unknown>("scada-storage-health");
         const assessment = assessGelato44StorageProbe(raw, {requireHostIpcBindMount: true});
         return {passed: assessment.passed, observed: assessment.summary};
       });
@@ -908,7 +908,7 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
       if (isV440Release(this.config.storageExpectedRelease)) {
         await this.check({
           scenario: "storage-health",
-          category: "gelato-44",
+          category: "scada-hardening",
           action: "verify OSCAR 4.4.0 sharded YYYY/MM/ bucket API dual-read fallback",
           target: "/sensorhub/buckets/reports",
           expected: "sharded YYYY/MM/ report objects are readable at both YYYY/MM/<file> and legacy flat <file> paths with exact byte parity",
