@@ -13,7 +13,7 @@ import {
   buildWindowsGelatoRuntimeProbeCommand,
   parseWindowsGelatoRuntimeProbeOutput,
   V440_HOST_HEALTH_ENDPOINT,
-} from "../v440-gelato-oracles.js";
+} from "../scada-runtime-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 const execFileAsync = promisify(execFile);
@@ -23,7 +23,7 @@ const execFileAsync = promisify(execFile);
  * 1. Extended SCADA `/sensorhub/oscar/diagnostics/host-health` payload & `/health?tab=infrastructure`
  *    UI rendering without Linux VHDX clutter and with 0 console/page errors.
  * 2. On Linux host targets (both remote SSH and `OSCAR_SSH_TARGET=local` on Nimo): read-only live
- *    `gelato-44-health` infrastructure verification covering PG 19 `commandstatus` BRIN & zero-spill
+ *    `scada-storage-health` infrastructure verification covering PG 19 `commandstatus` BRIN & zero-spill
  *    `EXPLAIN`, bind-mounted `/run/oscar-host-ipc` + `/sensorhub/oscar/host-admin/status` HTTP 200,
  *    `retained-media/v2` & sharded queue hygiene, and Nginx `client_body_buffer_size >= 512k`.
  * 3. On Windows host targets: read-only `runtime.json`, S4U `OSCAR-WslMaintenance` / `OSCAR-WSL-BootStart`,
@@ -46,7 +46,7 @@ export async function runGelato44DiagnosticsChecks(
 
   await this.check({
     scenario: "subsystem-diagnostics",
-    category: "gelato-44",
+    category: "scada-hardening",
     action: "verify v4.4.0 extended SCADA /sensorhub/oscar/diagnostics/host-health telemetry and clean /health rendering without Linux VHDX clutter or console errors",
     target: `${V440_HOST_HEALTH_ENDPOINT} and /health?tab=infrastructure`,
     expected: "GET /sensorhub/oscar/diagnostics/host-health returns HTTP 200 with schema-valid additive SCADA fields, /health?tab=infrastructure renders matching metric cards cleanly without Windows VHDX clutter on Linux, and emits 0 console/page errors",
@@ -128,8 +128,8 @@ export async function runGelato44DiagnosticsChecks(
   if (isLinuxHostTarget) {
     await this.check({
       scenario: "subsystem-diagnostics",
-      category: "gelato-44",
-      action: "verify v4.4.0 live read-only gelato-44-health (PG 19 commandstatus BRIN & zero-spill EXPLAIN, /run/oscar-host-ipc bind mount, retained-media/v2 & sharded queues, gateway client_body_buffer_size)",
+      category: "scada-hardening",
+      action: "verify v4.4.0 live read-only scada-storage-health (PG 19 commandstatus BRIN & zero-spill EXPLAIN, /run/oscar-host-ipc bind mount, retained-media/v2 & sharded queues, gateway client_body_buffer_size)",
       target: "postgres, /run/oscar-host-ipc, retained-media/v2, and gateway default.conf",
       expected: "commandstatus_reporttime_brin_idx exists (USING brin, pages_per_range=32) with 0 growing obs/overlay indexes and 0 Materialize/temp-spill barriers in EXPLAIN; /run/oscar-host-ipc non-symlink bind mount + /sensorhub/oscar/host-admin/status HTTP 200; retained-media/v2 clean; gateway client_body_buffer_size >= 512k with 0 /tmp/client_temp warnings",
     }, async () => {
@@ -148,7 +148,7 @@ export async function runGelato44DiagnosticsChecks(
       if (!jsonLine) {
         return {
           passed: false,
-          observed: `read-only gelato-44-health probe returned no JSON payload: ${stdout.slice(0, 200)}`,
+          observed: `read-only scada-storage-health probe returned no JSON payload: ${stdout.slice(0, 200)}`,
         };
       }
       const raw: unknown = JSON.parse(jsonLine);
@@ -171,7 +171,7 @@ export async function runGelato44DiagnosticsChecks(
   if (isWindowsHostTarget && this.config.oscarReleaseDirectory) {
     await this.check({
       scenario: "subsystem-diagnostics",
-      category: "gelato-44",
+      category: "scada-hardening",
       action: "verify v4.4.0 Windows runtime.json, S4U WSL maintenance tasks, wsl-native VHDX sparse/ACL & interop/icc hardening, and Windows SCADA /health telemetry",
       target: `${this.config.oscarSshTarget} (%ProgramData%\\OSCAR\\runtime.json)`,
       expected: "runtime.json reports wsl-native or docker-desktop, OSCAR-WslMaintenance runs as non-SYSTEM S4U Ready/Running, wsl-native enforces OSCAR-WSL-BootStart S4U + SparseFile admin-only ext4.vhdx + [interop] enabled=false + icc=false, and Windows host-health /health cards match active runtime",

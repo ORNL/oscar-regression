@@ -5950,7 +5950,7 @@ SQL
       "$gw_keepalive" "$gw_mqtt_present" "$gw_mqtt_buffering_off" "$gw_mqtt_ws_headers"
     ;;
 
-  gelato-44-health)
+  scada-storage-health)
     # Read-only OSCAR v4.4.0 (Gelato) probe covering #259 (PG 19 commandstatus BRIN + zero-spill EXPLAIN),
     # #256 (bind-mounted /run/oscar-host-ipc), #255 (retained-media/v2 + sharded queue layout), and
     # #261 (gateway client_body_buffer_size >= 512k + zero /tmp/client_temp buffering warnings).

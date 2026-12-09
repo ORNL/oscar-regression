@@ -37,7 +37,7 @@ import {
   V440_SCADA_METRIC_TESTIDS,
   validateHostHealthScadaPayload,
   type HostIpcBindMountProbe,
-} from "../src/v440-gelato-oracles.js";
+} from "../src/scada-runtime-oracles.js";
 
 function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => T): T {
   const previous = new Map<string, string | undefined>();
@@ -557,7 +557,7 @@ test("#248 National Statistics refresh latency oracle enforces strict < 15 s SLO
   assert.equal(slowFail.passed, false);
 });
 
-test("Combined gelato-44-health storage probe parser/assessor and static probe/scenario/seeder contracts", () => {
+test("Combined scada-storage-health storage probe parser/assessor and static probe/scenario/seeder contracts", () => {
   const combined = assessGelato44StorageProbe(
     {
       commandStatusBrinIndexPresent: true,
@@ -585,11 +585,11 @@ test("Combined gelato-44-health storage probe parser/assessor and static probe/s
   );
   assert.equal(combined.passed, true, combined.summary);
 
-  // Static read-only contract on scripts/oscar-storage-regression-probe.sh gelato-44-health
+  // Static read-only contract on scripts/oscar-storage-regression-probe.sh scada-storage-health
   const probeScript = readFileSync(resolve("scripts/oscar-storage-regression-probe.sh"), "utf8");
-  const start = probeScript.indexOf("  gelato-44-health)");
+  const start = probeScript.indexOf("  scada-storage-health)");
   const end = probeScript.indexOf("  backup-preflight)", start);
-  assert.ok(start > 0 && end > start, "missing gelato-44-health probe action");
+  assert.ok(start > 0 && end > start, "missing scada-storage-health probe action");
   const block = probeScript.slice(start, end);
   assert.ok(block.includes(V440_COMMANDSTATUS_BRIN_INDEX_NAME));
   assert.ok(block.includes("EXPLAIN (FORMAT JSON)"));
@@ -600,17 +600,17 @@ test("Combined gelato-44-health storage probe parser/assessor and static probe/s
 
   // Static scenario wiring verification (all version-gated via isV440Release)
   for (const [relPath, requiredToken] of [
-    ["src/scenarios/storage.ts", "gelato-44-health"],
+    ["src/scenarios/storage.ts", "scada-storage-health"],
     ["src/scenarios/diagnostics.ts", "runGelato44DiagnosticsChecks"],
-    ["src/scenarios/gelato-diagnostics.ts", "assessScadaHostHealthUi"],
-    ["src/scenarios/gelato-diagnostics.ts", "assessGelato44StorageProbe"],
-    ["src/scenarios/gelato-diagnostics.ts", "assessWindowsGelatoRuntime"],
+    ["src/scenarios/scada-and-runtime-diagnostics.ts", "assessScadaHostHealthUi"],
+    ["src/scenarios/scada-and-runtime-diagnostics.ts", "assessGelato44StorageProbe"],
+    ["src/scenarios/scada-and-runtime-diagnostics.ts", "assessWindowsGelatoRuntime"],
     ["src/scenarios/events-and-reporting.ts", "assessShardedBucketAndMediaV2DualRead"],
     ["src/scenarios/navigation-and-health.ts", "assessNationalStatisticsRefreshLatency"],
     ["src/scenarios/rpm-and-adjudication.ts", "assessN42NginxAndZeroBaseUrlErrors"],
   ] as const) {
     const src = readFileSync(resolve(relPath), "utf8");
-    if (relPath !== "src/scenarios/gelato-diagnostics.ts") {
+    if (relPath !== "src/scenarios/scada-and-runtime-diagnostics.ts") {
       assert.ok(src.includes("isV440Release"), `${relPath} must version-gate v4.4.0 checks with isV440Release`);
     }
     assert.ok(src.includes(requiredToken), `${relPath} missing expected v4.4.0 oracle ${requiredToken}`);
