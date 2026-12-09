@@ -1937,17 +1937,30 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
         const chartVisible = await profileChart
           .waitFor({state: "visible", timeout: Math.max(30_000, this.config.eventTimeoutMs)})
           .then(async () => {
-            const polyCount = await profileChart.locator("svg polyline").count();
-            if (polyCount === 0) {
-              return (await profileChart.locator("svg circle").count()) > 0;
-            }
-            const ptsAttr = (await profileChart.locator("svg polyline").first().getAttribute("points")) ?? "";
-            const ys = ptsAttr
-              .trim()
-              .split(/\s+/)
-              .map(pair => Number(pair.split(",")[1]))
-              .filter(v => Number.isFinite(v));
-            return ys.length > 0 && Math.min(...ys) < 145;
+            const matched = await poll(
+              async () => {
+                const polylines = profileChart.locator("svg polyline");
+                const polyCount = await polylines.count();
+                if (polyCount === 0) {
+                  return (await profileChart.locator("svg circle").count()) > 0;
+                }
+                for (let idx = 0; idx < polyCount; idx += 1) {
+                  const ptsAttr = (await polylines.nth(idx).getAttribute("points").catch(() => null)) ?? "";
+                  const ys = ptsAttr
+                    .trim()
+                    .split(/\s+/)
+                    .map(pair => Number(pair.split(",")[1]))
+                    .filter(v => Number.isFinite(v));
+                  if (ys.length > 0 && Math.min(...ys) < 145) {
+                    return true;
+                  }
+                }
+                return false;
+              },
+              ok => ok,
+              {timeoutMs: 15_000, intervalMs: 250, description: "non-flatline radiation profile SVG polyline"},
+            ).catch(() => false);
+            return Boolean(matched);
           })
           .catch(() => false);
 

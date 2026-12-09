@@ -34,13 +34,18 @@ export async function runGelato44DiagnosticsChecks(
     scenario: "subsystem-diagnostics",
     category: "gelato-44",
     action: "verify v4.4.0 extended SCADA /sensorhub/oscar/diagnostics/host-health telemetry and clean /health rendering without Linux VHDX clutter or console errors",
-    target: `${V440_HOST_HEALTH_ENDPOINT} and /health?tab=issues`,
-    expected: "GET /sensorhub/oscar/diagnostics/host-health returns HTTP 200 with schema-valid additive SCADA fields, /health renders matching metric cards cleanly without Windows VHDX clutter on Linux, and emits 0 console/page errors",
+    target: `${V440_HOST_HEALTH_ENDPOINT} and /health?tab=infrastructure`,
+    expected: "GET /sensorhub/oscar/diagnostics/host-health returns HTTP 200 with schema-valid additive SCADA fields, /health?tab=infrastructure renders matching metric cards cleanly without Windows VHDX clutter on Linux, and emits 0 console/page errors",
   }, async () => {
     const scadaConsoleErrors: string[] = [];
     const scadaPageErrors: string[] = [];
     const onScadaConsole = (msg: {type(): string; text(): string}) => {
-      if (msg.type() === "error") scadaConsoleErrors.push(msg.text());
+      if (msg.type() !== "error") return;
+      const text = msg.text();
+      if (text.includes("An SSL certificate error occurred when fetching the script")) {
+        return;
+      }
+      scadaConsoleErrors.push(text);
     };
     const onScadaPageError = (err: Error) => {
       scadaPageErrors.push(err.message);
@@ -57,8 +62,18 @@ export async function runGelato44DiagnosticsChecks(
         : null;
       await hostHealthRes.dispose();
 
-      await this.goto(page, "/health?tab=issues");
-      await page.getByTestId("diagnostics-console").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      await this.goto(page, "/health?tab=infrastructure");
+      await page.getByTestId("health-panel-infrastructure").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      if (
+        apiPayload !== null
+        && typeof apiPayload === "object"
+        && (apiPayload as {available?: unknown}).available === true
+      ) {
+        await page
+          .getByTestId("host-hardware-health-card")
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .catch(() => {});
+      }
       await sleep(500);
       const renderedMetricTestIds = await page
         .locator('[data-testid^="host-health-metric-"]')

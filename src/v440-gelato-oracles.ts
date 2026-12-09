@@ -97,7 +97,12 @@ const RETAINED_MEDIA_V2_EVENT_PATTERN =
   /^retained-media\/v2\/events\/\d{4}\/(?:0[1-9]|1[0-2])\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\/.*)?$/;
 const RETAINED_MEDIA_V1_EVENT_PATTERN =
   /^retained-media\/v1\/events\/[A-Za-z0-9_-]+\/lanes\/[A-Za-z0-9_-]+\/cameras\/[A-Za-z0-9_-]+(?:\/.*)?$/;
-const LINUX_RUNTIMES = new Set(["docker-ce", "linux-docker-ce", "docker"]);
+const LINUX_RUNTIMES = new Set(["linux-dockerd", "docker-ce", "linux-docker-ce", "docker"]);
+
+function isLinuxOsFamily(osFamily: string | null): boolean {
+  if (!osFamily) return false;
+  return /\b(?:linux|ubuntu|debian|rhel|centos|rocky|alma|fedora|suse)\b/i.test(osFamily);
+}
 
 export interface GelatoAssessment {
   passed: boolean;
@@ -608,7 +613,7 @@ export function validateHostHealthScadaPayload(payload: unknown): HostHealthScad
   }
 
   // Linux SCADA hygiene: Windows-only WSL/VHDX/Docker-Desktop fields must stay absent/null on Linux hosts
-  const isLinuxHost = osFamily === "linux" || (containerRuntime !== null && LINUX_RUNTIMES.has(containerRuntime));
+  const isLinuxHost = isLinuxOsFamily(osFamily) || (containerRuntime !== null && LINUX_RUNTIMES.has(containerRuntime));
   if (isLinuxHost) {
     for (const winField of V440_WINDOWS_ONLY_SCADA_FIELDS) {
       if (payload[winField] !== undefined && payload[winField] !== null) {
@@ -684,7 +689,7 @@ export function assessScadaHostHealthUi(obs: ScadaHostHealthUiObservation): Gela
 
   const isLinux =
     obs.expectLinuxNoWindowsVhdxClutter === true ||
-    payloadCheck.osFamily === "linux" ||
+    isLinuxOsFamily(payloadCheck.osFamily) ||
     (payloadCheck.containerRuntime !== null && LINUX_RUNTIMES.has(payloadCheck.containerRuntime));
   if (isLinux) {
     for (const winTestId of V440_WINDOWS_ONLY_UI_TESTIDS) {
