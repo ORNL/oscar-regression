@@ -94,6 +94,7 @@ export const DIAGNOSTICS_ENDPOINTS = {
   nationalSummary: "/sensorhub/oscar/diagnostics/national-summary",
   advisors: "/sensorhub/oscar/diagnostics/advisors",
   rules: "/sensorhub/oscar/diagnostics/rules",
+  hostHealth: "/sensorhub/oscar/diagnostics/host-health",
   hostTrends: "/sensorhub/oscar/diagnostics/host/trends",
   laneTrends: (laneUidOrName: string): string =>
     `/sensorhub/oscar/diagnostics/lanes/${encodeURIComponent(laneUidOrName)}/trends`,

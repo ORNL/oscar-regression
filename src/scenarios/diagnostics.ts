@@ -252,6 +252,8 @@ import {
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
+import {isV440Release} from "../v440-gelato-oracles.js";
+import {runGelato44DiagnosticsChecks} from "./gelato-diagnostics.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 
@@ -3442,6 +3444,11 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
           evidence,
         };
       });
+    }
+
+    // v4.4.0 (Gelato) Extended SCADA /health Telemetry (#260, #257) & Bind-Mounted /run/oscar-host-ipc (#256)
+    if (isV440Release(this.config.storageExpectedRelease)) {
+      await runGelato44DiagnosticsChecks.call(this, page);
     }
 
     // Air-Gap Zero-External-Request Guard across all subsystem-diagnostics browser visits

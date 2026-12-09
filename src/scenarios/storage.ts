@@ -233,6 +233,14 @@ import {
 import {OPERATOR_ASSESSMENT_ENDPOINTS} from "../operator-assessment.js";
 import {isV420Release, V420_ENDPOINTS} from "../v420-analytics-and-admin.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
+import {
+  assessGelato44StorageProbe,
+  assessShardedBucketAndMediaV2DualRead,
+  isV440Release,
+  isYearMonthShardedKey,
+  stripYearMonthPrefix,
+  type BucketDualReadSample,
+} from "../v440-gelato-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 
@@ -778,6 +786,20 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
       });
     }
 
+    if (isV440Release(this.config.storageExpectedRelease)) {
+      await this.check({
+        scenario: "storage-health",
+        category: "gelato-44",
+        action: "verify OSCAR 4.4.0 PG 19 commandstatus BRIN & zero-spill EXPLAIN, bind-mounted /run/oscar-host-ipc, retained-media/v2 & sharded queues, and gateway client_body_buffer_size",
+        target: this.config.targetHost,
+        expected: "commandstatus_reporttime_brin_idx exists (USING brin, pages_per_range=32) with 0 growing obs/overlay indexes and 0 Materialize/temp-spill CTE barriers in EXPLAIN (FORMAT JSON); /run/oscar-host-ipc bind mount and all 4 control dirs exist non-symlinked; retained-media/v2 has 0 symlinks and 0 legacy lanes/cameras wrappers; gateway client_body_buffer_size >= 512k with 0 /tmp/client_temp warnings",
+      }, async () => {
+        const raw = await probe.runJson<unknown>("gelato-44-health");
+        const assessment = assessGelato44StorageProbe(raw, {requireHostIpcBindMount: true});
+        return {passed: assessment.passed, observed: assessment.summary};
+      });
+    }
+
     await this.check({
       scenario: "storage-health", category: "cold-archive", action: "verify bounded DuckDB scratch hygiene",
       target: REGRESSION_ARCHIVE_RESOURCES.temporaryDirectory,
@@ -882,6 +904,60 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
           }),
         };
       });
+
+      if (isV440Release(this.config.storageExpectedRelease)) {
+        await this.check({
+          scenario: "storage-health",
+          category: "gelato-44",
+          action: "verify OSCAR 4.4.0 sharded YYYY/MM/ bucket API dual-read fallback",
+          target: "/sensorhub/buckets/reports",
+          expected: "sharded YYYY/MM/ report objects are readable at both YYYY/MM/<file> and legacy flat <file> paths with exact byte parity",
+        }, async () => {
+          const listRes = await latencyPage.context().request.get(
+            this.viewerUrl("/sensorhub/buckets/reports?limit=25"),
+          );
+          const listStatus = listRes.status();
+          const listedKeys = listRes.ok()
+            ? ((await listRes.json().catch(() => [])) as unknown[])
+              .filter((k): k is string => typeof k === "string")
+            : [];
+          await listRes.dispose();
+          const bucketSamples: BucketDualReadSample[] = [];
+          const shardedCandidate = listedKeys.find((k) => isYearMonthShardedKey(k));
+          if (shardedCandidate) {
+            const flatKey = stripYearMonthPrefix(shardedCandidate);
+            if (flatKey) {
+              const shardedUrl = this.viewerUrl(`/sensorhub/buckets/reports/${shardedCandidate.split("/").map(encodeURIComponent).join("/")}`);
+              const flatUrl = this.viewerUrl(`/sensorhub/buckets/reports/${encodeURIComponent(flatKey)}`);
+              const sRes = await latencyPage.context().request.get(shardedUrl);
+              const sStatus = sRes.status();
+              const sBytes = sRes.ok() ? (await sRes.body()).length : 0;
+              await sRes.dispose();
+              const fRes = await latencyPage.context().request.get(flatUrl);
+              const fStatus = fRes.status();
+              const fBytes = fRes.ok() ? (await fRes.body()).length : 0;
+              await fRes.dispose();
+              bucketSamples.push({
+                bucket: "reports",
+                shardedKey: shardedCandidate,
+                flatKey,
+                shardedStatus: sStatus,
+                flatStatus: fStatus,
+                shardedBytes: sBytes,
+                flatBytes: fBytes,
+              });
+            }
+          }
+          const assessment = assessShardedBucketAndMediaV2DualRead({
+            bucketSamples,
+            requireAtLeastOneBucketSample: false,
+          });
+          return {
+            passed: listStatus === 200 && assessment.passed,
+            observed: `listHttp=${listStatus}; listed=${listedKeys.length}; ${assessment.summary}`,
+          };
+        });
+      }
     } finally {
       await latencyPage.close();
     }

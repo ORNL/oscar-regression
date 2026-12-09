@@ -232,6 +232,12 @@ import {
   type OccupancyDatastreamItem,
 } from "../hardening-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
+import {isWindowsReleasePath} from "../config.js";
+import {execLinuxTargetShell} from "../ssh-mux.js";
+import {
+  assessN42NginxAndZeroBaseUrlErrors,
+  isV440Release,
+} from "../v440-gelato-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 
@@ -2362,6 +2368,18 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
           const sample = specCatalog.samples[0]!;
           const specVehicleId = `REG-SPEC-${this.reporter.runId.slice(-10)}`;
           const specNotes = `Spectroscopic secondary inspection (${sample.primary.relativePath}) ${this.reporter.runId.slice(-10)}`;
+          const n42CheckStartedIso = new Date().toISOString();
+          const n42ConsoleErrors: string[] = [];
+          const n42PageErrors: string[] = [];
+          const onN42Console = (msg: {type(): string; text(): string}) => {
+            if (msg.type() === "error") n42ConsoleErrors.push(msg.text());
+          };
+          const onN42PageError = (err: Error) => {
+            n42PageErrors.push(err.message);
+          };
+          page.on("console", onN42Console);
+          page.on("pageerror", onN42PageError);
+          try {
 
           await this.goto(page, `/event-details?eventId=${encodeURIComponent(reAdjObsId)}`);
           await page.getByRole("heading", {name: "Event Details"}).waitFor({timeout: this.config.uiTimeoutMs});
@@ -2498,8 +2516,44 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
             }
           }
 
+          let gelatoN42CheckSummary = "";
+          let gelatoN42Passed = true;
+          if (isV440Release(this.config.storageExpectedRelease)) {
+            let nginxLogLines: string[] = [];
+            if (
+              this.config.oscarSshTarget &&
+              !isWindowsReleasePath(this.config.oscarReleaseDirectory) &&
+              /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(n42CheckStartedIso)
+            ) {
+              try {
+                const gwLogOut = await execLinuxTargetShell({
+                  target: this.config.oscarSshTarget,
+                  ...(this.config.sshIdentityFile ? {identityFile: this.config.sshIdentityFile} : {}),
+                  script:
+                    `gw_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=gateway --format '{{.ID}}' | head -n 1); ` +
+                    `[ -n "$gw_cid" ] && docker logs --since '${n42CheckStartedIso}' "$gw_cid" 2>&1 || true`,
+                  sudo: true,
+                });
+                nginxLogLines = gwLogOut.split(/\r?\n/).filter(Boolean);
+              } catch {
+                nginxLogLines = [];
+              }
+            }
+            const gelatoN42Check = assessN42NginxAndZeroBaseUrlErrors({
+              nginxLogLines,
+              consoleErrors: n42ConsoleErrors,
+              pageErrors: n42PageErrors,
+              n42UploadChecked: true,
+              n42UploadSucceeded: n42Visible,
+              n42PersistedOnReload: n42Persisted,
+            });
+            gelatoN42Passed = gelatoN42Check.passed;
+            gelatoN42CheckSummary = `; gelato44=(${gelatoN42Check.summary})`;
+          }
+
           const passedSpec = autoPretoggledCompleted && n42Visible && n42Persisted && specPassCount >= 1 &&
-            body.includes(specVehicleId) && new RegExp(disposition.expectedCodePrefix, "i").test(body);
+            body.includes(specVehicleId) && new RegExp(disposition.expectedCodePrefix, "i").test(body) &&
+            gelatoN42Passed;
           const evidence = passedSpec
             ? await this.browser.screenshot(page, "spectroscopic-secondary-inspection-adjudicated")
             : await this.screenshotOnFailure(page, "spectroscopic-secondary-inspection-failed");
@@ -2507,9 +2561,14 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
             passed: passedSpec,
             observed: `file=${sample.primary.relativePath}; autoPretoggledCompleted=${autoPretoggledCompleted}; ` +
               `specPassCount=${specPassCount}; n42Visible=${n42Visible}; n42Persisted=${n42Persisted}; ` +
-              `isoSource=${isoSource}; isotopes=${selectedIsoText || "none"}; code=${disposition.expectedCodePrefix}`,
+              `isoSource=${isoSource}; isotopes=${selectedIsoText || "none"}; code=${disposition.expectedCodePrefix}` +
+              gelatoN42CheckSummary,
             evidence,
           };
+          } finally {
+            page.off("console", onN42Console);
+            page.off("pageerror", onN42PageError);
+          }
         });
       }
     }

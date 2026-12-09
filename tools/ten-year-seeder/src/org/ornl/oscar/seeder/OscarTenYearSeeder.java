@@ -20,6 +20,8 @@ public final class OscarTenYearSeeder {
         int ddlChurn = Integer.parseInt(opts.getOrDefault("ddl-churn", "2000"));
         boolean full1Hz = Boolean.parseBoolean(opts.getOrDefault("full-1hz", "false"));
         long seed = Long.parseLong(opts.getOrDefault("seed", "20261201"));
+        StorageLayout storageLayout = StorageLayout.parse(opts.getOrDefault("storage-layout", "v4.4"));
+        int seedMediaQueueCount = parseMediaQueueCount(opts.getOrDefault("seed-media-queues", "0"));
 
         Path seedDir = Path.of(opts.getOrDefault("seed-dir", "./oscar-10yr-seed"));
         Path archiveRoot = Path.of(opts.getOrDefault("archive-root", "/mnt/oscar-10yr/@archive"));
@@ -35,9 +37,10 @@ public final class OscarTenYearSeeder {
         long t0 = System.currentTimeMillis();
         System.out.printf(Locale.ROOT,
                 "=== OSCAR 10-Year 50-Lane Operational Seeder ===%n" +
-                "stage=%s | days=%d | threads=%d | full1Hz=%s | ddlChurn=%d%n" +
+                "stage=%s | days=%d | threads=%d | full1Hz=%s | ddlChurn=%d | layout=%s | seedMediaQueues=%d%n" +
                 "archive=%s | state=%s | tsv=%s%n",
-                stage, totalDays, threads, full1Hz, ddlChurn, archiveRoot, stateRoot, tsvDir);
+                stage, totalDays, threads, full1Hz, ddlChurn, storageLayout.cliName(), seedMediaQueueCount,
+                archiveRoot, stateRoot, tsvDir);
 
         if ("subsystem-health".equals(stage)) {
             SubsystemHealthGenerator.generateAll(
@@ -59,13 +62,16 @@ public final class OscarTenYearSeeder {
                 meta.laneAdjCmdStream.size(), meta.telemetryStreamSetIdByRevision.size());
 
         if ("all".equals(stage) || "events".equals(stage)) {
-            EventAndBucketsGenerator.generateAll(timeline, meta, seedDir, archiveRoot, stateRoot, tsvDir, threads);
+            EventAndBucketsGenerator.generateAll(
+                    timeline, meta, seedDir, archiveRoot, stateRoot, tsvDir, threads,
+                    storageLayout, seedMediaQueueCount);
         }
         if ("all".equals(stage) || "telemetry".equals(stage)) {
             TelemetryGenerator.generateAll(timeline, meta, archiveRoot, tsvDir, threads, totalDays, full1Hz);
         }
         if ("all".equals(stage) || "dailyfiles".equals(stage)) {
-            DailyFileGenerator.generateAll(timeline, stateRoot.resolve("files/dailyfiles"), threads, totalDays);
+            DailyFileGenerator.generateAll(
+                    timeline, stateRoot.resolve("files/dailyfiles"), threads, totalDays, storageLayout);
         }
         boolean syntheticHealthRollups = Boolean.parseBoolean(opts.getOrDefault("synthetic-health-rollups", "false"));
         if ("all".equals(stage) && syntheticHealthRollups) {
@@ -98,5 +104,19 @@ public final class OscarTenYearSeeder {
             }
         }
         return m;
+    }
+
+    static int parseMediaQueueCount(String raw) {
+        if (raw == null || raw.isBlank() || "false".equalsIgnoreCase(raw.trim())) {
+            return 0;
+        }
+        if ("true".equalsIgnoreCase(raw.trim())) {
+            return 256;
+        }
+        int parsed = Integer.parseInt(raw.trim());
+        if (parsed < 0) {
+            throw new IllegalArgumentException("--seed-media-queues must be non-negative: " + parsed);
+        }
+        return parsed;
     }
 }

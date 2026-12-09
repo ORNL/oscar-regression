@@ -22,6 +22,14 @@ import java.util.Locale;
  */
 public final class PostgresLoaderAndChurn {
 
+    /**
+     * Constant-size (~32 KiB) PostgreSQL 19 BRIN index DDL on {@code commandstatus.reporttime}
+     * matching {@code QueryBuilderCommandStatusStore.createReportTimeBrinIndexQuery()} (ORNL/oscar#259).
+     */
+    public static final String COMMANDSTATUS_REPORTTIME_BRIN_INDEX_DDL =
+            "CREATE INDEX IF NOT EXISTS commandstatus_reporttime_brin_idx "
+            + "ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range = 32)";
+
     private PostgresLoaderAndChurn() {}
 
     public static void loadAndFinalize(
@@ -266,6 +274,10 @@ public final class PostgresLoaderAndChurn {
                 c.setAutoCommit(true);
                 st.execute("UPDATE oscar.oscar_obs_overlay SET updated_at = updated_at + interval '1 second'");
                 st.execute("UPDATE oscar.oscar_obs_overlay SET updated_at = updated_at + interval '1 second'");
+
+                // Ensure OSCAR v4.4.0 constant-size (~32 KiB) BRIN index exists on commandstatus.reporttime (ORNL/oscar#259)
+                System.out.println("[PGLoad] Ensuring constant-size BRIN index commandstatus_reporttime_brin_idx...");
+                st.execute(COMMANDSTATUS_REPORTTIME_BRIN_INDEX_DDL);
 
                 // ANALYZE all oscar tables so PostgreSQL 19 planner statistics reflect true Year-10 cardinality
                 System.out.println("[PGLoad] Running ANALYZE across oscar schema...");

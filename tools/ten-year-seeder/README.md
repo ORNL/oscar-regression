@@ -20,22 +20,30 @@ Generates a cross-linked, multi-plane **10-year (`2016-12-01` -> `2026-12-01`, `
    - Year 3: Expansion to 50 fixed RPM lanes + Vehicle OCR (`vehicleOcr`, 4,000 ISO 6346 containers with 20 frequent callers & 8% 1-char OCR noise) + WebID/EML.
    - Year 5: Mobile detectors (`RS-350` backpack + `Kromek D5` walker with WGS-84 GPS envelopes).
    - Years 6–10: **12,000 real renamed & re-timestamped WCO UFF 2.0 / 3.0.0 `.uff` archives** (`YYYY/MM/DD/<SCANNER_ID>/<UUID>.uff`) linked to `vehicleOcr` (including 1-char fuzzy mismatches) and `.uffref.json` adjudication attachments.
-4. **True Year-10 Scale Across All Storage Planes:**
-   - **PostgreSQL 19:** `obs.id` crossing `Integer.MAX_VALUE` (`2.147B`) in Month 9 up to `~31.1B`, `175k` `RAW_TELEMETRY` + `120+` `MONTHLY_EVENTS` + `30` `DAILY_EVENTS` + `46` `RAW_EVENTS`, `~1.5M–3M` `oscar_event_locator`, `~600k–1M` permanent `oscar.cmd` adjudications, `160` unsettled cold `oscar_obs_overlay` rows across Years 1–9, `3,652` `oscar_backup_epoch`, `120` `oscar_deletion_plan`/`ledger`, and `2,000` real `osg_*` DDL partition create/index/detach/drop churn cycles.
-   - **Filesystem / Buckets:** `175,000+` Parquet V2 triplets, `~170,000+` dailyfile CSV + `.manifest.v1.json` pairs, `~400k+` retained media sets (`frame-03.jpg` + `manifest.json`, 30d 5-frame sets), `365d` OCR crops, `12,000` historical `reports/`, `adjudication/` `.n42`/WebID/`.uffref.json`, `180` active/retired accounts in `oscar-identity.json`, and 25 `config.json.bak.*`.
+4. **True Year-10 Scale Across All Storage Planes (OSCAR `v4.4.0+` Sharded Geometry by Default):**
+   - **PostgreSQL 19:** `obs.id` crossing `Integer.MAX_VALUE` (`2.147B`) in Month 9 up to `~31.1B`, `175k` `RAW_TELEMETRY` + `120+` `MONTHLY_EVENTS` + `30` `DAILY_EVENTS` + `46` `RAW_EVENTS`, `~1.5M–3M` `oscar_event_locator`, `~600k–1M` permanent `oscar.cmd` adjudications + constant-size `commandstatus_reporttime_brin_idx` (`USING brin (reporttime) WITH (pages_per_range = 32)`), `160` unsettled cold `oscar_obs_overlay` rows across Years 1–9, `3,652` `oscar_backup_epoch`, `120` `oscar_deletion_plan`/`ledger`, and `2,000` real `osg_*` DDL partition create/index/detach/drop churn cycles.
+   - **Filesystem / Buckets (`--storage-layout=v4.4`, or `--storage-layout=legacy` for pre-4.4 flat/v1 compatibility):** `175,000+` Parquet V2 triplets, `~170,000+` `YYYY/MM/`-sharded dailyfile CSV + `.manifest.v1.json` pairs, `~400k+` retained media sets under `retained-media/v2/events/YYYY/MM/<encEvent>/<encLane>/<encCam>/` (40% fewer per-set directory inodes, preserving `Files.copy` / Btrfs reflinks with `nlink = 1` — never hardlinks), optional 256-way sharded `catalog-queue/items/00..ff` & `pressure-queue/items/00..ff` (`--seed-media-queues=<N>`), `365d` OCR crops, `12,000` `YYYY/MM/`-sharded historical `reports/`, `YYYY/MM/`-sharded `adjudication/` `.n42`/WebID/`.uffref.json`, `180` active/retired accounts in `oscar-identity.json`, and 25 `config.json.bak.*`.
 
 ## Running Stages
 
 ```bash
-# Compile against OSCAR v4.0.3 runtime JARs
-javac --release 21 -cp "$POSTGIS_403:$OSCAR_LIB/*" -d build \
+# Compile against OSCAR v4.4.0+ runtime JARs
+javac --release 21 -cp "$POSTGIS_JAR:$OSCAR_LIB/*" -d build \
   src/org/sensorhub/impl/datastore/postgis/archive/SeederArchiveBridge.java \
   src/org/ornl/oscar/seeder/*.java
 
-# Stages 1, 2, 3, 5 (add --full-1hz=true on 2 TB+ storage for uncompressed 1 Hz across all 175k telemetry files)
+# Run unit tests for v4.4.0 sharded storage geometry, nlink=1 reflinks, queue sharding & BRIN DDL
+javac --release 21 -cp "build:$POSTGIS_JAR:$OSCAR_LIB/*" -d build-test \
+  test/org/ornl/oscar/seeder/TenYearSeederLayoutTest.java
+java -cp "build-test:build:$POSTGIS_JAR:$OSCAR_LIB/*" \
+  org.ornl.oscar.seeder.TenYearSeederLayoutTest
+
+# Stages 1, 2, 3, 5 (defaults to --storage-layout=v4.4; pass --storage-layout=legacy for pre-4.4 flat/v1;
+# add --seed-media-queues=256 to seed sharded catalog-queue/items/00..ff & pressure-queue/items/00..ff;
+# add --full-1hz=true on 2 TB+ storage for uncompressed 1 Hz across all 175k telemetry files)
 PGPASSWORD="<bootstrap-password>" java --enable-native-access=ALL-UNNAMED -Xms4g -Xmx24g \
-  -cp "build:$POSTGIS_403:$OSCAR_LIB/*" \
-  org.ornl.oscar.seeder.OscarTenYearSeeder --stage=all --seed-dir=/path/to/oscar-10yr-seed --threads=24
+  -cp "build:$POSTGIS_JAR:$OSCAR_LIB/*" \
+  org.ornl.oscar.seeder.OscarTenYearSeeder --stage=all --storage-layout=v4.4 --seed-dir=/path/to/oscar-10yr-seed --threads=24
 
 # Stage 4 (12,000 renamed & re-timestamped WCO UFF 2.0/3.0.0 archives)
 python3 generate_ten_year_uff.py \

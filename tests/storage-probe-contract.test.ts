@@ -672,16 +672,19 @@ test("journal status validates exact bounded v1 manifests and direct lane state"
   assert.match(block, /json_object_keys\(raw\)\)=3/);
   assert.match(block, /value->'lifecycleIndexVersion'='1'::jsonb/);
   assert.ok(block.includes(
-    "^/var/lib/oscar/files/dailyfiles/[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}",
+    "^/var/lib/oscar/files/dailyfiles/([0-9]{4}/(0[1-9]|1[0-2])/)?[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}",
   ));
   assert.ok(block.includes(
     "value->>'dataFile' ~ '^[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}",
   ));
   const publicationPattern = block.match(/\[\[ ! \$manifest =~ (\^[^ ]+) \]\]/u)?.[1];
-  assert.ok(publicationPattern, "missing executable flat publication-path pattern");
+  assert.ok(publicationPattern, "missing executable publication-path pattern");
   const canonicalManifest =
     "/var/lib/oscar/files/dailyfiles/Lane50-0123456789ab_2026-10-18.csv.manifest.v1.json";
+  const shardedManifest =
+    "/var/lib/oscar/files/dailyfiles/2026/10/Lane50-0123456789ab_2026-10-18.csv.manifest.v1.json";
   execFileSync("bash", ["-c", `[[ $1 =~ ${publicationPattern} ]]`, "manifest-path", canonicalManifest]);
+  execFileSync("bash", ["-c", `[[ $1 =~ ${publicationPattern} ]]`, "manifest-path", shardedManifest]);
   assert.throws(() => execFileSync("bash", ["-c", `[[ $1 =~ ${publicationPattern} ]]`,
     "manifest-path", "/var/lib/oscar/files/dailyfiles/Lane50/2026-10-18.csv.manifest.v1.json"]));
   assert.match(block, /-name "[*][.]partial[.]\*"/);

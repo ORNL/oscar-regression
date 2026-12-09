@@ -35,6 +35,16 @@ public final class DailyFileGenerator {
             Path dailyFilesDir,
             int threads,
             int totalDays) throws Exception {
+        generateAll(timeline, dailyFilesDir, threads, totalDays, StorageLayout.SHARDED_V44);
+    }
+
+    public static void generateAll(
+            TenYearTimeline timeline,
+            Path dailyFilesDir,
+            int threads,
+            int totalDays,
+            StorageLayout layout) throws Exception {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         Files.createDirectories(dailyFilesDir);
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         AtomicInteger daysDone = new AtomicInteger();
@@ -64,7 +74,8 @@ public final class DailyFileGenerator {
                                     && timeline.isLaneOffline(lane, date, dayStart.plusSeconds(3600))) {
                                 continue; // Lane offline all day (e.g. Lane 42 18-month civil rebuild)
                             }
-                            long written = writeLaneDay(timeline, dailyFilesDir, date, dayStart, dayEnd, lane, bgStepSec);
+                            long written = writeLaneDay(
+                                    timeline, dailyFilesDir, date, dayStart, dayEnd, lane, bgStepSec, effectiveLayout);
                             filesWritten.addAndGet(2);
                             bytesWritten.addAndGet(written);
                         }
@@ -72,9 +83,10 @@ public final class DailyFileGenerator {
                         if (done % 365 == 0 || done == totalDays) {
                             double sec = (System.currentTimeMillis() - t0) / 1000.0;
                             System.out.printf(Locale.ROOT,
-                                    "[DailyFiles] %d/%d days (%.1f%%) | %,d files | %.2f GiB raw | %.1fs%n",
+                                    "[DailyFiles] %d/%d days (%.1f%%) | %,d files | %.2f GiB raw | layout=%s | %.1fs%n",
                                     done, totalDays, 100.0 * done / totalDays,
-                                    filesWritten.get(), bytesWritten.get() / (1024.0 * 1024.0 * 1024.0), sec);
+                                    filesWritten.get(), bytesWritten.get() / (1024.0 * 1024.0 * 1024.0),
+                                    effectiveLayout.cliName(), sec);
                         }
                     }
                 } catch (Exception e) {
@@ -88,19 +100,25 @@ public final class DailyFileGenerator {
         pool.shutdown();
     }
 
-    private static long writeLaneDay(
+    static long writeLaneDay(
             TenYearTimeline timeline,
             Path dir,
             LocalDate date,
             Instant dayStart,
             Instant dayEnd,
             int lane,
-            int bgStepSec) throws IOException {
+            int bgStepSec,
+            StorageLayout layout) throws IOException {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         Random rng = new Random(date.toEpochDay() * 1009L + lane * 37L);
         String slug = CatalogMetadata.dailyFileLaneSlug(lane);
         String csvName = slug + "_" + date + ".csv";
-        Path csvPath = dir.resolve(csvName);
-        Path manifestPath = dir.resolve(csvName + ".manifest.v1.json");
+        Path csvPath = effectiveLayout.bucketObjectPath(dir, date, csvName);
+        Path manifestPath = effectiveLayout.bucketObjectPath(dir, date, csvName + ".manifest.v1.json");
+        Path parent = csvPath.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
 
         StringBuilder sb = new StringBuilder(bgStepSec <= 5 ? 262144 : 24576);
         int recordCount = 0;
