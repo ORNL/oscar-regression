@@ -1934,22 +1934,41 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
             await loadTracesBtn.click().catch(() => {});
           }
         }
+        let chartDiag = "";
         const chartVisible = await profileChart
           .waitFor({state: "visible", timeout: Math.max(30_000, this.config.eventTimeoutMs)})
           .then(async () => {
-            const polyCount = await profileChart.locator("svg polyline").count();
-            if (polyCount === 0) {
-              return (await profileChart.locator("svg circle").count()) > 0;
-            }
-            const ptsAttr = (await profileChart.locator("svg polyline").first().getAttribute("points")) ?? "";
-            const ys = ptsAttr
-              .trim()
-              .split(/\s+/)
-              .map(pair => Number(pair.split(",")[1]))
-              .filter(v => Number.isFinite(v));
-            return ys.length > 0 && Math.min(...ys) < 145;
+            const matched = await poll(
+              async () => {
+                const polylines = profileChart.locator("svg polyline");
+                const polyCount = await polylines.count();
+                const circleCount = await profileChart.locator("svg circle").count();
+                chartDiag = `poly=${polyCount},circle=${circleCount}`;
+                if (polyCount === 0) {
+                  return circleCount > 0;
+                }
+                for (let idx = 0; idx < polyCount; idx += 1) {
+                  const ptsAttr = (await polylines.nth(idx).getAttribute("points").catch(() => null)) ?? "";
+                  const ys = ptsAttr
+                    .trim()
+                    .split(/\s+/)
+                    .map(pair => Number(pair.split(",")[1]))
+                    .filter(v => Number.isFinite(v));
+                  if (ys.length > 0 && Math.min(...ys) < 145) {
+                    return true;
+                  }
+                }
+                return false;
+              },
+              ok => ok,
+              {timeoutMs: 15_000, intervalMs: 250, description: "non-flatline radiation profile SVG polyline"},
+            ).catch(() => false);
+            return Boolean(matched);
           })
-          .catch(() => false);
+          .catch((err) => {
+            chartDiag = `waitErr=${err instanceof Error ? err.message : String(err)}`;
+            return false;
+          });
 
         // Linked/Batch Adjudicate reserved-lane open Pass #2 directly from VehiclePassComparisonDialog
         // while leaving any concurrent continuous-OCR open passes on non-reserved lanes untouched.
@@ -2078,7 +2097,7 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
         return {
           passed,
           observed: `apiCorrelated=${apiCorrelated} (profileSamples=${profileCount}); tableTabIndex0=${tableFocusable}; ` +
-            `filmstrip=${filmstripVisible}; profileChart=${chartVisible}; exports=${JSON.stringify(exportSizes)}`,
+            `filmstrip=${filmstripVisible}; profileChart=${chartVisible} (${chartDiag}); exports=${JSON.stringify(exportSizes)}`,
           evidence: comparisonShot,
         };
       });

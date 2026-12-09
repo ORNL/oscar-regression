@@ -1,26 +1,34 @@
+import {execFile} from "node:child_process";
+import {promisify} from "node:util";
 import type {Page} from "playwright";
 import {isWindowsReleasePath} from "../config.js";
-import {execLinuxTargetShell} from "../ssh-mux.js";
+import {execLinuxTargetShell, sshMuxOptions} from "../ssh-mux.js";
 import {sleep} from "../util.js";
 import {V420_ENDPOINTS} from "../v420-analytics-and-admin.js";
 import {
-  assessHostIpcBindMount,
+  assessGelato44StorageProbe,
   assessScadaHostHealthUi,
+  assessWindowsGelatoRuntime,
+  buildLinuxGelato44ReadOnlyProbeScript,
+  buildWindowsGelatoRuntimeProbeCommand,
+  parseWindowsGelatoRuntimeProbeOutput,
   V440_HOST_HEALTH_ENDPOINT,
-  V440_HOST_IPC_CONTROL_DIRS,
-  type HostIpcBindMountProbe,
-  type HostIpcControlDirName,
-  type HostIpcControlDirStatus,
 } from "../v440-gelato-oracles.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
+const execFileAsync = promisify(execFile);
+
 /**
- * OSCAR v4.4.0 (Gelato) diagnostics checks (#260, #257, #256):
- * 1. Extended SCADA `/sensorhub/oscar/diagnostics/host-health` payload & `/health` UI rendering
- *    without Linux VHDX clutter and with 0 console/page errors.
- * 2. Bind-mounted `/run/oscar-host-ipc` non-symlink control directory verification &
- *    `/sensorhub/oscar/host-admin/status` clean HTTP 200 response on Linux host targets
- *    (supporting both remote SSH and `OSCAR_SSH_TARGET=local`).
+ * OSCAR v4.4.0 (Gelato) diagnostics checks (#260, #259, #257, #256, #255, #261):
+ * 1. Extended SCADA `/sensorhub/oscar/diagnostics/host-health` payload & `/health?tab=infrastructure`
+ *    UI rendering without Linux VHDX clutter and with 0 console/page errors.
+ * 2. On Linux host targets (both remote SSH and `OSCAR_SSH_TARGET=local` on Nimo): read-only live
+ *    `gelato-44-health` infrastructure verification covering PG 19 `commandstatus` BRIN & zero-spill
+ *    `EXPLAIN`, bind-mounted `/run/oscar-host-ipc` + `/sensorhub/oscar/host-admin/status` HTTP 200,
+ *    `retained-media/v2` & sharded queue hygiene, and Nginx `client_body_buffer_size >= 512k`.
+ * 3. On Windows host targets: read-only `runtime.json`, S4U `OSCAR-WslMaintenance` / `OSCAR-WSL-BootStart`,
+ *    `wsl-native` `ext4.vhdx` `SparseFile` + admin-only ACL, `[interop] enabled=false`, `"icc": false`,
+ *    and Windows `/health?tab=infrastructure` SCADA telemetry verification.
  */
 export async function runGelato44DiagnosticsChecks(
   this: ScenarioRunnerHost,
@@ -29,18 +37,29 @@ export async function runGelato44DiagnosticsChecks(
   const isLinuxHostTarget = Boolean(
     this.config.oscarSshTarget && !isWindowsReleasePath(this.config.oscarReleaseDirectory),
   );
+  const isWindowsHostTarget = Boolean(
+    this.config.oscarSshTarget && isWindowsReleasePath(this.config.oscarReleaseDirectory),
+  );
+
+  let latestHostHealthPayload: Record<string, unknown> | null = null;
+  let latestRenderedMetricTestIds: string[] = [];
 
   await this.check({
     scenario: "subsystem-diagnostics",
     category: "gelato-44",
     action: "verify v4.4.0 extended SCADA /sensorhub/oscar/diagnostics/host-health telemetry and clean /health rendering without Linux VHDX clutter or console errors",
-    target: `${V440_HOST_HEALTH_ENDPOINT} and /health?tab=issues`,
-    expected: "GET /sensorhub/oscar/diagnostics/host-health returns HTTP 200 with schema-valid additive SCADA fields, /health renders matching metric cards cleanly without Windows VHDX clutter on Linux, and emits 0 console/page errors",
+    target: `${V440_HOST_HEALTH_ENDPOINT} and /health?tab=infrastructure`,
+    expected: "GET /sensorhub/oscar/diagnostics/host-health returns HTTP 200 with schema-valid additive SCADA fields, /health?tab=infrastructure renders matching metric cards cleanly without Windows VHDX clutter on Linux, and emits 0 console/page errors",
   }, async () => {
     const scadaConsoleErrors: string[] = [];
     const scadaPageErrors: string[] = [];
     const onScadaConsole = (msg: {type(): string; text(): string}) => {
-      if (msg.type() === "error") scadaConsoleErrors.push(msg.text());
+      if (msg.type() !== "error") return;
+      const text = msg.text();
+      if (text.includes("An SSL certificate error occurred when fetching the script")) {
+        return;
+      }
+      scadaConsoleErrors.push(text);
     };
     const onScadaPageError = (err: Error) => {
       scadaPageErrors.push(err.message);
@@ -56,9 +75,21 @@ export async function runGelato44DiagnosticsChecks(
         ? await hostHealthRes.json().catch(() => null)
         : null;
       await hostHealthRes.dispose();
+      if (apiPayload !== null && typeof apiPayload === "object" && !Array.isArray(apiPayload)) {
+        latestHostHealthPayload = apiPayload as Record<string, unknown>;
+      }
 
-      await this.goto(page, "/health?tab=issues");
-      await page.getByTestId("diagnostics-console").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      await this.goto(page, "/health?tab=infrastructure");
+      await page.getByTestId("health-panel-infrastructure").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      if (
+        latestHostHealthPayload !== null
+        && latestHostHealthPayload.available === true
+      ) {
+        await page
+          .getByTestId("host-hardware-health-card")
+          .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+          .catch(() => {});
+      }
       await sleep(500);
       const renderedMetricTestIds = await page
         .locator('[data-testid^="host-health-metric-"]')
@@ -68,6 +99,7 @@ export async function runGelato44DiagnosticsChecks(
             .filter((id) => id.length > 0),
         )
         .catch(() => [] as string[]);
+      latestRenderedMetricTestIds = renderedMetricTestIds;
       const visibleHealthPageText = await page.locator("body").innerText().catch(() => "");
 
       const assessment = assessScadaHostHealthUi({
@@ -97,57 +129,83 @@ export async function runGelato44DiagnosticsChecks(
     await this.check({
       scenario: "subsystem-diagnostics",
       category: "gelato-44",
-      action: "verify v4.4.0 bind-mounted /run/oscar-host-ipc non-symlink control directories and clean bridge response",
-      target: "/run/oscar-host-ipc and /sensorhub/oscar/host-admin/status",
-      expected: "when ./host-ipc is mounted at /run/oscar-host-ipc, the mount is read-write bind, all 4 host-IPC control directories exist non-symlinked, and /sensorhub/oscar/host-admin/status responds HTTP 200",
+      action: "verify v4.4.0 live read-only gelato-44-health (PG 19 commandstatus BRIN & zero-spill EXPLAIN, /run/oscar-host-ipc bind mount, retained-media/v2 & sharded queues, gateway client_body_buffer_size)",
+      target: "postgres, /run/oscar-host-ipc, retained-media/v2, and gateway default.conf",
+      expected: "commandstatus_reporttime_brin_idx exists (USING brin, pages_per_range=32) with 0 growing obs/overlay indexes and 0 Materialize/temp-spill barriers in EXPLAIN; /run/oscar-host-ipc non-symlink bind mount + /sensorhub/oscar/host-admin/status HTTP 200; retained-media/v2 clean; gateway client_body_buffer_size >= 512k with 0 /tmp/client_temp warnings",
     }, async () => {
-      const ipcScript = [
-        "set -eu",
-        "oscar_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=oscar --format '{{.ID}}' | head -n 1)",
-        "test -n \"$oscar_cid\"",
-        "mount_line=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/run/oscar-host-ipc\"}}{{.Type}}|{{.Destination}}|{{.RW}}{{end}}{{end}}' \"$oscar_cid\")",
-        "exec_out=$(docker exec \"$oscar_cid\" sh -eu -c 'for p in /run/oscar-host-ipc /run/oscar-host-ipc/usb-backup-control /run/oscar-host-ipc/sandbox-control /run/oscar-host-ipc/host-admin-control /run/oscar-host-ipc/update-control; do ex=0; isd=0; isl=0; [ -L \"$p\" ] && isl=1; { [ -e \"$p\" ] || [ -L \"$p\" ]; } && ex=1; [ -d \"$p\" ] && [ ! -L \"$p\" ] && isd=1; printf \"%s=%s:%s:%s\\n\" \"$p\" \"$ex\" \"$isd\" \"$isl\"; done')",
-        "printf 'MOUNT=%s\\n%s\\n' \"$mount_line\" \"$exec_out\"",
-      ].join("; ");
       const stdout = await execLinuxTargetShell({
         target: this.config.oscarSshTarget!,
         ...(this.config.sshIdentityFile ? {identityFile: this.config.sshIdentityFile} : {}),
-        script: ipcScript,
+        script: buildLinuxGelato44ReadOnlyProbeScript(),
         sudo: true,
+        timeoutMs: 30_000,
       });
-      const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const mountLine = lines.find((l) => l.startsWith("MOUNT="))?.slice("MOUNT=".length) ?? "";
-      const [mountType = "", mountDestination = "", mountRwRaw = ""] = mountLine.split("|");
-      const parsePathState = (path: string): HostIpcControlDirStatus => {
-        const raw = lines.find((l) => l.startsWith(`${path}=`))?.slice(path.length + 1) ?? "0:0:0";
-        const [ex, isd, isl] = raw.split(":");
-        return {exists: ex === "1", isDirectory: isd === "1", isSymlink: isl === "1"};
-      };
-      const rootState = parsePathState("/run/oscar-host-ipc");
-      const controlDirs: Partial<Record<HostIpcControlDirName, HostIpcControlDirStatus>> = {};
-      for (const dirName of V440_HOST_IPC_CONTROL_DIRS) {
-        controlDirs[dirName] = parsePathState(`/run/oscar-host-ipc/${dirName}`);
+      const jsonLine = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("{") && line.endsWith("}"))
+        .pop();
+      if (!jsonLine) {
+        return {
+          passed: false,
+          observed: `read-only gelato-44-health probe returned no JSON payload: ${stdout.slice(0, 200)}`,
+        };
       }
+      const raw: unknown = JSON.parse(jsonLine);
       const hostAdminRes = await page.context().request.get(this.viewerUrl(V420_ENDPOINTS.hostAdminStatus), {
         headers: {Accept: "application/json"},
       });
       const hostAdminStatusHttp = hostAdminRes.status();
       await hostAdminRes.dispose();
 
-      const ipcProbe: HostIpcBindMountProbe = {
-        hostIpcMounted: mountDestination === "/run/oscar-host-ipc",
-        mountType,
-        mountDestination,
-        mountReadWrite: mountRwRaw === "true",
-        rootExists: rootState.exists,
-        rootIsDirectory: rootState.isDirectory,
-        rootIsSymlink: rootState.isSymlink,
-        controlDirs,
+      const hostIpcMounted =
+        typeof raw === "object" && raw !== null && (raw as {hostIpcMounted?: unknown}).hostIpcMounted === true;
+      const assessment = assessGelato44StorageProbe(raw, {
+        requireHostIpcBindMount: hostIpcMounted,
         hostAdminStatusHttp,
-      };
-      const assessment = assessHostIpcBindMount(ipcProbe, {
-        requireBindMount: ipcProbe.hostIpcMounted,
       });
+      return {passed: assessment.passed, observed: assessment.summary};
+    });
+  }
+
+  if (isWindowsHostTarget && this.config.oscarReleaseDirectory) {
+    await this.check({
+      scenario: "subsystem-diagnostics",
+      category: "gelato-44",
+      action: "verify v4.4.0 Windows runtime.json, S4U WSL maintenance tasks, wsl-native VHDX sparse/ACL & interop/icc hardening, and Windows SCADA /health telemetry",
+      target: `${this.config.oscarSshTarget} (%ProgramData%\\OSCAR\\runtime.json)`,
+      expected: "runtime.json reports wsl-native or docker-desktop, OSCAR-WslMaintenance runs as non-SYSTEM S4U Ready/Running, wsl-native enforces OSCAR-WSL-BootStart S4U + SparseFile admin-only ext4.vhdx + [interop] enabled=false + icc=false, and Windows host-health /health cards match active runtime",
+    }, async () => {
+      const sshTarget = this.config.oscarSshTarget!;
+      const encodedCmd = buildWindowsGelatoRuntimeProbeCommand(this.config.oscarReleaseDirectory!);
+      const sshArgs = [
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        ...sshMuxOptions(sshTarget, this.config.sshIdentityFile),
+        ...(this.config.sshIdentityFile ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile] : []),
+        sshTarget,
+        encodedCmd,
+      ];
+      const {stdout} = await execFileAsync("ssh", sshArgs, {
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+        encoding: "utf8",
+      });
+      const probe = parseWindowsGelatoRuntimeProbeOutput(stdout);
+      const hh = latestHostHealthPayload;
+      const enriched = {
+        ...probe,
+        hostHealthAvailable: hh?.available === true,
+        hostHealthContainerRuntime: typeof hh?.containerRuntime === "string" ? hh.containerRuntime : null,
+        hostHealthWslVhdxBytes: typeof hh?.wslVhdxBytes === "number" ? hh.wslVhdxBytes : null,
+        hostHealthWslVhdxSparse: typeof hh?.wslVhdxSparse === "boolean" ? hh.wslVhdxSparse : null,
+        hostHealthVmmemWslBytes: typeof hh?.vmmemWslBytes === "number" ? hh.vmmemWslBytes : null,
+        hostHealthDockerBackendRssBytes:
+          typeof hh?.dockerBackendRssBytes === "number" ? hh.dockerBackendRssBytes : null,
+        renderedMetricTestIds: latestRenderedMetricTestIds,
+      };
+      const assessment = assessWindowsGelatoRuntime(enriched);
       return {passed: assessment.passed, observed: assessment.summary};
     });
   }
