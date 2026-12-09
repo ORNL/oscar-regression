@@ -9,6 +9,8 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "../browser.js";
 import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
+import {isWindowsReleasePath} from "../config.js";
+import {buildWindowsEncodedDockerCommand} from "../metrics.js";
 import {isLocalSshTarget, sshMuxOptions} from "../ssh-mux.js";
 import {
   discoverSpectroscopicCatalog,
@@ -977,10 +979,15 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
       return null;
     }
     try {
-      const readCmd =
+      const linuxReadCmd =
         "docker exec oscar-oscar-1 sh -c 'cat /var/lib/oscar/config.json 2>/dev/null || cat /var/lib/oscar/config/config.json'";
+      const remoteReadCmd = isWindowsReleasePath(this.config.oscarReleaseDirectory)
+        ? buildWindowsEncodedDockerCommand([
+          "docker exec oscar-oscar-1 sh -c 'cat /var/lib/oscar/config.json 2>/dev/null || cat /var/lib/oscar/config/config.json'",
+        ])
+        : linuxReadCmd;
       const {stdout} = isLocalSshTarget(sshTarget)
-        ? await execFileAsync("bash", ["-c", readCmd], {maxBuffer: 16 * 1024 * 1024, timeout: 15_000})
+        ? await execFileAsync("bash", ["-c", linuxReadCmd], {maxBuffer: 16 * 1024 * 1024, timeout: 15_000})
         : await execFileAsync("ssh", [
           "-o", "BatchMode=yes",
           "-o", "StrictHostKeyChecking=yes",
@@ -990,7 +997,7 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
             ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile]
             : []),
           sshTarget,
-          readCmd,
+          remoteReadCmd,
         ], {maxBuffer: 16 * 1024 * 1024, timeout: 15_000});
       const parsed = JSON.parse(stdout) as Array<{
         moduleClass?: unknown;

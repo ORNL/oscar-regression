@@ -173,10 +173,60 @@ export function buildOscarMetricsCommand(): string {
   ].join("\n");
 }
 
-export function buildWindowsOscarMetricsCommand(): string {
+/**
+ * PowerShell 5.1 prelude that checks `%ProgramData%\OSCAR\runtime.json` and
+ * defines a `docker` function routing through `wsl.exe -d <wslDistro> -- docker`
+ * when the Windows host runs headless `wsl-native` (OSCAR-Linux), or delegating
+ * to native `docker.exe` on `docker-desktop` hosts.
+ */
+export const WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES: readonly string[] = [
+  "$script:OscarDockerMode = 'docker-desktop'",
+  "$script:OscarWslDistro = 'OSCAR-Linux'",
+  "$rtPath = Join-Path $(if ($env:ProgramData) { $env:ProgramData } else { 'C:\\ProgramData' }) 'OSCAR\\runtime.json'",
+  "if (Test-Path -LiteralPath $rtPath -PathType Leaf) {",
+  "  try {",
+  "    $rtObj = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($rtPath))",
+  "    if ($rtObj -and [string]$rtObj.mode -eq 'wsl-native') {",
+  "      $script:OscarDockerMode = 'wsl-native'",
+  "      if ($rtObj.wslDistro -and ([string]$rtObj.wslDistro -cmatch '^[A-Za-z0-9._-]{1,64}$')) {",
+  "        $script:OscarWslDistro = [string]$rtObj.wslDistro",
+  "      }",
+  "    }",
+  "  } catch {}",
+  "}",
+  "$script:OscarDockerBin = (Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)",
+  "function docker {",
+  "  $flat = @()",
+  "  foreach ($a in $args) {",
+  "    if ($a -is [System.Collections.IEnumerable] -and -not ($a -is [string])) {",
+  "      foreach ($sub in $a) { $flat += [string]$sub }",
+  "    } else {",
+  "      $flat += [string]$a",
+  "    }",
+  "  }",
+  "  if ($script:OscarDockerMode -eq 'wsl-native') {",
+  "    & wsl.exe -d $script:OscarWslDistro -- docker @flat",
+  "  } elseif ($script:OscarDockerBin) {",
+  "    & $script:OscarDockerBin @flat",
+  "  } else {",
+  "    & docker.exe @flat",
+  "  }",
+  "}",
+];
+
+/** Builds a UTF-16LE base64 PowerShell command with the wsl-native/docker-desktop shim. */
+export function buildWindowsEncodedDockerCommand(psBodyLines: readonly string[]): string {
   const ps = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'SilentlyContinue'",
+    ...WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES,
+    ...psBodyLines,
+  ].join("\n");
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, "utf16le").toString("base64")}`;
+}
+
+export function buildWindowsOscarMetricsCommand(): string {
+  return buildWindowsEncodedDockerCommand([
     "[Console]::Out.WriteLine('__CONTAINERS__')",
     "$runningIds = New-Object System.Collections.Generic.List[string]",
     "foreach ($service in @('gateway', 'oscar', 'postgres')) {",
@@ -207,8 +257,7 @@ export function buildWindowsOscarMetricsCommand(): string {
     "[Console]::Out.WriteLine($totalBytes)",
     "[Console]::Out.WriteLine('0 0')",
     "[Console]::Out.WriteLine('__END__')",
-  ].join("\n");
-  return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, "utf16le").toString("base64")}`;
+  ]);
 }
 
 /** Parse the container portions of buildOscarMetricsCommand output. */

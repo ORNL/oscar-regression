@@ -9,7 +9,8 @@ import {request as playwrightRequest, type APIRequestContext, type Locator, type
 import {PDFParse} from "pdf-parse";
 import {BrowserHarness} from "../browser.js";
 import {boundedFetch, type BoundedFetchResult} from "../bounded-fetch.js";
-import {execLinuxTargetShell} from "../ssh-mux.js";
+import {buildWindowsEncodedDockerCommand} from "../metrics.js";
+import {execLinuxTargetShell, sshMuxOptions} from "../ssh-mux.js";
 import {
   discoverSpectroscopicCatalog,
   resolveOperatorDispositionFromSelectedIsotopes,
@@ -290,6 +291,23 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
       return null;
     }
     try {
+      if (isWindowsReleasePath(this.config.oscarReleaseDirectory)) {
+        const winLogCmd = buildWindowsEncodedDockerCommand([
+          `$out = docker logs --since '${sinceIso}' oscar-oscar-1 2>&1`,
+          "if ($LASTEXITCODE -ne 0) { $out = docker logs --since '" + sinceIso + "' oscar 2>&1 }",
+          "$out | ForEach-Object { [Console]::Out.WriteLine([string]$_) }",
+        ]);
+        const {stdout} = await execFileAsync("ssh", [
+          "-o", "BatchMode=yes",
+          "-o", "StrictHostKeyChecking=yes",
+          "-o", "ConnectTimeout=10",
+          ...sshMuxOptions(this.config.oscarSshTarget, this.config.sshIdentityFile),
+          ...(this.config.sshIdentityFile ? ["-o", "IdentitiesOnly=yes", "-i", this.config.sshIdentityFile] : []),
+          this.config.oscarSshTarget,
+          winLogCmd,
+        ], {maxBuffer: 8 * 1024 * 1024, timeout: 30_000, encoding: "utf8"});
+        return stdout;
+      }
       return await execLinuxTargetShell({
         target: this.config.oscarSshTarget,
         ...(this.config.sshIdentityFile ? {identityFile: this.config.sshIdentityFile} : {}),

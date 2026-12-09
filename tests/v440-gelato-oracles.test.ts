@@ -826,3 +826,21 @@ test("#257 Windows Gelato runtime probe command, parser, and assessor enforce ws
   });
   assert.equal(ddPass.passed, true, ddPass.summary);
 });
+
+test("Windows metrics & stop-quiescence SSH commands route docker through OSCAR-Linux when runtime.json is wsl-native", async () => {
+  const {buildWindowsOscarMetricsCommand, buildWindowsEncodedDockerCommand} = await import("../src/metrics.js");
+  const {buildWindowsStopQuiescenceCommand} = await import("../src/windows-stop-quiescence.js");
+
+  for (const cmd of [
+    buildWindowsOscarMetricsCommand(),
+    buildWindowsEncodedDockerCommand(["docker ps"]),
+    buildWindowsStopQuiescenceCommand("C:\\oscar\\4.4.0\\oscar-4.4.0"),
+  ]) {
+    assert.match(cmd, /^powershell -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
+    const decoded = Buffer.from(cmd.split(" ").at(-1)!, "base64").toString("utf16le");
+    assert.ok(decoded.includes("OSCAR\\runtime.json"), "missing runtime.json lookup");
+    assert.ok(decoded.includes("wsl-native"), "missing wsl-native branch");
+    assert.ok(decoded.includes("wsl.exe -d $script:OscarWslDistro -- docker"), "missing wsl.exe docker routing");
+    assert.ok(decoded.includes("^[A-Za-z0-9._-]{1,64}$"), "missing distro name validation");
+  }
+});
