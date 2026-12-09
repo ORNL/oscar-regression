@@ -932,6 +932,25 @@ def maybe_chown_oscar(path: Path) -> None:
         os.chown(path, 10001, 10001)
 
 
+def adjudication_rel_path(ts_iso: str, filename: str, storage_layout: str = "v4.4") -> str:
+    """Resolve v4.4.0 YYYY/MM/<filename> or legacy flat <filename> inside the adjudication bucket."""
+    if storage_layout == "legacy":
+        return filename
+    if len(ts_iso) >= 7 and ts_iso[0:4].isdigit() and ts_iso[4] == "-" and ts_iso[5:7].isdigit():
+        return f"{ts_iso[0:4]}/{ts_iso[5:7]}/{filename}"
+    return filename
+
+
+def ensure_sharded_parent(path: Path, bucket_root: Path) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        cur = parent
+        while cur != bucket_root and bucket_root in cur.parents:
+            os.chown(cur, 10001, 10001)
+            cur = cur.parent
+
+
 def link_drills_in_postgres(
     linked_drills: List[Dict[str, object]],
     pg_container: Optional[str],
@@ -1137,6 +1156,12 @@ def main() -> int:
         help="PostgreSQL password file",
     )
     parser.add_argument("--allow-copy-fallback", action="store_true", help="Fallback to regular copy when FICLONE is unsupported (tests only)")
+    parser.add_argument(
+        "--storage-layout",
+        choices=("v4.4", "legacy"),
+        default="v4.4",
+        help="Adjudication bucket layout: v4.4 writes YYYY/MM/<file>; legacy writes flat <file> (default: v4.4)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate paths and plan counts without writing files")
     args = parser.parse_args()
 
@@ -1311,6 +1336,7 @@ def main() -> int:
 
         # Target sizes smoothly distributed from 2.2 MiB to 9.6 MiB across the 120 N42 files
         n42_tasks: List[Tuple[int, str, str, int, str, int]] = []
+        n42_rel_by_path: Dict[str, str] = {}
         base_dt = datetime(2017, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
         for i in range(1, args.n42_count + 1):
             isotope = ISOTOPE_NAMES[(i - 1) % len(ISOTOPE_NAMES)]
@@ -1318,14 +1344,18 @@ def main() -> int:
             target_bytes = int(size_mib * 1024 * 1024)
             ts_iso = (base_dt + timedelta(days=(i * 29) % 3500)).strftime("%Y-%m-%dT%H:%M:%SZ")
             fname = f"round2_spec_{i:03d}_{isotope.replace('-', '')}.n42"
-            n42_tasks.append((i, str(adj_dir / fname), isotope, target_bytes, ts_iso, 90000 + i))
+            rel_key = adjudication_rel_path(ts_iso, fname, args.storage_layout)
+            target_path = adj_dir / rel_key
+            ensure_sharded_parent(target_path, adj_dir)
+            n42_rel_by_path[str(target_path)] = rel_key
+            n42_tasks.append((i, str(target_path), isotope, target_bytes, ts_iso, 90000 + i))
 
         n42_records = []
         with concurrent.futures.ProcessPoolExecutor(max_workers=min(args.workers, 12)) as pool:
             for out_path_str, size_bytes, isotope in pool.map(generate_n42_file, n42_tasks):
                 p = Path(out_path_str)
                 maybe_chown_oscar(p)
-                n42_records.append({"file": p.name, "bytes": size_bytes, "isotope": isotope})
+                n42_records.append({"file": n42_rel_by_path[out_path_str], "bytes": size_bytes, "isotope": isotope})
 
         # Sanity-validate first and last generated N42 XML files with ElementTree
         for check_idx in (0, len(n42_records) - 1):
@@ -1340,7 +1370,9 @@ def main() -> int:
 
         pdf_files = []
         for i in range(1, pdf_count + 1):
+            ts_iso = (base_dt + timedelta(days=(i * 37) % 3500)).strftime("%Y-%m-%dT%H:%M:%SZ")
             fname = f"round2_sec_report_{i:03d}.pdf"
+            rel_key = adjudication_rel_path(ts_iso, fname, args.storage_layout)
             iso = ISOTOPE_NAMES[(i - 1) % len(ISOTOPE_NAMES)]
             target_sz = 48_000 + (i % 6) * 32_000
             pdf_bytes = build_valid_pdf_bytes(
@@ -1353,19 +1385,23 @@ def main() -> int:
                 ],
                 target_sz,
             )
-            p = adj_dir / fname
+            p = adj_dir / rel_key
+            ensure_sharded_parent(p, adj_dir)
             p.write_bytes(pdf_bytes)
             maybe_chown_oscar(p)
-            pdf_files.append(fname)
+            pdf_files.append(rel_key)
 
         base_jpg = extract_seed_jpeg_bytes(templates_dir)
         jpg_files = []
         for i in range(1, jpg_count + 1):
+            ts_iso = (base_dt + timedelta(days=(i * 37) % 3500)).strftime("%Y-%m-%dT%H:%M:%SZ")
             fname = f"round2_sec_photo_{i:03d}.jpg"
-            p = adj_dir / fname
+            rel_key = adjudication_rel_path(ts_iso, fname, args.storage_layout)
+            p = adj_dir / rel_key
+            ensure_sharded_parent(p, adj_dir)
             p.write_bytes(build_unique_jpeg(base_jpg, f"case-{i:03d}"))
             maybe_chown_oscar(p)
-            jpg_files.append(fname)
+            jpg_files.append(rel_key)
 
         ref_pool = exact_samples + fuzzy_samples
         if not ref_pool:
@@ -1385,12 +1421,14 @@ def main() -> int:
         for i in range(1, uffref_count + 1):
             sample = ref_pool[(i - 1) % len(ref_pool)]
             fname = f"round2_uff_link_{i:03d}_{sample['uffUuid'][:8]}.uffref.json"
-            p = adj_dir / fname
+            rel_key = adjudication_rel_path(sample["scanTimestamp"], fname, args.storage_layout)
+            p = adj_dir / rel_key
+            ensure_sharded_parent(p, adj_dir)
             p.write_text(build_uffref_json(sample), encoding="utf-8")
             maybe_chown_oscar(p)
             uffref_files.append(
                 {
-                    "file": fname,
+                    "file": rel_key,
                     "uffUuid": sample["uffUuid"],
                     "containerNum": sample["containerNum"],
                     "relativePath": sample["relativePath"],

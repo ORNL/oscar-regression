@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {resolve} from "node:path";
+import test from "node:test";
+import {loadConfig} from "../src/config.js";
+import {isOsc40PlusRelease} from "../src/storage-oracles.js";
+import {DIAGNOSTICS_ENDPOINTS} from "../src/subsystem-diagnostics.js";
+import {isV420Release} from "../src/v420-analytics-and-admin.js";
+import {
+  assessCommandStatusBrinAndZeroSpill,
+  assessGelato44StorageProbe,
+  assessHostIpcBindMount,
+  assessN42NginxAndZeroBaseUrlErrors,
+  assessNationalStatisticsRefreshLatency,
+  assessScadaHostHealthUi,
+  assessShardedBucketAndMediaV2DualRead,
+  findBaseUrlConsoleErrors,
+  findNginxClientTempWarnings,
+  inspectExplainJsonForMaterializeOrSpill,
+  isRetainedMediaV1EventKey,
+  isRetainedMediaV2EventKey,
+  isV440Release,
+  isYearMonthShardedKey,
+  parseNginxSizeBytes,
+  stripYearMonthPrefix,
+  V440_COMMANDSTATUS_BRIN_INDEX_NAME,
+  V440_GATEWAY_MIN_CLIENT_BODY_BUFFER_BYTES,
+  V440_HOST_HEALTH_ENDPOINT,
+  V440_HOST_IPC_ROOT,
+  V440_NATIONAL_STATS_MAX_REFRESH_MS,
+  V440_SCADA_METRIC_TESTIDS,
+  validateHostHealthScadaPayload,
+  type HostIpcBindMountProbe,
+} from "../src/v440-gelato-oracles.js";
+
+function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => T): T {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, value] of previous.entries()) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const STREAMING_DIRECT_JOIN_PLAN = [
+  {
+    Plan: {
+      "Node Type": "Limit",
+      Plans: [
+        {
+          "Node Type": "Sort",
+          "Sort Space Type": "Memory",
+          Plans: [
+            {
+              "Node Type": "Nested Loop",
+              "Join Type": "Left",
+              Plans: [
+                {
+                  "Node Type": "Bitmap Heap Scan",
+                  "Relation Name": "commandstatus",
+                  Plans: [
+                    {
+                      "Node Type": "Bitmap Index Scan",
+                      "Index Name": "commandstatus_reporttime_brin_idx",
+                    },
+                  ],
+                },
+                {
+                  "Node Type": "Index Scan",
+                  "Relation Name": "cmd",
+                  "Index Name": "cmd_pkey",
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  },
+];
+
+const HEALTHY_HOST_IPC_PROBE: HostIpcBindMountProbe = {
+  hostIpcMounted: true,
+  mountType: "bind",
+  mountDestination: V440_HOST_IPC_ROOT,
+  mountReadWrite: true,
+  rootExists: true,
+  rootIsDirectory: true,
+  rootIsSymlink: false,
+  controlDirs: {
+    "usb-backup-control": {exists: true, isDirectory: true, isSymlink: false},
+    "sandbox-control": {exists: true, isDirectory: true, isSymlink: false},
+    "host-admin-control": {exists: true, isDirectory: true, isSymlink: false},
+    "update-control": {exists: true, isDirectory: true, isSymlink: false},
+  },
+  hostAdminStatusHttp: 200,
+};
+
+test("STORAGE_EXPECTED_RELEASE=4.4.0 parses cleanly and gates v4.4.0 vs v4.3.x", () => {
+  assert.equal(isV440Release("4.4.0"), true);
+  assert.equal(isV440Release("4.4.0-rc.1"), true);
+  assert.equal(isV440Release("4.4.1"), true);
+  assert.equal(isV440Release("4.5.0"), true);
+  assert.equal(isV440Release("4.3.9"), false);
+  assert.equal(isV440Release("4.0.4"), false);
+  assert.equal(isV440Release("3.12.2"), false);
+  assert.equal(isOsc40PlusRelease("4.4.0"), true);
+  assert.equal(isV420Release("4.4.0"), true);
+  assert.equal(DIAGNOSTICS_ENDPOINTS.hostHealth, V440_HOST_HEALTH_ENDPOINT);
+
+  withEnv(
+    {
+      OSCAR_BASE_URL: "https://portal.example.test",
+      OSCAR_TEST_TARGET_ACK: "portal.example.test",
+      OSCAR_USERNAME: "admin",
+      OSCAR_PASSWORD: "synthetic-test-password",
+      RPM_EMULATOR_URL: "http://emu.example.test:8080",
+      STORAGE_WORKFLOW: "disabled",
+      STORAGE_EXPECTED_RELEASE: "4.4.0",
+    },
+    () => {
+      const cfg = loadConfig(["--profile", "smoke"]);
+      assert.equal(cfg.storageExpectedRelease, "4.4.0");
+    },
+  );
+});
+
+test("#259 PG 19 commandstatus BRIN & zero-spill EXPLAIN oracle passes streaming direct-join and rejects Materialize/CTE/disk spill or growing indexes", () => {
+  const validPlan = inspectExplainJsonForMaterializeOrSpill(STREAMING_DIRECT_JOIN_PLAN);
+  assert.equal(validPlan.valid, true);
+  assert.equal(validPlan.hasMaterializeBarrier, false);
+  assert.equal(validPlan.hasCteScanBarrier, false);
+  assert.equal(validPlan.hasTempDiskSpill, false);
+
+  const ok = assessCommandStatusBrinAndZeroSpill({
+    brinIndexPresent: true,
+    brinIndexDef:
+      "CREATE INDEX commandstatus_reporttime_brin_idx ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range='32')",
+    brinIndexBytes: 32_768,
+    forbiddenGrowingObsOverlayIndexes: [],
+    explainPlan: STREAMING_DIRECT_JOIN_PLAN,
+  });
+  assert.equal(ok.passed, true, ok.summary);
+
+  // Reject missing BRIN
+  assert.equal(
+    assessCommandStatusBrinAndZeroSpill({
+      brinIndexPresent: false,
+      brinIndexDef: "",
+      brinIndexBytes: 0,
+      forbiddenGrowingObsOverlayIndexes: [],
+      explainPlan: STREAMING_DIRECT_JOIN_PLAN,
+    }).passed,
+    false,
+  );
+
+  // Reject forbidden growing index on obs / oscar_obs_overlay
+  const growingIdx = assessCommandStatusBrinAndZeroSpill({
+    brinIndexPresent: true,
+    brinIndexDef:
+      "CREATE INDEX commandstatus_reporttime_brin_idx ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range='32')",
+    brinIndexBytes: 32_768,
+    forbiddenGrowingObsOverlayIndexes: ["oscar_obs_overlay_result_gin_idx"],
+    explainPlan: STREAMING_DIRECT_JOIN_PLAN,
+  });
+  assert.equal(growingIdx.passed, false);
+  assert.match(growingIdx.summary, /oscar_obs_overlay_result_gin_idx/);
+
+  // Reject Materialize / matched_cs CTE barrier
+  const cteMaterializePlan = [
+    {
+      Plan: {
+        "Node Type": "Hash Join",
+        Plans: [
+          {"Node Type": "CTE Scan", "CTE Name": "matched_cs"},
+          {"Node Type": "Materialize", "Subplan Name": "CTE matched_cs"},
+        ],
+      },
+    },
+  ];
+  const badPlan = assessCommandStatusBrinAndZeroSpill({
+    brinIndexPresent: true,
+    brinIndexDef:
+      "CREATE INDEX commandstatus_reporttime_brin_idx ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range='32')",
+    brinIndexBytes: 32_768,
+    forbiddenGrowingObsOverlayIndexes: [],
+    explainPlan: cteMaterializePlan,
+  });
+  assert.equal(badPlan.passed, false);
+  assert.match(badPlan.summary, /Materialize|CTE Scan/);
+
+  // Reject Sort Disk spill or Temp Written Blocks > 0
+  const diskSpillPlan = [
+    {
+      Plan: {
+        "Node Type": "Sort",
+        "Sort Space Type": "Disk",
+        "Temp Written Blocks": 4096,
+      },
+    },
+  ];
+  assert.equal(
+    assessCommandStatusBrinAndZeroSpill({
+      brinIndexPresent: true,
+      brinIndexDef:
+        "CREATE INDEX commandstatus_reporttime_brin_idx ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range='32')",
+      brinIndexBytes: 32_768,
+      forbiddenGrowingObsOverlayIndexes: [],
+      explainPlan: diskSpillPlan,
+    }).passed,
+    false,
+  );
+});
+
+test("#255 Sharded YYYY/MM/ bucket & retained-media/v2 dual-read oracle validates sharded keys, dual-read parity, and zero legacy v2 wrappers", () => {
+  assert.equal(isYearMonthShardedKey("2026/12/node_event_2026.pdf"), true);
+  assert.equal(isYearMonthShardedKey("2026/13/bad-month.pdf"), false);
+  assert.equal(isYearMonthShardedKey("flat-report.pdf"), false);
+  assert.equal(stripYearMonthPrefix("2026/12/node_event_2026.pdf"), "node_event_2026.pdf");
+  assert.equal(stripYearMonthPrefix("flat-report.pdf"), null);
+
+  assert.equal(isRetainedMediaV2EventKey("retained-media/v2/events/2026/12/ZXZ0/bG4/Y20/frame-03.jpg"), true);
+  assert.equal(isRetainedMediaV2EventKey("retained-media/v1/events/ZXZ0/lanes/bG4/cameras/Y20/frame-03.jpg"), false);
+  assert.equal(isRetainedMediaV1EventKey("retained-media/v1/events/ZXZ0/lanes/bG4/cameras/Y20/frame-03.jpg"), true);
+
+  const ok = assessShardedBucketAndMediaV2DualRead({
+    bucketSamples: [
+      {
+        bucket: "reports",
+        shardedKey: "2026/12/oscar_event_20261209.pdf",
+        flatKey: "oscar_event_20261209.pdf",
+        shardedStatus: 200,
+        flatStatus: 200,
+        shardedBytes: 42_100,
+        flatBytes: 42_100,
+      },
+      {
+        bucket: "adjudication",
+        shardedKey: "2026/12/spectrum_1001.n42",
+        flatKey: "spectrum_1001.n42",
+        shardedStatus: 200,
+        flatStatus: 200,
+        shardedBytes: 128_000,
+        flatBytes: 128_000,
+      },
+    ],
+    dailyfileSliceStatus: 200,
+    retainedMediaApiStatus: 200,
+    retainedMediaApiAssetCount: 5,
+    retainedMediaV2Checked: true,
+    retainedMediaV2RootPresent: true,
+    retainedMediaV2SymlinkCount: 0,
+    retainedMediaV2WrapperDirViolations: 0,
+    shardedQueueInvalidShardDirs: 0,
+    requireAtLeastOneBucketSample: true,
+  });
+  assert.equal(ok.passed, true, ok.summary);
+
+  // Reject broken dual-read fallback (404 on flat alias)
+  const brokenDualRead = assessShardedBucketAndMediaV2DualRead({
+    bucketSamples: [
+      {
+        bucket: "reports",
+        shardedKey: "2026/12/oscar_event_20261209.pdf",
+        flatKey: "oscar_event_20261209.pdf",
+        shardedStatus: 200,
+        flatStatus: 404,
+      },
+    ],
+  });
+  assert.equal(brokenDualRead.passed, false);
+  assert.match(brokenDualRead.summary, /HTTP 404/);
+
+  // Reject legacy lanes/cameras wrappers or symlinks under retained-media/v2
+  assert.equal(
+    assessShardedBucketAndMediaV2DualRead({
+      bucketSamples: [],
+      retainedMediaV2Checked: true,
+      retainedMediaV2WrapperDirViolations: 2,
+    }).passed,
+    false,
+  );
+  assert.equal(
+    assessShardedBucketAndMediaV2DualRead({
+      bucketSamples: [],
+      retainedMediaV2Checked: true,
+      shardedQueueInvalidShardDirs: 1,
+    }).passed,
+    false,
+  );
+});
+
+test("#256 Bind-mounted /run/oscar-host-ipc oracle verifies non-symlink bind directories and rejects symlinks or missing subdirs", () => {
+  const ok = assessHostIpcBindMount(HEALTHY_HOST_IPC_PROBE, {requireBindMount: true});
+  assert.equal(ok.passed, true, ok.summary);
+
+  // Reject symlinked control subdir
+  const symlinked = assessHostIpcBindMount(
+    {
+      ...HEALTHY_HOST_IPC_PROBE,
+      controlDirs: {
+        ...HEALTHY_HOST_IPC_PROBE.controlDirs,
+        "host-admin-control": {exists: true, isDirectory: false, isSymlink: true},
+      },
+    },
+    {requireBindMount: true},
+  );
+  assert.equal(symlinked.passed, false);
+  assert.match(symlinked.summary, /must never be a symlink/);
+
+  // Reject read-only mount or missing bind mount when required
+  assert.equal(
+    assessHostIpcBindMount({...HEALTHY_HOST_IPC_PROBE, mountReadWrite: false}, {requireBindMount: true}).passed,
+    false,
+  );
+  assert.equal(
+    assessHostIpcBindMount(
+      {
+        ...HEALTHY_HOST_IPC_PROBE,
+        hostIpcMounted: false,
+        mountType: "",
+        mountDestination: "",
+      },
+      {requireBindMount: true},
+    ).passed,
+    false,
+  );
+
+  // Allow non-mounted legacy container when requireBindMount is false (and zero symlinks)
+  assert.equal(
+    assessHostIpcBindMount(
+      {
+        hostIpcMounted: false,
+        mountType: "",
+        mountDestination: "",
+        mountReadWrite: false,
+        rootExists: false,
+        rootIsDirectory: false,
+        rootIsSymlink: false,
+        controlDirs: {},
+        hostAdminStatusHttp: 200,
+      },
+      {requireBindMount: false},
+    ).passed,
+    true,
+  );
+});
+
+test("#260/#257 Extended SCADA /health telemetry oracle validates Linux additive fields, rejects Linux VHDX clutter, and supports Windows WSL telemetry", () => {
+  const linuxPayload = {
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "linux",
+    inodeUsedPct: 14.2,
+    inodeUsedCount: 1_200_000,
+    inodeTotalCount: 8_450_000,
+    maxFlatDirEntries: 2_048,
+    backupLastVerifiedAt: "2026-12-09T06:00:00Z",
+    backupVerifyPassed: true,
+    backupVerifyMessage: "Verified 120 archives",
+    containerRuntime: "docker-ce",
+    hostWatchdogActive: true,
+  };
+  const payloadRes = validateHostHealthScadaPayload(linuxPayload);
+  assert.equal(payloadRes.valid, true, payloadRes.violations.join("; "));
+  assert.ok(payloadRes.presentScadaFields.includes("inodeUsedPct"));
+  assert.ok(payloadRes.presentScadaFields.includes("containerRuntime"));
+  assert.ok(payloadRes.presentScadaFields.includes("hostWatchdogActive"));
+
+  const linuxUiOk = assessScadaHostHealthUi({
+    httpStatus: 200,
+    apiPayload: linuxPayload,
+    renderedMetricTestIds: [
+      V440_SCADA_METRIC_TESTIDS.inodes,
+      V440_SCADA_METRIC_TESTIDS.flatDir,
+      V440_SCADA_METRIC_TESTIDS.backupVerify,
+      V440_SCADA_METRIC_TESTIDS.watchdog,
+      V440_SCADA_METRIC_TESTIDS.runtime,
+    ],
+    visibleHealthPageText: "Host Hardware Health Inode Usage 14.2% Host Watchdog Active Container Runtime Linux Docker CE",
+    consoleErrors: [],
+    pageErrors: [],
+    expectLinuxNoWindowsVhdxClutter: true,
+  });
+  assert.equal(linuxUiOk.passed, true, linuxUiOk.summary);
+
+  // Reject Windows VHDX clutter rendered on Linux /health
+  const linuxVhdxClutter = assessScadaHostHealthUi({
+    httpStatus: 200,
+    apiPayload: linuxPayload,
+    renderedMetricTestIds: [
+      V440_SCADA_METRIC_TESTIDS.inodes,
+      V440_SCADA_METRIC_TESTIDS.flatDir,
+      V440_SCADA_METRIC_TESTIDS.watchdog,
+      V440_SCADA_METRIC_TESTIDS.runtime,
+      V440_SCADA_METRIC_TESTIDS.wslVhdx,
+    ],
+    visibleHealthPageText: "WSL 2 Virtual Disk 32.0 GiB",
+    consoleErrors: [],
+    pageErrors: [],
+    expectLinuxNoWindowsVhdxClutter: true,
+  });
+  assert.equal(linuxVhdxClutter.passed, false);
+  assert.match(linuxVhdxClutter.summary, /host-health-metric-wsl-vhdx/);
+
+  // Reject Linux API leaking wslVhdxBytes
+  assert.equal(
+    validateHostHealthScadaPayload({...linuxPayload, wslVhdxBytes: 1024 * 1024 * 1024}).valid,
+    false,
+  );
+
+  // Accept Windows host with WSL 2 VHDX / vmmemWsl / Docker backend RSS telemetry
+  const windowsPayload = {
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "windows",
+    containerRuntime: "wsl-native",
+    wslVhdxBytes: 40_000_000_000,
+    wslVhdxSparse: true,
+    vmmemWslBytes: 4_000_000_000,
+    dockerBackendRssBytes: 256_000_000,
+  };
+  assert.equal(validateHostHealthScadaPayload(windowsPayload).valid, true);
+
+  // Reject console errors on /health
+  assert.equal(
+    assessScadaHostHealthUi({
+      httpStatus: 200,
+      apiPayload: linuxPayload,
+      renderedMetricTestIds: [
+        V440_SCADA_METRIC_TESTIDS.inodes,
+        V440_SCADA_METRIC_TESTIDS.flatDir,
+        V440_SCADA_METRIC_TESTIDS.watchdog,
+        V440_SCADA_METRIC_TESTIDS.runtime,
+      ],
+      visibleHealthPageText: "Host Hardware Health",
+      consoleErrors: ["TypeError: Cannot read properties of undefined (reading 'baseUrl')"],
+      pageErrors: [],
+      expectLinuxNoWindowsVhdxClutter: true,
+    }).passed,
+    false,
+  );
+});
+
+test("#261 Retired-lane N42, nginx client_body_buffer_size, and zero 503 baseUrl console error oracle", () => {
+  assert.equal(parseNginxSizeBytes("512k"), V440_GATEWAY_MIN_CLIENT_BODY_BUFFER_BYTES);
+  assert.equal(parseNginxSizeBytes("1m"), 1024 * 1024);
+  assert.equal(parseNginxSizeBytes("262144"), 262_144);
+  assert.equal(parseNginxSizeBytes("bad"), null);
+
+  assert.equal(
+    findBaseUrlConsoleErrors([
+      "ordinary warning",
+      "TypeError: Cannot read properties of undefined (reading 'baseUrl')",
+    ]).length,
+    1,
+  );
+  assert.equal(
+    findNginxClientTempWarnings([
+      "2026/12/09 10:00:00 [warn] 12#12: *99 a client request body is buffered to a temporary file /tmp/client_temp/0000000001",
+    ]).length,
+    1,
+  );
+
+  const ok = assessN42NginxAndZeroBaseUrlErrors({
+    gatewayClientBodyBufferSizeBytes: 512 * 1024,
+    nginxLogLines: ["2026/12/09 10:00:00 [notice] 1#1: start worker processes"],
+    consoleErrors: [],
+    pageErrors: [],
+    n42UploadChecked: true,
+    n42UploadSucceeded: true,
+    n42PersistedOnReload: true,
+    retiredLaneN42Checked: true,
+    retiredLaneN42Rendered: true,
+    retiredLaneN42Http5xxCount: 0,
+  });
+  assert.equal(ok.passed, true, ok.summary);
+
+  // Reject /tmp/client_temp buffering warning
+  assert.equal(
+    assessN42NginxAndZeroBaseUrlErrors({
+      gatewayClientBodyBufferSizeBytes: 512 * 1024,
+      nginxLogLines: ["[warn] a client request body is buffered to a temporary file /tmp/client_temp/0000000007"],
+      consoleErrors: [],
+    }).passed,
+    false,
+  );
+
+  // Reject baseUrl undefined error
+  assert.equal(
+    assessN42NginxAndZeroBaseUrlErrors({
+      consoleErrors: ["Unhandled rejection: Cannot read properties of undefined (reading 'baseUrl')"],
+    }).passed,
+    false,
+  );
+
+  // Reject under-sized nginx buffer (< 512k)
+  assert.equal(
+    assessN42NginxAndZeroBaseUrlErrors({
+      gatewayClientBodyBufferSizeBytes: 16 * 1024,
+      consoleErrors: [],
+    }).passed,
+    false,
+  );
+});
+
+test("#248 National Statistics refresh latency oracle enforces strict < 15 s SLO", () => {
+  assert.equal(V440_NATIONAL_STATS_MAX_REFRESH_MS, 15_000);
+  const fast = assessNationalStatisticsRefreshLatency({
+    commandSubmittedOk: true,
+    completed: true,
+    renderedExactObservation: true,
+    durationMs: 2_850,
+    consoleErrors: [],
+  });
+  assert.equal(fast.passed, true, fast.summary);
+
+  const boundaryPass = assessNationalStatisticsRefreshLatency({
+    commandSubmittedOk: true,
+    completed: true,
+    renderedExactObservation: true,
+    durationMs: 14_999,
+  });
+  assert.equal(boundaryPass.passed, true);
+
+  const boundaryFail = assessNationalStatisticsRefreshLatency({
+    commandSubmittedOk: true,
+    completed: true,
+    renderedExactObservation: true,
+    durationMs: 15_000,
+  });
+  assert.equal(boundaryFail.passed, false);
+  assert.match(boundaryFail.summary, /< 15000 ms/);
+
+  const slowFail = assessNationalStatisticsRefreshLatency({
+    commandSubmittedOk: true,
+    completed: true,
+    renderedExactObservation: true,
+    durationMs: 22_400,
+  });
+  assert.equal(slowFail.passed, false);
+});
+
+test("Combined gelato-44-health storage probe parser/assessor and static probe/scenario/seeder contracts", () => {
+  const combined = assessGelato44StorageProbe(
+    {
+      commandStatusBrinIndexPresent: true,
+      commandStatusBrinIndexDef:
+        "CREATE INDEX commandstatus_reporttime_brin_idx ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range='32')",
+      commandStatusBrinIndexBytes: 32_768,
+      forbiddenGrowingObsOverlayIndexes: [],
+      commandStatusExplainPlan: STREAMING_DIRECT_JOIN_PLAN,
+      hostIpcMounted: true,
+      hostIpcMountType: "bind",
+      hostIpcMountDestination: V440_HOST_IPC_ROOT,
+      hostIpcMountReadWrite: true,
+      hostIpcRootExists: true,
+      hostIpcRootIsDirectory: true,
+      hostIpcRootIsSymlink: false,
+      hostIpcControlDirs: HEALTHY_HOST_IPC_PROBE.controlDirs,
+      retainedMediaV2RootPresent: true,
+      retainedMediaV2SymlinkCount: 0,
+      retainedMediaV2WrapperDirViolations: 0,
+      shardedQueueInvalidShardDirs: 0,
+      gatewayClientBodyBufferSizeBytes: 512 * 1024,
+      gatewayClientTempWarningCount: 0,
+    },
+    {requireHostIpcBindMount: true, hostAdminStatusHttp: 200},
+  );
+  assert.equal(combined.passed, true, combined.summary);
+
+  // Static read-only contract on scripts/oscar-storage-regression-probe.sh gelato-44-health
+  const probeScript = readFileSync(resolve("scripts/oscar-storage-regression-probe.sh"), "utf8");
+  const start = probeScript.indexOf("  gelato-44-health)");
+  const end = probeScript.indexOf("  backup-preflight)", start);
+  assert.ok(start > 0 && end > start, "missing gelato-44-health probe action");
+  const block = probeScript.slice(start, end);
+  assert.ok(block.includes(V440_COMMANDSTATUS_BRIN_INDEX_NAME));
+  assert.ok(block.includes("EXPLAIN (FORMAT JSON)"));
+  assert.ok(block.includes("/run/oscar-host-ipc"));
+  assert.ok(block.includes("retained-media/v2"));
+  assert.ok(block.includes("client_body_buffer_size"));
+  assert.doesNotMatch(block, /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE)\b/);
+
+  // Static scenario wiring verification (all version-gated via isV440Release)
+  for (const [relPath, requiredToken] of [
+    ["src/scenarios/storage.ts", "gelato-44-health"],
+    ["src/scenarios/diagnostics.ts", "runGelato44DiagnosticsChecks"],
+    ["src/scenarios/gelato-diagnostics.ts", "assessScadaHostHealthUi"],
+    ["src/scenarios/gelato-diagnostics.ts", "assessHostIpcBindMount"],
+    ["src/scenarios/events-and-reporting.ts", "assessShardedBucketAndMediaV2DualRead"],
+    ["src/scenarios/navigation-and-health.ts", "assessNationalStatisticsRefreshLatency"],
+    ["src/scenarios/rpm-and-adjudication.ts", "assessN42NginxAndZeroBaseUrlErrors"],
+  ] as const) {
+    const src = readFileSync(resolve(relPath), "utf8");
+    if (relPath !== "src/scenarios/gelato-diagnostics.ts") {
+      assert.ok(src.includes("isV440Release"), `${relPath} must version-gate v4.4.0 checks with isV440Release`);
+    }
+    assert.ok(src.includes(requiredToken), `${relPath} missing expected v4.4.0 oracle ${requiredToken}`);
+  }
+
+  // Static Invariant #13 ten-year-seeder verification
+  const storageLayoutJava = readFileSync(
+    resolve("tools/ten-year-seeder/src/org/ornl/oscar/seeder/StorageLayout.java"),
+    "utf8",
+  );
+  assert.ok(storageLayoutJava.includes("retained-media/v2/events/"));
+  assert.ok(storageLayoutJava.includes("retained-media/v1/catalog-queue/items/"));
+  assert.ok(storageLayoutJava.includes("retained-media/v1/pressure-queue/items/"));
+
+  const pgLoaderJava = readFileSync(
+    resolve("tools/ten-year-seeder/src/org/ornl/oscar/seeder/PostgresLoaderAndChurn.java"),
+    "utf8",
+  );
+  assert.ok(pgLoaderJava.includes("CREATE INDEX IF NOT EXISTS commandstatus_reporttime_brin_idx"));
+  assert.ok(pgLoaderJava.includes("ON oscar.commandstatus USING brin (reporttime) WITH (pages_per_range = 32)"));
+
+  const eventGenJava = readFileSync(
+    resolve("tools/ten-year-seeder/src/org/ornl/oscar/seeder/EventAndBucketsGenerator.java"),
+    "utf8",
+  );
+  assert.doesNotMatch(eventGenJava, /Files\.createLink\s*\(/, "ten-year-seeder must never emit POSIX hardlinks");
+});
+
+test("snapshot metadata-stats aggregates both retained-media/v1/events and retained-media/v2/events cleanly", () => {
+  const probe = readFileSync(resolve("scripts/oscar-storage-regression-probe.sh"), "utf8");
+  const snapStart = probe.indexOf("  snapshot)");
+  const marker = "metadata_stats=$(compose exec -T oscar sh -eu -c '\n";
+  const scriptStart = probe.indexOf(marker, snapStart);
+  assert.ok(scriptStart >= 0, "missing metadata-stats embedded shell");
+  const contentStart = scriptStart + marker.length;
+  const contentEnd = probe.indexOf("\n    ' metadata-stats)", contentStart);
+  assert.ok(contentEnd >= 0, "missing metadata-stats embedded shell terminator");
+  const embedded = probe.slice(contentStart, contentEnd);
+
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "oscar-v440-snap-meta-"));
+  try {
+    const v1 = resolve(tempRoot, "retained-media/v1");
+    const v2 = resolve(tempRoot, "retained-media/v2");
+    mkdirSync(resolve(v1, "events/ev-legacy/lanes/lane-1/cameras/cam-1"), {recursive: true});
+    mkdirSync(resolve(v2, "events/2026/05/ev-v2/lane-1/cam-1"), {recursive: true});
+    writeFileSync(resolve(v1, "events/ev-legacy/lanes/lane-1/cameras/cam-1/manifest.json"), "{}");
+    writeFileSync(resolve(v1, "events/ev-legacy/lanes/lane-1/cameras/cam-1/frame-01.jpg"), "a");
+    writeFileSync(resolve(v2, "events/2026/05/ev-v2/lane-1/cam-1/manifest.json"), "{}");
+    writeFileSync(resolve(v2, "events/2026/05/ev-v2/lane-1/cam-1/frame-02.jpg"), "b");
+    writeFileSync(resolve(v2, "events/2026/05/ev-v2/lane-1/cam-1/frame-05.jpg"), "c");
+    writeFileSync(resolve(v2, "events/2026/05/ev-v2/lane-1/cam-1/.deleted.json"), "{}");
+
+    const rewritten = embedded.replace(
+      "root=/var/lib/oscar/files/videos/retained-media/v1",
+      `root=${JSON.stringify(v1)}`,
+    );
+    const actual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(actual, "2|3|0|0|0|0|0|1|0");
+
+    // Also verify v2-only deployments (no v1/events directory yet) succeed cleanly under set -eu
+    rmSync(resolve(v1, "events"), {recursive: true, force: true});
+    const v2OnlyActual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(v2OnlyActual, "1|2|0|0|0|0|0|1|0");
+  } finally {
+    rmSync(tempRoot, {recursive: true, force: true});
+  }
+});

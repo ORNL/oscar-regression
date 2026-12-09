@@ -584,10 +584,19 @@ media_metadata_health_json() {
       # optimization without materializing a multi-hundred-MB temp file on 10-year trees.
       find_status=$inventory_file.status
       inventory=$( (
-        if find "$root" -xdev -mindepth 1 -printf "%y\t%P\0"; then
-          echo 0 >"$find_status"
+        v2_events_root="${root%/*}/v2/events"
+        if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+          if find "$root" -xdev -mindepth 1 -printf "%y\t%P\0" && find "$v2_events_root" -xdev -mindepth 1 -printf "%y\tevents/%P\0"; then
+            echo 0 >"$find_status"
+          else
+            echo "$?" >"$find_status"
+          fi
         else
-          echo "$?" >"$find_status"
+          if find "$root" -xdev -mindepth 1 -printf "%y\t%P\0"; then
+            echo 0 >"$find_status"
+          else
+            echo "$?" >"$find_status"
+          fi
         fi
       ) | perl -0 -e "
         use strict;
@@ -622,10 +631,19 @@ media_metadata_health_json() {
       [ "$find_rc" = "0" ] || exit "$find_rc"
     else
       newline=$(printf "\nx"); newline=${newline%x}; tab=$(printf "\t")
-      find "$root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
-        -print -quit >"$inventory_file"
+      v2_events_root="${root%/*}/v2/events"
+      if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+        find "$root" "$v2_events_root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
+          -print -quit >"$inventory_file"
+      else
+        find "$root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
+          -print -quit >"$inventory_file"
+      fi
       [ ! -s "$inventory_file" ] || exit 21
       find "$root" -xdev -mindepth 1 -printf "%y\t%P\n" >"$inventory_file"
+      if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+        find "$v2_events_root" -xdev -mindepth 1 -printf "%y\tevents/%P\n" >>"$inventory_file"
+      fi
       inventory=$(awk -F "\t" "
         BEGIN { total=0; regular=0; directories=0; manifests=0; jpegs=0;
                 legacy_processed=0; legacy_deleted=0; partials=0; unsafe=0 }
@@ -1445,7 +1463,7 @@ append_live_backup_member() {
   local inventory=$1 kind=$2 member=$3 expected_sha=${4:-} expected_bytes=${5:-}
   local live result_sha result_bytes
   [[ $kind =~ ^(M|J|C|P|D)$ ]] || fail 'Retained backup expectation has an invalid member kind.'
-  [[ $member =~ ^files/videos/retained-media/v1/[A-Za-z0-9._/-]+$ &&
+  [[ $member =~ ^files/videos/retained-media/v[12]/[A-Za-z0-9._/-]+$ &&
      $member != *'/../'* && $member != */.. && $member != *'//' ]] ||
     fail 'Retained backup expectation has an unsafe member path.'
   live=$(compose exec -T oscar sh -eu -c '
@@ -1573,7 +1591,7 @@ verify_retained_backup_members() {
   fi
   while IFS='|' read -r kind member expected_sha expected_bytes extra; do
     [[ -z ${extra:-} && $kind =~ ^(M|J|C|P|D)$ &&
-       $member =~ ^files/videos/retained-media/v1/[A-Za-z0-9._/-]+$ &&
+       $member =~ ^files/videos/retained-media/v[12]/[A-Za-z0-9._/-]+$ &&
        $expected_sha =~ ^[0-9a-f]{64}$ && $expected_bytes =~ ^[1-9][0-9]*$ ]] ||
       fail 'Retained backup expectation inventory is malformed.'
   done <"$inventory"
@@ -2203,15 +2221,26 @@ case $action in
     (($# == 3)) || fail 'Alarm-media ledger requires event, lane, and camera tokens.'
     valid_media_token "$event_token" && valid_media_token "$lane_token" && valid_media_token "$camera_token" ||
       fail 'Alarm-media ledger token is invalid.'
-    ledger_key="retained-media/v1/events/$event_token/lanes/$lane_token/cameras/$camera_token/.job.json"
     ledger_json=$(compose exec -T oscar sh -eu -c '
-      ledger=/var/lib/oscar/files/videos/$1
+      ev=$1; ln=$2; cm=$3
+      ledger=/var/lib/oscar/files/videos/retained-media/v1/events/$ev/lanes/$ln/cameras/$cm/.job.json
       if test ! -f "$ledger" || test -L "$ledger"; then
-        printf "MISSING\\n"
-        exit 0
+        v2_match=""
+        for cand in /var/lib/oscar/files/videos/retained-media/v2/events/[0-9][0-9][0-9][0-9]/[0-9][0-9]/"$ev"/"$ln"/"$cm"/.job.json; do
+          if test -f "$cand" && test ! -L "$cand"; then
+            v2_match=$cand
+            break
+          fi
+        done
+        if test -n "$v2_match"; then
+          ledger=$v2_match
+        else
+          printf "MISSING\\n"
+          exit 0
+        fi
       fi
       cat -- "$ledger"
-    ' alarm-media-ledger "$ledger_key")
+    ' alarm-media-ledger "$event_token" "$lane_token" "$camera_token")
     if [[ $ledger_json == MISSING ]]; then
       printf '{"exists":false}\n'
     else
@@ -2910,11 +2939,19 @@ COMMANDS
       count() { path=$1; shift; find "$path" "$@" 2>/dev/null | wc -l | tr -d "[:space:]"; }
       bytes() { path=$1; shift; find "$path" "$@" -printf "%s\n" 2>/dev/null | awk "{sum+=\$1} END {print sum+0}"; }
       manifests=0; jpegs=0; legacy_deleted=0
-      if [ -d "$root/events" ]; then
+      v2_events="${root%/*}/v2/events"
+      if { [ -d "$root/events" ] && [ ! -L "$root/events" ]; } || { [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; }; then
         if command -v perl >/dev/null 2>&1; then
-          # Single NUL-delimited GNU find pass across retained-media/v1/events (100% file inspection,
+          # Single NUL-delimited GNU find pass across retained-media/v1/events and v2/events (100% file inspection,
           # zero leaf lstat calls via getdents64 d_type) replacing 3 redundant full directory walks.
-          ev_stats=$(find "$root/events" -xdev -type f -printf "%f\0" 2>/dev/null | perl -0 -e "
+          ev_stats=$({
+            if [ -d "$root/events" ] && [ ! -L "$root/events" ]; then
+              find "$root/events" -xdev -type f -printf "%f\0" 2>/dev/null || true
+            fi
+            if [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; then
+              find "$v2_events" -xdev -type f -printf "%f\0" 2>/dev/null || true
+            fi
+          } | perl -0 -e "
             use strict; use warnings;
             my (\$m, \$j, \$d) = (0, 0, 0);
             while (<STDIN>) {
@@ -2929,9 +2966,20 @@ COMMANDS
 $ev_stats
 EOF
         else
-          manifests=$(count "$root/events" -type f -name manifest.json)
-          jpegs=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
-          legacy_deleted=$(count "$root/events" -type f -name .deleted.json)
+          m1=0; j1=0; d1=0; m2=0; j2=0; d2=0
+          if [ -d "$root/events" ] && [ ! -L "$root/events" ]; then
+            m1=$(count "$root/events" -type f -name manifest.json)
+            j1=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
+            d1=$(count "$root/events" -type f -name .deleted.json)
+          fi
+          if [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; then
+            m2=$(count "$v2_events" -type f -name manifest.json)
+            j2=$(count "$v2_events" -type f -name "frame-0[1-5].jpg")
+            d2=$(count "$v2_events" -type f -name .deleted.json)
+          fi
+          manifests=$((m1 + m2))
+          jpegs=$((j1 + j2))
+          legacy_deleted=$((d1 + d2))
         fi
       fi
       processed=$(count "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
@@ -3295,11 +3343,27 @@ EOF
             if ($is_file && $name =~ $part_re) { $partial++; }
             if ($tree eq "pubs") {
               if ($ndepth == 1) {
-                if (!$is_file) { $pub_nonfiles++; }
-                else {
+                if ($is_file) {
                   $manifests++ if $name =~ /\.manifest\.v1\.json\z/;
                   $publications++ if $name =~ /\.csv\z/;
                   $pub_bad_names++ if $name !~ $pub_re;
+                } elsif ($is_dir && $name =~ /^[0-9]{4}\z/) {
+                  # v4.4.0 date-sharded YYYY/ directory
+                } else {
+                  $pub_nonfiles++;
+                }
+              } elsif ($ndepth == 2) {
+                if ($is_dir && $nrel =~ m{^[0-9]{4}/(0[1-9]|1[0-2])\z}) {
+                  # v4.4.0 date-sharded YYYY/MM/ directory
+                } else {
+                  $pub_nested++;
+                }
+              } elsif ($ndepth == 3) {
+                if ($is_file && $nrel =~ m{^([0-9]{4})/(0[1-9]|1[0-2])/([A-Za-z0-9._-]+-[0-9a-f]{12}_([0-9]{4})-([0-9]{2})-[0-9]{2}\.csv(?:\.manifest\.v1\.json)?)\z} && $1 eq $4 && $2 eq $5) {
+                  $manifests++ if $name =~ /\.manifest\.v1\.json\z/;
+                  $publications++ if $name =~ /\.csv\z/;
+                } else {
+                  $pub_nested++;
                 }
               } else {
                 $pub_nested++;
@@ -3360,13 +3424,14 @@ OSCAR_PERL_JSTAT
     total=$(find "$pubs" "$journal" -mindepth 1 -print | wc -l | tr -d "[:space:]")
     [ "$total" -le 500000 ] || exit 21
     partial=$(find "$pubs" "$journal" -type f \( -name "*.partial" -o -name "*.partial.*" -o -name "*.partial-*" -o -name "*.tmp" -o -name "*.tmp.*" -o -name "*.tmp-*" \) -print | wc -l | tr -d "[:space:]")
-    manifests=$(find "$pubs" -mindepth 1 -maxdepth 1 -type f -name "*.manifest.v1.json" -print | wc -l | tr -d "[:space:]")
-    publications=$(find "$pubs" -mindepth 1 -maxdepth 1 -type f -name "*.csv" -print | wc -l | tr -d "[:space:]")
+    manifests=$(find "$pubs" -mindepth 1 -maxdepth 3 -type f -name "*.manifest.v1.json" -print | wc -l | tr -d "[:space:]")
+    publications=$(find "$pubs" -mindepth 1 -maxdepth 3 -type f -name "*.csv" -print | wc -l | tr -d "[:space:]")
     open=$(find "$journal" -type f -name "*.open" -print | wc -l | tr -d "[:space:]")
     segments=$(find "$journal" -type f -name "*.seg" -print | wc -l | tr -d "[:space:]")
     links=$(find "$pubs" "$journal" -type l -print | wc -l | tr -d "[:space:]")
-    publication_nonfiles=$(find "$pubs" -mindepth 1 -maxdepth 1 ! -type f -print | wc -l | tr -d "[:space:]")
-    publication_nested=$(find "$pubs" -mindepth 2 -print | wc -l | tr -d "[:space:]")
+    publication_nonfiles=$(find "$pubs" -mindepth 1 -maxdepth 1 ! -type f ! \( -type d -name "[0-9][0-9][0-9][0-9]" \) -print | wc -l | tr -d "[:space:]")
+    publication_nested=$(find "$pubs" -mindepth 2 -printf "%y\t%P\n" |
+      grep -Evc "^(d\t[0-9]{4}/(0[1-9]|1[0-2])|f\t[0-9]{4}/(0[1-9]|1[0-2])/[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}-[0-9]{2}-[0-9]{2}[.]csv([.]manifest[.]v1[.]json)?)$" || true)
     publication_bad_names=$(find "$pubs" -mindepth 1 -maxdepth 1 -type f -printf "%f\n" |
       grep -Evc "^[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}-[0-9]{2}-[0-9]{2}[.]csv([.]manifest[.]v1[.]json)?$" || true)
     unsafe=$((publication_nonfiles+publication_nested+publication_bad_names))
@@ -3435,34 +3500,45 @@ OSCAR_PERL_JSTAT
     validated=0; failures=0
     if command -v python3 >/dev/null 2>&1; then
       fast_result=$(compose exec -T oscar sh -eu -c '
-        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 1 -type f -name "*.csv" -print0 \
+        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 3 -type f -name "*.csv" -print0 \
           | xargs -0 -r -P 8 sha256sum
         printf "__OSCAR_LINES_SECTION__\n"
-        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 1 -type f -name "*.csv" -print0 \
+        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 3 -type f -name "*.csv" -print0 \
           | xargs -0 -r -P 8 wc -l
         printf "__OSCAR_MANIFEST_SECTION__\n"
         perl -e '\''
           use strict; use warnings;
-          opendir(my $dh, "/var/lib/oscar/files/dailyfiles") or die $!;
-          while (my $entry = readdir($dh)) {
-            next unless $entry =~ /\.manifest\.v1\.json\z/;
-            my $m = "/var/lib/oscar/files/dailyfiles/$entry";
-            next if -l $m || !-f $m;
-            my $msize = -s $m;
-            $msize = 0 unless defined $msize;
-            my $raw = "";
-            if ($msize > 0 && $msize <= 1048576 && open(my $mfh, "<:raw", $m)) {
-              local $/; $raw = <$mfh>; close $mfh; $raw =~ s/[\r\n\t]+/ /g;
+          my @dirs = ("/var/lib/oscar/files/dailyfiles");
+          my %seen;
+          while (my $d = pop @dirs) {
+            next if $seen{$d}++;
+            opendir(my $dh, $d) or next;
+            my @ents = readdir($dh);
+            closedir($dh);
+            for my $entry (@ents) {
+              next if $entry eq "." || $entry eq "..";
+              my $p = "$d/$entry";
+              next if -l $p;
+              if (-d $p && ($entry =~ /^[0-9]{4}\z/ || $entry =~ /^(0[1-9]|1[0-2])\z/)) {
+                push @dirs, $p;
+                next;
+              }
+              next unless $entry =~ /\.manifest\.v1\.json\z/ && -f $p;
+              my $msize = -s $p;
+              $msize = 0 unless defined $msize;
+              my $raw = "";
+              if ($msize > 0 && $msize <= 1048576 && open(my $mfh, "<:raw", $p)) {
+                local $/; $raw = <$mfh>; close $mfh; $raw =~ s/[\r\n\t]+/ /g;
+              }
+              my $csv = substr($p, 0, length($p) - 17);
+              my $cbytes = "";
+              if (!-l $csv && -f $csv) {
+                $cbytes = -s $csv;
+                $cbytes = 0 unless defined $cbytes;
+              }
+              print "$p\t$msize\t$cbytes\t$raw\n";
             }
-            my $csv = substr($m, 0, length($m) - 17);
-            my $cbytes = "";
-            if (!-l $csv && -f $csv) {
-              $cbytes = -s $csv;
-              $cbytes = 0 unless defined $cbytes;
-            }
-            print "$m\t$msize\t$cbytes\t$raw\n";
           }
-          closedir($dh);
         '\''
       ' journal-manifest-fast | python3 -c '
 import sys, json, re
@@ -3471,7 +3547,7 @@ from zoneinfo import ZoneInfo
 
 zone_name = sys.argv[1]
 tz = ZoneInfo(zone_name)
-path_re = re.compile(r"^/var/lib/oscar/files/dailyfiles/([A-Za-z0-9._-]+-[0-9a-f]{12}_(\d{4}-\d{2}-\d{2})\.csv)\.manifest\.v1\.json$")
+path_re = re.compile(r"^/var/lib/oscar/files/dailyfiles/(?:([0-9]{4})/(0[1-9]|1[0-2])/)?([A-Za-z0-9._-]+-[0-9a-f]{12}_(\d{4}-\d{2}-\d{2})\.csv)\.manifest\.v1\.json$")
 iso_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 sha_re = re.compile(r"^[0-9a-f]{64}$")
 req_keys = {
@@ -3553,7 +3629,10 @@ for line in sys.stdin:
     if not mo:
         failures += 1
         continue
-    csv_name, day_str = mo.group(1), mo.group(2)
+    shard_y, shard_m, csv_name, day_str = mo.group(1), mo.group(2), mo.group(3), mo.group(4)
+    if shard_y is not None and (shard_y != day_str[:4] or shard_m != day_str[5:7]):
+        failures += 1
+        continue
     csv_path = mpath[:-17]
     actual_sha = csv_shas.get(csv_path, "")
     actual_records = csv_lines.get(csv_path)
@@ -3596,7 +3675,7 @@ print(f"{validated}|{failures}")
         fail 'Fast daily-file manifest validator returned malformed counts.'
     else
     manifest_listing=$(compose exec -T oscar find /var/lib/oscar/files/dailyfiles \
-      -mindepth 1 -maxdepth 1 -type f -name '*.manifest.v1.json' -print | LC_ALL=C sort)
+      -mindepth 1 -maxdepth 3 -type f -name '*.manifest.v1.json' -print | LC_ALL=C sort)
     declare -A precomputed_manifest_size=()
     declare -A precomputed_manifest_b64=()
     declare -A precomputed_csv_sha=()
@@ -3611,7 +3690,7 @@ print(f"{validated}|{failures}")
         precomputed_csv_bytes[$m_path]=$c_bytes
         precomputed_csv_records[$m_path]=$c_records
       done < <(compose exec -T oscar sh -eu -c '
-        for manifest in /var/lib/oscar/files/dailyfiles/*.manifest.v1.json; do
+        find /var/lib/oscar/files/dailyfiles -mindepth 1 -maxdepth 3 -type f -name "*.manifest.v1.json" -print | while IFS= read -r manifest; do
           [ -f "$manifest" ] && [ ! -L "$manifest" ] || continue
           csv=${manifest%.manifest.v1.json}
           m_size=$(stat -c %s -- "$manifest" 2>/dev/null || printf 0)
@@ -3639,7 +3718,7 @@ print(f"{validated}|{failures}")
     manifest_sql_count=0
     for manifest in "${manifest_paths[@]}"; do
       [[ -n $manifest ]] || continue
-      if [[ ! $manifest =~ ^/var/lib/oscar/files/dailyfiles/[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.manifest\.v1\.json$ ]]; then
+      if [[ ! $manifest =~ ^/var/lib/oscar/files/dailyfiles/([0-9]{4}/(0[1-9]|1[0-2])/)?[A-Za-z0-9._-]+-[0-9a-f]{12}_[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.manifest\.v1\.json$ ]]; then
         failures=$((failures+1)); continue
       fi
       csv=${manifest%.manifest.v1.json}
@@ -4601,7 +4680,7 @@ EOF
       fail 'Created hot observation hold is not exact or active.'
     hot_list=$(sudo bash oscar.sh archive hold list)
     hot_listed=false
-    grep -Eq "^[[:space:]]*$hot_hold[[:space:]|]+$store_key[[:space:]|]+$id_scope[[:space:]|]+OBSERVATION[[:space:]|]+$hot_id[[:space:]|]+HOT_EXACT([[:space:]|]+|$)" <<<"$hot_list" && hot_listed=true
+    grep -Eq "^[[:space:]]*${hot_hold}[[:space:]|]+${store_key}[[:space:]|]+${id_scope}[[:space:]|]+OBSERVATION[[:space:]|]+${hot_id}[[:space:]|]+HOT_EXACT([[:space:]|]+|$)" <<<"$hot_list" && hot_listed=true
     [[ $hot_listed == true ]] || fail 'Created HOT_EXACT hold is absent from the operator list.'
     keep_hot_hold=true
     trap - EXIT
@@ -4662,7 +4741,7 @@ EOF
     [[ $(scalar "SELECT count(*) FROM oscar_retention_hold WHERE id='$hold' AND subject_type='ARCHIVE_GENERATION' AND resolution_mode='GENERATION_EXACT' AND released_at IS NULL;") == 1 ]] || fail 'Created exact-generation hold is not listed.'
     generation_hold_listed=false
     hold_list=$(sudo bash oscar.sh archive hold list)
-    grep -Eq "^[[:space:]]*$hold[[:space:]|]+$store_key[[:space:]|]+$id_scope[[:space:]|]+ARCHIVE_GENERATION[[:space:]|]+$generation[[:space:]|]+GENERATION_EXACT([[:space:]|]+|$)" <<<"$hold_list" &&
+    grep -Eq "^[[:space:]]*${hold}[[:space:]|]+${store_key}[[:space:]|]+${id_scope}[[:space:]|]+ARCHIVE_GENERATION[[:space:]|]+${generation}[[:space:]|]+GENERATION_EXACT([[:space:]|]+|$)" <<<"$hold_list" &&
       generation_hold_listed=true
     generation_held_dry=$(sudo bash oscar.sh archive dry-run --store-key "$store_key" --id-scope "$id_scope" \
       --before "$cutoff" --requested-by oscar-regression)
@@ -4685,7 +4764,7 @@ EOF
       fail 'Created observation hold is not listed.'
     observation_hold_listed=false
     hold_list=$(sudo bash oscar.sh archive hold list)
-    grep -Eq "^[[:space:]]*$observation_hold[[:space:]|]+$store_key[[:space:]|]+$id_scope[[:space:]|]+OBSERVATION[[:space:]|]+$cold_id[[:space:]|]+COLD_RANGE_CONSERVATIVE([[:space:]|]+|$)" <<<"$hold_list" &&
+    grep -Eq "^[[:space:]]*${observation_hold}[[:space:]|]+${store_key}[[:space:]|]+${id_scope}[[:space:]|]+OBSERVATION[[:space:]|]+${cold_id}[[:space:]|]+COLD_RANGE_CONSERVATIVE([[:space:]|]+|$)" <<<"$hold_list" &&
       observation_hold_listed=true
     observation_held_dry=$(sudo bash oscar.sh archive dry-run --store-key "$store_key" --id-scope "$id_scope" \
       --before "$cutoff" --requested-by oscar-regression)
@@ -4797,6 +4876,24 @@ EOF
       frame_shas=("$frame_1_sha" "$frame_2_sha" "$frame_3_sha" "$frame_4_sha" "$frame_5_sha")
       frame_bytes=("$frame_1_bytes" "$frame_2_bytes" "$frame_3_bytes" "$frame_4_bytes" "$frame_5_bytes")
       base="files/videos/retained-media/v1/events/$event_token/lanes/$lane_token/cameras/$camera_token"
+      v2_base=$(docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --workdir / --user 10001:10001 --entrypoint sh \
+        --volume oscar_oscar_state:/state:ro "$app_image" -eu -c '
+        ev=$1; ln=$2; cm=$3
+        if [ -f "/state/files/videos/retained-media/v1/events/$ev/lanes/$ln/cameras/$cm/manifest.json" ]; then
+          exit 0
+        fi
+        for cand in /state/files/videos/retained-media/v2/events/[0-9][0-9][0-9][0-9]/[0-9][0-9]/"$ev"/"$ln"/"$cm"/manifest.json; do
+          if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+            rel=${cand#/state/}
+            printf "%s\n" "${rel%/manifest.json}"
+            exit 0
+          fi
+        done
+      ' retained-base-resolve "$event_token" "$lane_token" "$camera_token")
+      if [[ -n $v2_base ]]; then
+        base=$v2_base
+      fi
       append_quiesced_backup_member "$expected_inventory" M "$base/manifest.json" "$app_image"
       for frame_index in 0 1 2 3 4; do
         frame_name=$(printf 'frame-%02d.jpg' "$((frame_index+1))")
@@ -5411,8 +5508,8 @@ SQL
     grep -Eq '^([.]/)?files/videos/retained-media/v1/[.]metadata-reclamation-checkpoint[.]json$' "$state_listing" && checkpoint_included=true
     processed_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/retention-processed-index/[0-9]{19}-(0[0-9]|1[01])[.]idx$' "$state_listing" || true)
     deletion_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/deletion-index/[0-9a-f]{2}/[0-9a-f]{4}[.]idx$' "$state_listing" || true)
-    retained_manifests=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/events/.+/manifest[.]json$' "$state_listing" || true)
-    retained_jpegs=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/events/.+/frame-0[1-5][.]jpg$' "$state_listing" || true)
+    retained_manifests=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/manifest[.]json$' "$state_listing" || true)
+    retained_jpegs=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/frame-0[1-5][.]jpg$' "$state_listing" || true)
     exact_retained_members=$(verify_retained_backup_members \
       "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work" \
       "$state_listing" "$state_types" "$combined_extract_dir")
@@ -5851,6 +5948,174 @@ SQL
     printf '{%s,"postgresAnonymousVolumeCount":%s,"postgresDataVolumeDestination":"%s","postgresTmpfsMaskAbsent":%s,"postgresShmBytes":%s,"gatewayKeepaliveCount":%s,"gatewayMqttLocationPresent":%s,"gatewayMqttProxyBufferingOff":%s,"gatewayMqttWebsocketHeaders":%s}\n' \
       "$db_inner" "$pg_anon_vols" "$pg_data_dest" "$pg_tmpfs_mask_absent" "${pg_shm_bytes:-0}" \
       "$gw_keepalive" "$gw_mqtt_present" "$gw_mqtt_buffering_off" "$gw_mqtt_ws_headers"
+    ;;
+
+  gelato-44-health)
+    # Read-only OSCAR v4.4.0 (Gelato) probe covering #259 (PG 19 commandstatus BRIN + zero-spill EXPLAIN),
+    # #256 (bind-mounted /run/oscar-host-ipc), #255 (retained-media/v2 + sharded queue layout), and
+    # #261 (gateway client_body_buffer_size >= 512k + zero /tmp/client_temp buffering warnings).
+    pg_cid=$(compose ps -q postgres | head -n 1 | tr -d '[:space:]')
+    oscar_cid=$(compose ps -q oscar | head -n 1 | tr -d '[:space:]')
+    gw_cid=$(compose ps -q gateway | head -n 1 | tr -d '[:space:]')
+    [[ -n $pg_cid && -n $oscar_cid && -n $gw_cid ]] || fail 'Unable to locate running postgres, oscar, or gateway container.'
+
+    # #259: PG 19 commandstatus_reporttime_brin_idx + zero growing obs/overlay indexes + EXPLAIN (FORMAT JSON)
+    brin_json=$(psql_admin --quiet --tuples-only --no-align -f - <<'SQL'
+WITH brin AS (
+  SELECT indexdef,
+         pg_relation_size(format('%I.%I', schemaname, indexname)::regclass) AS bytes
+  FROM pg_indexes
+  WHERE schemaname = 'oscar'
+    AND tablename = 'commandstatus'
+    AND indexname = 'commandstatus_reporttime_brin_idx'
+  LIMIT 1
+),
+forbidden_idx AS (
+  SELECT indexname
+  FROM pg_indexes
+  WHERE schemaname = 'oscar'
+    AND (
+      (tablename = 'obs' AND indexname NOT IN (
+        'obs_pkey','obs_unique_constraint_v2','obs_result_time_idx',
+        'obs_datastream_result_time_id_idx',
+        'obs_phenomenon_time_id_nulls_first_idx',
+        'obs_phenomenon_time_desc_id_nulls_first_idx',
+        'obs_datastream_phenomenon_time_id_nulls_first_idx',
+        'obs_datastream_phenomenon_time_desc_id_nulls_first_idx',
+        'obs_foi_idx','obs_unadjudicated_alarm_idx',
+        'obs_result_path_ops_idx','obs_result_occupancy_count_idx',
+        'obs_result_max_gamma_idx','obs_result_max_neutron_idx',
+        'obs_non_alarm_ptime_desc_idx'
+      ))
+      OR (tablename = 'oscar_obs_overlay' AND (
+        indexdef ~* 'using[[:space:]]+gin'
+        OR indexname NOT IN (
+          'oscar_obs_overlay_pkey',
+          'oscar_obs_overlay_legacy_schema_idx',
+          'oscar_obs_overlay_stream_result_idx',
+          'oscar_obs_overlay_generation_idx',
+          'oscar_obs_overlay_query_idx'
+        )
+      ))
+    )
+  ORDER BY indexname
+)
+SELECT json_build_object(
+  'commandStatusBrinIndexPresent', EXISTS(SELECT 1 FROM brin),
+  'commandStatusBrinIndexDef', coalesce((SELECT indexdef FROM brin), ''),
+  'commandStatusBrinIndexBytes', coalesce((SELECT bytes FROM brin), 0)::bigint,
+  'forbiddenGrowingObsOverlayIndexes', coalesce((SELECT json_agg(indexname) FROM forbidden_idx), '[]'::json)
+);
+SQL
+    )
+    brin_json=${brin_json%$'\r'}
+    brin_inner=${brin_json#\{}
+    brin_inner=${brin_inner%\}}
+
+    explain_json=$(psql_admin --quiet --tuples-only --no-align -f - <<'SQL'
+EXPLAIN (FORMAT JSON)
+SELECT cs.*, c.commandstreamid AS _oscar_cmd_stream_id
+FROM oscar.commandstatus cs
+LEFT JOIN oscar.cmd c ON c.id = cs.commandid
+WHERE cs.reporttime >= (now() AT TIME ZONE 'UTC') - interval '30 days'
+  AND cs.result IS NOT NULL
+  AND (cs.result::text COLLATE "C") ILIKE '%EGHU%'
+ORDER BY cs.reporttime DESC, cs.id DESC
+LIMIT 50;
+SQL
+    )
+    explain_compact=$(printf '%s' "$explain_json" | tr -d '\r\n')
+    [[ -n $explain_compact ]] || explain_compact='[]'
+
+    # #256: Inspect bind-mounted /run/oscar-host-ipc on oscar container
+    ipc_mounted=false
+    ipc_mount_type=''
+    ipc_mount_dest=''
+    ipc_mount_rw=false
+    while IFS='|' read -r mtype mdest mrw; do
+      if [[ $mdest == /run/oscar-host-ipc ]]; then
+        ipc_mounted=true
+        ipc_mount_type=$mtype
+        ipc_mount_dest=$mdest
+        [[ $mrw == true ]] && ipc_mount_rw=true
+        break
+      fi
+    done < <(docker inspect --format '{{range .Mounts}}{{.Type}}|{{.Destination}}|{{.RW}}{{println}}{{end}}' "$oscar_cid")
+    safe_json_text "$ipc_mount_type"
+    safe_json_text "$ipc_mount_dest"
+
+    ipc_exec_json=$(docker exec "$oscar_cid" sh -eu -c '
+      stat_dir() {
+        p=$1
+        ex=false; isd=false; isl=false
+        if [ -L "$p" ]; then isl=true; fi
+        if [ -e "$p" ] || [ -L "$p" ]; then ex=true; fi
+        if [ -d "$p" ] && [ ! -L "$p" ]; then isd=true; fi
+        printf "{\"exists\":%s,\"isDirectory\":%s,\"isSymlink\":%s}" "$ex" "$isd" "$isl"
+      }
+      r_ex=false; r_isd=false; r_isl=false
+      [ -L /run/oscar-host-ipc ] && r_isl=true
+      if [ -e /run/oscar-host-ipc ] || [ -L /run/oscar-host-ipc ]; then r_ex=true; fi
+      if [ -d /run/oscar-host-ipc ] && [ ! -L /run/oscar-host-ipc ]; then r_isd=true; fi
+      printf "\"hostIpcRootExists\":%s,\"hostIpcRootIsDirectory\":%s,\"hostIpcRootIsSymlink\":%s,\"hostIpcControlDirs\":{\"usb-backup-control\":%s,\"sandbox-control\":%s,\"host-admin-control\":%s,\"update-control\":%s}" \
+        "$r_ex" "$r_isd" "$r_isl" \
+        "$(stat_dir /run/oscar-host-ipc/usb-backup-control)" \
+        "$(stat_dir /run/oscar-host-ipc/sandbox-control)" \
+        "$(stat_dir /run/oscar-host-ipc/host-admin-control)" \
+        "$(stat_dir /run/oscar-host-ipc/update-control)"
+    ')
+
+    # #255: Check retained-media/v2 non-symlink & zero lanes/cameras wrapper dir violations + 00..ff queue sharding
+    media_v2_stats=$(docker exec "$oscar_cid" sh -eu -c '
+      v2_root=/var/lib/oscar/files/videos/retained-media/v2
+      v2_present=false
+      v2_symlinks=0
+      v2_wrapper_violations=0
+      if [ -L "$v2_root" ]; then
+        v2_symlinks=1
+      elif [ -d "$v2_root" ]; then
+        v2_present=true
+        v2_symlinks=$(find "$v2_root" -xdev -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+        if [ -d "$v2_root/events" ] && [ ! -L "$v2_root/events" ]; then
+          v2_wrapper_violations=$(find "$v2_root/events" -xdev -mindepth 3 -maxdepth 6 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+        fi
+      fi
+      bad_queue_shards=0
+      for qroot in /var/lib/oscar/files/videos/retained-media/v1/catalog-queue/items /var/lib/oscar/files/videos/retained-media/v1/pressure-queue/items; do
+        if [ -L "$qroot" ]; then
+          bad_queue_shards=$((bad_queue_shards + 1))
+        elif [ -d "$qroot" ]; then
+          q_links=$(find "$qroot" -xdev -mindepth 1 -maxdepth 2 -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+          q_bad=$(find "$qroot" -xdev -mindepth 1 -maxdepth 1 -type d ! -name "[0-9a-f][0-9a-f]" 2>/dev/null | wc -l | tr -d "[:space:]")
+          bad_queue_shards=$((bad_queue_shards + q_links + q_bad))
+        fi
+      done
+      printf "%s|%s|%s|%s\n" "$v2_present" "${v2_symlinks:-0}" "${v2_wrapper_violations:-0}" "${bad_queue_shards:-0}"
+    ')
+    IFS='|' read -r v2_present v2_symlinks v2_wrapper_violations bad_queue_shards <<<"$media_v2_stats"
+
+    # #261: Gateway client_body_buffer_size >= 512k & zero /tmp/client_temp buffering warnings
+    gw_conf=$(docker exec "$gw_cid" cat /etc/nginx/conf.d/default.conf)
+    gw_buf_raw=$(printf '%s\n' "$gw_conf" | awk '$1 == "client_body_buffer_size" { gsub(/;/, "", $2); print $2; exit }' | tr -d '[:space:]')
+    gw_buf_bytes=0
+    if [[ $gw_buf_raw =~ ^([0-9]+)([kKmMgG]?)$ ]]; then
+      gw_buf_num=${BASH_REMATCH[1]}
+      gw_buf_unit=${BASH_REMATCH[2],,}
+      case $gw_buf_unit in
+        k) gw_buf_bytes=$((gw_buf_num * 1024)) ;;
+        m) gw_buf_bytes=$((gw_buf_num * 1024 * 1024)) ;;
+        g) gw_buf_bytes=$((gw_buf_num * 1024 * 1024 * 1024)) ;;
+        *) gw_buf_bytes=$gw_buf_num ;;
+      esac
+    fi
+    gw_temp_warns=$(docker logs --tail 500 "$gw_cid" 2>&1 | grep -Eic 'a client request body is buffered to a temporary file|/tmp/client_temp' || true)
+    gw_temp_warns=${gw_temp_warns:-0}
+
+    printf '{%s,"commandStatusExplainPlan":%s,"hostIpcMounted":%s,"hostIpcMountType":"%s","hostIpcMountDestination":"%s","hostIpcMountReadWrite":%s,%s,"retainedMediaV2RootPresent":%s,"retainedMediaV2SymlinkCount":%s,"retainedMediaV2WrapperDirViolations":%s,"shardedQueueInvalidShardDirs":%s,"gatewayClientBodyBufferSizeBytes":%s,"gatewayClientTempWarningCount":%s}\n' \
+      "$brin_inner" "$explain_compact" \
+      "$ipc_mounted" "$ipc_mount_type" "$ipc_mount_dest" "$ipc_mount_rw" "$ipc_exec_json" \
+      "$v2_present" "${v2_symlinks:-0}" "${v2_wrapper_violations:-0}" "${bad_queue_shards:-0}" \
+      "${gw_buf_bytes:-0}" "${gw_temp_warns:-0}"
     ;;
 
   backup-preflight)

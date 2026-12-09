@@ -236,6 +236,12 @@ import {
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
 import {selectMultiCameraLaneCandidate} from "../hardening-oracles.js";
+import {
+  assessShardedBucketAndMediaV2DualRead,
+  isV440Release,
+  isYearMonthShardedKey,
+  stripYearMonthPrefix,
+} from "../v440-gelato-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -1693,12 +1699,13 @@ export async function generateReport(this: ScenarioRunnerHost, page: Page, repor
 
 
 export async function reporting(this: ScenarioRunnerHost, cases: ReportCase[]): Promise<void> {
+  let verifiedV440ShardedReportDualRead = false;
   for (const reportCase of cases) {
     const page = await this.browser.oscarPage();
     try {
       const {reportType, eventType} = reportCase;
       const label = eventType ? `${reportType}/${eventType}` : reportType;
-      await this.check({
+      const generatedReport = await this.check({
         scenario: reportType === "ADJUDICATION" ? "adjudication-report" : "reporting",
         category: "reports",
         action: `generate ${label} report`,
@@ -1708,10 +1715,61 @@ export async function reporting(this: ScenarioRunnerHost, cases: ReportCase[]): 
         const result = await this.generateReport(page, reportCase);
         return {
           passed: true,
+          value: result,
           observed: `valid ${result.pages}-page PDF with expected report semantics from ${result.src}`,
           evidence: result.saved,
         };
       });
+
+      // ORNL/oscar#255 (v4.4.0+): verify newly generated report lands under YYYY/MM/ and supports flat dual-read
+      if (
+        !verifiedV440ShardedReportDualRead &&
+        generatedReport &&
+        isV440Release(this.config.storageExpectedRelease)
+      ) {
+        verifiedV440ShardedReportDualRead = true;
+        await this.check({
+          scenario: reportType === "ADJUDICATION" ? "adjudication-report" : "reporting",
+          category: "gelato-44",
+          action: "verify v4.4.0 sharded YYYY/MM/ report bucket key and legacy flat dual-read fallback",
+          target: generatedReport.src,
+          expected: "newly generated report URL uses /sensorhub/buckets/reports/YYYY/MM/<file> and returns identical HTTP 200 bytes via both sharded and flat bucket paths",
+        }, async () => {
+          const parsedUrl = new URL(generatedReport.src, this.config.oscarBaseUrl);
+          const prefix = "/sensorhub/buckets/reports/";
+          const idx = parsedUrl.pathname.indexOf(prefix);
+          const shardedKey = idx >= 0 ? decodeURIComponent(parsedUrl.pathname.slice(idx + prefix.length)) : "";
+          const flatKey = stripYearMonthPrefix(shardedKey) ?? "";
+          let shardedStatus = 0;
+          let shardedBytes = 0;
+          let flatStatus = 0;
+          let flatBytes = 0;
+          if (isYearMonthShardedKey(shardedKey) && flatKey) {
+            const sRes = await page.context().request.get(parsedUrl.toString());
+            shardedStatus = sRes.status();
+            shardedBytes = sRes.ok() ? (await sRes.body()).length : 0;
+            await sRes.dispose();
+            const flatUrl = this.viewerUrl(`${prefix}${encodeURIComponent(flatKey)}`);
+            const fRes = await page.context().request.get(flatUrl);
+            flatStatus = fRes.status();
+            flatBytes = fRes.ok() ? (await fRes.body()).length : 0;
+            await fRes.dispose();
+          }
+          const assessment = assessShardedBucketAndMediaV2DualRead({
+            bucketSamples: [{
+              bucket: "reports",
+              shardedKey,
+              flatKey,
+              shardedStatus,
+              flatStatus,
+              shardedBytes,
+              flatBytes,
+            }],
+            requireAtLeastOneBucketSample: true,
+          });
+          return {passed: assessment.passed, observed: assessment.summary};
+        });
+      }
 
       if (reportType === "ADJUDICATION" || (reportType === "EVENT" && eventType === "ALARMS")) {
         await this.check({

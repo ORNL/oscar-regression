@@ -93,17 +93,34 @@ public final class EventAndBucketsGenerator {
             Path oscarStateRoot,
             Path tsvDir,
             int threads) throws Exception {
+        generateAll(timeline, meta, seedDir, archiveRoot, oscarStateRoot, tsvDir, threads, StorageLayout.SHARDED_V44, 0);
+    }
+
+    public static void generateAll(
+            TenYearTimeline timeline,
+            CatalogMetadata meta,
+            Path seedDir,
+            Path archiveRoot,
+            Path oscarStateRoot,
+            Path tsvDir,
+            int threads,
+            StorageLayout layout,
+            int seedMediaQueueCount) throws Exception {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         Files.createDirectories(tsvDir);
         Files.createDirectories(archiveRoot.resolve("datasets/observations"));
         Path filesRoot = oscarStateRoot.resolve("files");
-        Path mediaEventsRoot = filesRoot.resolve("videos/retained-media/v1/events");
-        Path mediaIndexRoot = filesRoot.resolve("videos/retained-media/v1/retention-processed-index");
+        Path videosBucket = filesRoot.resolve("videos");
+        Path mediaEventsRoot = effectiveLayout.isShardedV44()
+                ? videosBucket.resolve("retained-media/v2/events")
+                : videosBucket.resolve("retained-media/v1/events");
+        Path mediaIndexRoot = videosBucket.resolve("retained-media/v1/retention-processed-index");
         Path ocrCropsRoot = filesRoot.resolve("ocr/crops");
         Path adjBucket = filesRoot.resolve("adjudication");
         Path reportsBucket = filesRoot.resolve("reports");
         Path spreadsheetsBucket = filesRoot.resolve("spreadsheets");
         Path sitemapBucket = filesRoot.resolve("sitemap");
-        for (Path p : List.of(mediaEventsRoot, mediaIndexRoot, ocrCropsRoot, adjBucket, reportsBucket, spreadsheetsBucket, sitemapBucket)) {
+        for (Path p : List.of(videosBucket, mediaEventsRoot, mediaIndexRoot, ocrCropsRoot, adjBucket, reportsBucket, spreadsheetsBucket, sitemapBucket)) {
             Files.createDirectories(p);
         }
 
@@ -160,7 +177,7 @@ public final class EventAndBucketsGenerator {
                 try {
                     processEventTask(
                             taskIdx, task, timeline, meta,
-                            archiveRoot, mediaEventsRoot, ocrCropsRoot, adjBucket,
+                            archiveRoot, videosBucket, effectiveLayout, ocrCropsRoot, adjBucket,
                             mediaSamples, ocrCropPool, n42Pool,
                             partsTsvDir, cmdIdGen, cmdStatusIdGen,
                             totalEventRows, totalAlarms, totalAdjudications, totalMediaSets, totalUffScheduled,
@@ -185,12 +202,16 @@ public final class EventAndBucketsGenerator {
         pool.shutdown();
 
         // Write secondary buckets & lifecycle tables:
-        //  1) ~12,000 historical reports in reports/ bucket (explicitly stresses unpruned reports bucket!)
-        generateHistoricalReports(reportsBucket, reportPdfPool, reportJsonPool, 12_000, threads);
+        //  1) ~12,000 historical reports in reports/ bucket (sharded YYYY/MM/ in v4.4.0 layout!)
+        generateHistoricalReports(reportsBucket, reportPdfPool, reportJsonPool, 12_000, threads, effectiveLayout);
         //  2) 5-minute retention-processed-index/ files in videos/retained-media/v1/
         generateRetentionIndexFiles(mediaIndexRoot, 720);
+        //  2b) Optional sharded catalog-queue/items/00..ff and pressure-queue/items/00..ff
+        if (seedMediaQueueCount > 0) {
+            seedShardedMediaQueues(videosBucket, effectiveLayout, seedMediaQueueCount);
+        }
         //  3) 3,652 daily oscar_backup_epoch rows + 120 monthly oscar_deletion_plan / ledger rows
-        writeBackupAndDeletionTsvs(tsvDir, totalEventRows.get());
+        writeBackupAndDeletionTsvs(tsvDir, totalEventRows.get(), effectiveLayout);
         //  4) Merge per-task TSVs + write overlays, holds, mutable obs, latest, uff_schedule.tsv, ground-truth.json
         mergeEventTsvs(partsTsvDir, tsvDir, tasks.size(), holdLines, overlayLines, mutableObsLines, latestByStream);
 
@@ -294,7 +315,8 @@ public final class EventAndBucketsGenerator {
             TenYearTimeline timeline,
             CatalogMetadata meta,
             Path archiveRoot,
-            Path mediaEventsRoot,
+            Path videosBucket,
+            StorageLayout layout,
             Path ocrCropsRoot,
             Path adjBucket,
             List<MediaSample> mediaSamples,
@@ -730,22 +752,27 @@ public final class EventAndBucketsGenerator {
                                 // Link .uffref.json when a UFF scan exists
                                 if (uffUuid != null) {
                                     String refName = "uff-link-" + uffUuid + ".uffref.json";
-                                    writeUffRef(adjBucket.resolve(refName), uffUuid, uffVersion, uffRelPath, scannerId,
+                                    Path refPath = layout.bucketObjectPath(adjBucket, curDate, refName);
+                                    if (refPath.getParent() != null) Files.createDirectories(refPath.getParent());
+                                    writeUffRef(refPath, uffUuid, uffVersion, uffRelPath, scannerId,
                                             occStart, containerNum == null ? "" : containerNum);
-                                    filePaths.add("adjudication/" + refName);
+                                    filePaths.add(layout.bucketRelativeKey("adjudication", curDate, refName));
                                 }
 
                                 // Attach N42 + WebID for escalation drills and sampled secondary inspections (~1.5% of alarms)
                                 if ((isDrill || ("COMPLETED".equals(secStatus) && rng.nextDouble() < 0.025)) && !n42Pool.isEmpty()) {
                                     String n42Name = "spectrum_" + occId + ".n42";
-                                    reflinkOrCopy(n42Pool.get((int) (Math.abs(occId) % n42Pool.size())), adjBucket.resolve(n42Name));
-                                    filePaths.add("adjudication/" + n42Name);
+                                    Path n42Path = layout.bucketObjectPath(adjBucket, curDate, n42Name);
+                                    if (n42Path.getParent() != null) Files.createDirectories(n42Path.getParent());
+                                    reflinkOrCopy(n42Pool.get((int) (Math.abs(occId) % n42Pool.size())), n42Path);
+                                    String n42RelKey = layout.bucketRelativeKey("adjudication", curDate, n42Name);
+                                    filePaths.add(n42RelKey);
                                     if (n42Ds != null) {
                                         long n42ObsId = nextId++;
                                         String n42Json = String.format(Locale.ROOT,
-                                                "{\"samplingTime\":\"%s\",\"fileName\":\"adjudication/%s\",\"occupancyObsId\":\"%s\"," +
+                                                "{\"samplingTime\":\"%s\",\"fileName\":\"%s\",\"occupancyObsId\":\"%s\"," +
                                                 "\"foregroundReportCount\":0,\"foregroundReports\":[],\"backgroundReportCount\":0,\"backgroundReports\":[],\"alarmReportCount\":0,\"alarmReports\":[]}",
-                                                occEnd.plusSeconds(120), n42Name, occObsIdStr);
+                                                occEnd.plusSeconds(120), n42RelKey, occObsIdStr);
                                         mutableObsLines.add(n42ObsId + "\t" + n42Ds + "\t" + (foiId == null ? "\\N" : foiId)
                                                 + "\t" + formatPgTs(occEnd.plusSeconds(120)) + "\t" + formatPgTs(occEnd.plusSeconds(120))
                                                 + "\t" + CatalogMetadata.pgCopyEscape(n42Json) + "\t\\N");
@@ -804,7 +831,7 @@ public final class EventAndBucketsGenerator {
                                 MediaSample sample = mediaSamples.get((int) (Math.abs(occId) % mediaSamples.size()));
                                 boolean keepAll5 = isWithin30d || isDrill;
                                 boolean keepMp4Source = isFinalDay;
-                                writeRetainedMediaSet(mediaEventsRoot, occObsIdStr, CatalogMetadata.laneUid(lane),
+                                writeRetainedMediaSet(videosBucket, layout, occObsIdStr, CatalogMetadata.laneUid(lane),
                                         cam0Uid, occStart, clipKey, sample, keepAll5, keepMp4Source,
                                         isDrill && drill.activeHold());
                                 totalMediaSets.incrementAndGet();
@@ -1165,7 +1192,8 @@ public final class EventAndBucketsGenerator {
         }
     }
 
-    private static void writeBackupAndDeletionTsvs(Path tsvDir, long totalRows) throws IOException {
+    private static void writeBackupAndDeletionTsvs(Path tsvDir, long totalRows, StorageLayout layout) throws IOException {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         // 3,652 daily verified oscar_backup_epoch rows matching all CHECK constraints
         try (BufferedWriter w = Files.newBufferedWriter(tsvDir.resolve("backup_epochs.tsv"))) {
             for (int d = 0; d < TenYearTimeline.TOTAL_DAYS; d++) {
@@ -1191,7 +1219,9 @@ public final class EventAndBucketsGenerator {
                 String confHash = CatalogMetadata.sha256Hex("delconf:" + m);
                 wp.write(planId + "\tobs\t4\tSTORAGE_PRESSURE_MEDIA\tmonth-" + m + "\tCOMPLETED\t1200\t125000000\t0\t"
                         + confHash + "\tsystem-retention\tsystem-retention\t" + ts + "\t" + ts.plus(24, ChronoUnit.HOURS) + "\t" + ts.plusSeconds(10) + "\n");
-                wl.write((ledId++) + "\t" + planId + "\tobs\t4\tSECONDARY_FRAMES\tmonth-" + m + "\tretained-media/v1/events/\tDELETED\tPruned 4 secondary frames after 30d grace\t" + ts.plusSeconds(30) + "\n");
+                wl.write((ledId++) + "\t" + planId + "\tobs\t4\tSECONDARY_FRAMES\tmonth-" + m + "\t"
+                        + effectiveLayout.retainedMediaEventsRootPrefix()
+                        + "\tDELETED\tPruned 4 secondary frames after 30d grace\t" + ts.plusSeconds(30) + "\n");
             }
         }
     }
@@ -1282,8 +1312,9 @@ public final class EventAndBucketsGenerator {
         Files.writeString(out, CatalogMetadata.PRETTY_GSON.toJson(m), StandardCharsets.UTF_8);
     }
 
-    private static void writeRetainedMediaSet(
-            Path mediaEventsRoot,
+    static Path writeRetainedMediaSet(
+            Path videosBucketRoot,
+            StorageLayout layout,
             String eventIdBase32,
             String laneUid,
             String camUid,
@@ -1293,11 +1324,12 @@ public final class EventAndBucketsGenerator {
             boolean keepAll5,
             boolean keepMp4Source,
             boolean holdActive) throws IOException {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         String evEnc = Base64.getUrlEncoder().withoutPadding().encodeToString(eventIdBase32.getBytes(StandardCharsets.UTF_8));
         String lnEnc = Base64.getUrlEncoder().withoutPadding().encodeToString(laneUid.getBytes(StandardCharsets.UTF_8));
         String cmEnc = Base64.getUrlEncoder().withoutPadding().encodeToString(camUid.getBytes(StandardCharsets.UTF_8));
-        String prefix = "retained-media/v1/events/" + evEnc + "/lanes/" + lnEnc + "/cameras/" + cmEnc + "/";
-        Path dir = mediaEventsRoot.resolve(evEnc).resolve("lanes").resolve(lnEnc).resolve("cameras").resolve(cmEnc);
+        String prefix = effectiveLayout.retainedMediaRelativePrefix(createdAt, evEnc, lnEnc, cmEnc);
+        Path dir = effectiveLayout.retainedMediaSetDir(videosBucketRoot, createdAt, evEnc, lnEnc, cmEnc);
         Files.createDirectories(dir);
 
         String[] pos = {"FIRST", "QUARTER", "MIDDLE", "THREE_QUARTERS", "LAST"};
@@ -1351,6 +1383,7 @@ public final class EventAndBucketsGenerator {
         mf.put("source", src);
         mf.put("assets", assets);
         Files.writeString(dir.resolve("manifest.json"), CatalogMetadata.GSON.toJson(mf), StandardCharsets.UTF_8);
+        return dir;
     }
 
     private static List<MediaSample> loadAndStageMediaSamples(Path seedDir, Path reflinkPool) throws IOException {
@@ -1472,10 +1505,11 @@ public final class EventAndBucketsGenerator {
                 CatalogMetadata.PRETTY_GSON.toJson(root), StandardCharsets.UTF_8);
     }
 
-    private static void generateHistoricalReports(
-            Path reportsBucket, List<Path> pdfPool, List<Path> jsonPool, int count, int threads) throws Exception {
+    static void generateHistoricalReports(
+            Path reportsBucket, List<Path> pdfPool, List<Path> jsonPool, int count, int threads, StorageLayout layout) throws Exception {
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
         if (pdfPool.isEmpty() && jsonPool.isEmpty()) return;
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(threads, 12));
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(Math.max(1, threads), 12));
         List<Future<?>> fs = new ArrayList<>();
         int chunk = Math.max(1, count / 12);
         for (int start = 0; start < count; start += chunk) {
@@ -1489,7 +1523,9 @@ public final class EventAndBucketsGenerator {
                         Path src = isPdf ? pdfPool.get(i % pdfPool.size()) : jsonPool.get(i % jsonPool.size());
                         String ext = isPdf ? ".pdf" : ".json";
                         String name = String.format(Locale.ROOT, "site_shift_report_%s_%05d%s", d, i, ext);
-                        reflinkOrCopy(src, reportsBucket.resolve(name));
+                        Path target = effectiveLayout.bucketObjectPath(reportsBucket, d, name);
+                        if (target.getParent() != null) Files.createDirectories(target.getParent());
+                        reflinkOrCopy(src, target);
                     }
                 } catch (IOException ex) {
                     throw new RuntimeException(ex);
@@ -1498,7 +1534,63 @@ public final class EventAndBucketsGenerator {
         }
         for (Future<?> f : fs) f.get();
         pool.shutdown();
-        System.out.printf(Locale.ROOT, "[Reports] Generated %,d historical report files in reports/ bucket%n", count);
+        System.out.printf(Locale.ROOT, "[Reports] Generated %,d historical report files in reports/ bucket (layout=%s)%n",
+                count, effectiveLayout.cliName());
+    }
+
+    /**
+     * Seeds optional sharded {@code catalog-queue/items/00..ff/} and {@code pressure-queue/items/00..ff/}
+     * items (or legacy top-level items in {@link StorageLayout#LEGACY_V1}) matching {@code MediaSetStore}'s
+     * exact queue item key format ({@code %02x/%019d.json}) for queue-drain and sharding verification.
+     */
+    static void seedShardedMediaQueues(Path videosBucketRoot, StorageLayout layout, int itemCount) throws IOException {
+        if (itemCount <= 0) return;
+        StorageLayout effectiveLayout = layout != null ? layout : StorageLayout.SHARDED_V44;
+        Instant now = TenYearTimeline.END_INSTANT;
+        for (int seq = 0; seq < itemCount; seq++) {
+            int lane = (seq % TenYearTimeline.MAX_LANES) + 1;
+            String eventId = "seeder-queue-ev-" + seq;
+            String laneUid = CatalogMetadata.laneUid(lane);
+            String camUid = String.format(Locale.ROOT, "urn:osh:sensor:ffmpeg:lane:lane-%02d:0", lane);
+            String mediaSetId = CatalogMetadata.sha256Hex(eventId + "\u0000" + laneUid + "\u0000" + camUid);
+
+            Path catalogPath = effectiveLayout.catalogQueueItemPath(videosBucketRoot, seq);
+            if (catalogPath.getParent() != null) Files.createDirectories(catalogPath.getParent());
+            Map<String, Object> catalogJob = new LinkedHashMap<>();
+            catalogJob.put("schemaVersion", 1);
+            catalogJob.put("sequence", seq);
+            catalogJob.put("mediaSetId", mediaSetId);
+            catalogJob.put("eventId", eventId);
+            catalogJob.put("laneUid", laneUid);
+            catalogJob.put("cameraUid", camUid);
+            catalogJob.put("enqueuedAt", now.minusSeconds(itemCount - seq).toString());
+            Files.writeString(catalogPath, CatalogMetadata.GSON.toJson(catalogJob), StandardCharsets.UTF_8);
+
+            Path pressurePath = effectiveLayout.pressureQueueItemPath(videosBucketRoot, seq);
+            if (pressurePath.getParent() != null) Files.createDirectories(pressurePath.getParent());
+            Map<String, Object> pressureJob = new LinkedHashMap<>();
+            pressureJob.put("schemaVersion", 1);
+            pressureJob.put("sequence", seq);
+            pressureJob.put("mediaSetId", mediaSetId);
+            pressureJob.put("eventId", eventId);
+            pressureJob.put("laneUid", laneUid);
+            pressureJob.put("cameraUid", camUid);
+            pressureJob.put("eligibleAt", now.minusSeconds(itemCount - seq).toString());
+            Files.writeString(pressurePath, CatalogMetadata.GSON.toJson(pressureJob), StandardCharsets.UTF_8);
+        }
+        Path v1Root = videosBucketRoot.resolve("retained-media/v1");
+        Files.createDirectories(v1Root);
+        Map<String, Object> queueState = new LinkedHashMap<>();
+        queueState.put("schemaVersion", 1);
+        queueState.put("headSequence", 0);
+        queueState.put("nextSequence", itemCount);
+        queueState.put("updatedAt", now.toString());
+        String stateJson = CatalogMetadata.GSON.toJson(queueState);
+        Files.writeString(v1Root.resolve(".catalog-queue-state.json"), stateJson, StandardCharsets.UTF_8);
+        Files.writeString(v1Root.resolve(".pressure-queue-state.json"), stateJson, StandardCharsets.UTF_8);
+        System.out.printf(Locale.ROOT,
+                "[MediaQueues] Seeded %,d catalog-queue and %,d pressure-queue items (layout=%s)%n",
+                itemCount, itemCount, effectiveLayout.cliName());
     }
 
     private static void generateRetentionIndexFiles(Path mediaIndexRoot, int count) throws IOException {

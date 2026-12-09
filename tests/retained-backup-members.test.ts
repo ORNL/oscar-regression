@@ -91,6 +91,38 @@ test("exact retained backup verification accepts regular identity/type/hash/size
   } finally { rmSync(value.root, {recursive: true, force: true}); }
 });
 
+test("exact retained backup verification accepts v4.4.0 retained-media/v2/events/YYYY/MM members", {
+  skip: process.platform === "win32",
+}, () => {
+  const root = mkdtempSync(join(tmpdir(), "oscar-retained-v2-backup-test-"));
+  try {
+    const source = join(root, "source");
+    const base = "files/videos/retained-media/v2/events/2026/12/event/lane/camera";
+    const jpeg = Buffer.from([0xff, 0xd8, 0x11, 0x22, 0x33, 0xff, 0xd9]);
+    const members = [
+      {kind: "M", path: `${base}/manifest.json`, bytes: Buffer.from("{\"schemaVersion\":1}\n")},
+      ...Array.from({length: 5}, (_, index) => ({
+        kind: "J", path: `${base}/frame-0${index + 1}.jpg`, bytes: jpeg,
+      })),
+    ];
+    for (const member of members) {
+      const target = join(source, member.path);
+      mkdirSync(dirname(target), {recursive: true});
+      writeFileSync(target, member.bytes);
+    }
+    const inventory = join(root, "inventory.txt");
+    writeFileSync(inventory, members.map(member =>
+      `${member.kind}|${member.path}|${sha(member.bytes)}|${member.bytes.length}`).join("\n") + "\n");
+    const archive = join(root, "state.tar.gz");
+    execFileSync("tar", ["-czf", archive, ...members.map(member => member.path)], {cwd: source});
+    const work = join(root, "work");
+    mkdirSync(work, {mode: 0o700});
+    const result = verify({root, source, archive, inventory, work, members});
+    assert.equal(result.status, 0, String(result.stderr));
+    assert.equal(String(result.stdout), String(members.length));
+  } finally { rmSync(root, {recursive: true, force: true}); }
+});
+
 test("exact retained backup verification rejects wrong-event equal counts and omissions", {
   skip: process.platform === "win32",
 }, () => {

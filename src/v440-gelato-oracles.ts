@@ -1,0 +1,984 @@
+/**
+ * Pure, unit-testable validation oracles for OSCAR v4.4.0 (Gelato, Milestone #16):
+ * - ORNL/oscar#248: National Statistics refresh latency (< 15 s) isolated from stage sealing
+ * - ORNL/oscar#255: Date-sharded YYYY/MM/ buckets (dailyfiles/adjudication/reports),
+ *   MediaSetStore v2 (retained-media/v2/events/YYYY/MM/...) & 00..ff queue sharding + dual-read
+ * - ORNL/oscar#256: Bind-mounted non-symlink /run/oscar-host-ipc control queues
+ * - ORNL/oscar#257 / #260: Extended SCADA /sensorhub/oscar/diagnostics/host-health telemetry
+ *   and clean Linux /health rendering without Windows VHDX clutter
+ * - ORNL/oscar#259: PostgreSQL 19 constant-size commandstatus_reporttime_brin_idx BRIN index
+ *   and zero-spill direct-join EXPLAIN (FORMAT JSON) plan (zero Materialize / CTE spill barrier)
+ * - ORNL/oscar#261: Retired-lane N42 persistence/display, nginx client_body_buffer_size >= 512k
+ *   (zero /tmp/client_temp buffering warnings), and zero 503 teardown `baseUrl` console errors
+ *
+ * All live runtime checks are version-gated at >= 4.4.0 via {@link isV440Release} so
+ * OSCAR <= 4.3.x test deployments and Nimo local certifier runs remain 100% compatible.
+ */
+
+import {isReleaseAtLeast} from "./storage-oracles.js";
+
+export const V440_MIN_RELEASE = {major: 4, minor: 4, patch: 0} as const;
+
+export function isV440Release(release: string): boolean {
+  return isReleaseAtLeast(
+    release,
+    V440_MIN_RELEASE.major,
+    V440_MIN_RELEASE.minor,
+    V440_MIN_RELEASE.patch,
+  );
+}
+
+export const V440_HOST_HEALTH_ENDPOINT = "/sensorhub/oscar/diagnostics/host-health" as const;
+export const V440_NATIONAL_STATS_MAX_REFRESH_MS = 15_000 as const;
+export const V440_HOST_IPC_ROOT = "/run/oscar-host-ipc" as const;
+export const V440_HOST_IPC_CONTROL_DIRS = [
+  "usb-backup-control",
+  "sandbox-control",
+  "host-admin-control",
+  "update-control",
+] as const;
+export type HostIpcControlDirName = (typeof V440_HOST_IPC_CONTROL_DIRS)[number];
+
+export const V440_SHARDED_BUCKETS = ["dailyfiles", "adjudication", "reports"] as const;
+export type ShardedBucketName = (typeof V440_SHARDED_BUCKETS)[number];
+
+export const V440_COMMANDSTATUS_BRIN_INDEX_NAME = "commandstatus_reporttime_brin_idx" as const;
+export const V440_COMMANDSTATUS_BRIN_MAX_BYTES = 2 * 1024 * 1024;
+export const V440_GATEWAY_MIN_CLIENT_BODY_BUFFER_BYTES = 512 * 1024;
+
+export const V440_EXTENDED_SCADA_FIELDS = [
+  "inodeUsedPct",
+  "inodeUsedCount",
+  "inodeTotalCount",
+  "maxFlatDirEntries",
+  "backupLastVerifiedAt",
+  "backupVerifyPassed",
+  "backupVerifyMessage",
+  "containerRuntime",
+  "wslVhdxBytes",
+  "wslVhdxSparse",
+  "dockerBackendRssBytes",
+  "vmmemWslBytes",
+  "hostWatchdogActive",
+] as const;
+
+export const V440_WINDOWS_ONLY_SCADA_FIELDS = [
+  "wslVhdxBytes",
+  "wslVhdxSparse",
+  "dockerBackendRssBytes",
+  "vmmemWslBytes",
+] as const;
+
+export const V440_SCADA_METRIC_TESTIDS = {
+  inodes: "host-health-metric-inodes",
+  flatDir: "host-health-metric-flat-dir",
+  backupVerify: "host-health-metric-backup-verify",
+  watchdog: "host-health-metric-watchdog",
+  runtime: "host-health-metric-runtime",
+  wslVhdx: "host-health-metric-wsl-vhdx",
+  vmmemWsl: "host-health-metric-vmmem-wsl",
+  dockerBackendRss: "host-health-metric-docker-backend-rss",
+} as const;
+
+export const V440_WINDOWS_ONLY_UI_TESTIDS = [
+  V440_SCADA_METRIC_TESTIDS.wslVhdx,
+  V440_SCADA_METRIC_TESTIDS.vmmemWsl,
+  V440_SCADA_METRIC_TESTIDS.dockerBackendRss,
+] as const;
+
+export const V440_BASEURL_CONSOLE_ERROR_PATTERN =
+  /Cannot read properties of undefined \(reading ['"]baseUrl['"]\)/i;
+
+export const V440_NGINX_CLIENT_TEMP_PATTERN =
+  /(?:a client request body is buffered to a temporary file|\/tmp\/client_temp)/i;
+
+const YEAR_MONTH_SHARDED_KEY_PATTERN = /^\d{4}\/(?:0[1-9]|1[0-2])\/[^/]+$/;
+const RETAINED_MEDIA_V2_EVENT_PATTERN =
+  /^retained-media\/v2\/events\/\d{4}\/(?:0[1-9]|1[0-2])\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\/.*)?$/;
+const RETAINED_MEDIA_V1_EVENT_PATTERN =
+  /^retained-media\/v1\/events\/[A-Za-z0-9_-]+\/lanes\/[A-Za-z0-9_-]+\/cameras\/[A-Za-z0-9_-]+(?:\/.*)?$/;
+const LINUX_RUNTIMES = new Set(["docker-ce", "linux-docker-ce", "docker"]);
+
+export interface GelatoAssessment {
+  passed: boolean;
+  failures: string[];
+  summary: string;
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return isNonEmptyString(value) && Number.isFinite(Date.parse(value));
+}
+
+// ============================================================================
+// #259 — PostgreSQL 19 commandstatus BRIN & Zero-Spill Direct-Join Oracle
+// ============================================================================
+
+export interface ExplainPlanInspection {
+  valid: boolean;
+  hasMaterializeBarrier: boolean;
+  hasCteScanBarrier: boolean;
+  hasTempDiskSpill: boolean;
+  nodeTypes: string[];
+  reasons: string[];
+}
+
+/**
+ * Recursively inspects a PostgreSQL `EXPLAIN (FORMAT JSON)` plan tree for
+ * `Materialize` barriers, `CTE Scan` (`matched_cs`) barriers, or disk temp spills.
+ */
+export function inspectExplainJsonForMaterializeOrSpill(explainJson: unknown): ExplainPlanInspection {
+  const nodeTypes: string[] = [];
+  const reasons: string[] = [];
+  let hasMaterializeBarrier = false;
+  let hasCteScanBarrier = false;
+  let hasTempDiskSpill = false;
+
+  const rootPlan = (() => {
+    if (Array.isArray(explainJson) && explainJson.length > 0 && isRecord(explainJson[0])) {
+      return isRecord(explainJson[0].Plan) ? explainJson[0].Plan : explainJson[0];
+    }
+    if (isRecord(explainJson)) {
+      return isRecord(explainJson.Plan) ? explainJson.Plan : explainJson;
+    }
+    return null;
+  })();
+
+  if (!rootPlan || typeof rootPlan["Node Type"] !== "string") {
+    return {
+      valid: false,
+      hasMaterializeBarrier: false,
+      hasCteScanBarrier: false,
+      hasTempDiskSpill: false,
+      nodeTypes: [],
+      reasons: ["EXPLAIN (FORMAT JSON) payload is missing a root Plan with Node Type"],
+    };
+  }
+
+  const walk = (node: JsonRecord): void => {
+    const nodeType = typeof node["Node Type"] === "string" ? node["Node Type"] : "";
+    if (nodeType) {
+      nodeTypes.push(nodeType);
+    }
+    if (nodeType === "Materialize") {
+      hasMaterializeBarrier = true;
+      reasons.push("found forbidden Materialize node in commandstatus query plan");
+    }
+    if (nodeType === "CTE Scan") {
+      hasCteScanBarrier = true;
+      const cteName = typeof node["CTE Name"] === "string" ? node["CTE Name"] : "unknown";
+      reasons.push(`found forbidden CTE Scan (${cteName}) barrier in commandstatus query plan`);
+    }
+    if (typeof node["Subplan Name"] === "string" && /matched_cs/i.test(node["Subplan Name"])) {
+      hasCteScanBarrier = true;
+      reasons.push(`found legacy matched_cs subplan barrier (${node["Subplan Name"]})`);
+    }
+    if (typeof node["Sort Space Type"] === "string" && node["Sort Space Type"].toLowerCase() === "disk") {
+      hasTempDiskSpill = true;
+      reasons.push(`node ${nodeType} spilled sort to disk (Sort Space Type=Disk)`);
+    }
+    if (typeof node["Temp Written Blocks"] === "number" && node["Temp Written Blocks"] > 0) {
+      hasTempDiskSpill = true;
+      reasons.push(`node ${nodeType} wrote ${node["Temp Written Blocks"]} temp disk blocks`);
+    }
+    if (typeof node["Temp Read Blocks"] === "number" && node["Temp Read Blocks"] > 0) {
+      hasTempDiskSpill = true;
+      reasons.push(`node ${nodeType} read ${node["Temp Read Blocks"]} temp disk blocks`);
+    }
+    if (typeof node["Hash Batches"] === "number" && node["Hash Batches"] > 1) {
+      hasTempDiskSpill = true;
+      reasons.push(`node ${nodeType} spilled hash table across ${node["Hash Batches"]} batches`);
+    }
+    if (Array.isArray(node.Plans)) {
+      for (const child of node.Plans) {
+        if (isRecord(child)) {
+          walk(child);
+        }
+      }
+    }
+  };
+
+  walk(rootPlan);
+  return {
+    valid: true,
+    hasMaterializeBarrier,
+    hasCteScanBarrier,
+    hasTempDiskSpill,
+    nodeTypes,
+    reasons,
+  };
+}
+
+export interface CommandStatusBrinAndZeroSpillProbe {
+  brinIndexPresent: boolean;
+  brinIndexDef: string;
+  brinIndexBytes: number;
+  forbiddenGrowingObsOverlayIndexes: string[];
+  explainPlan: unknown;
+}
+
+export function assessCommandStatusBrinAndZeroSpill(
+  probe: CommandStatusBrinAndZeroSpillProbe,
+): GelatoAssessment {
+  const failures: string[] = [];
+  if (!probe.brinIndexPresent) {
+    failures.push(`missing ${V440_COMMANDSTATUS_BRIN_INDEX_NAME} on oscar.commandstatus`);
+  }
+  const normalizedDef = (probe.brinIndexDef ?? "").trim();
+  if (!/USING\s+brin\s*\(\s*reporttime\s*\)/i.test(normalizedDef)) {
+    failures.push(`unexpected BRIN index definition: '${normalizedDef || "empty"}'`);
+  }
+  if (!/pages_per_range\s*=\s*'?32'?/i.test(normalizedDef)) {
+    failures.push(`BRIN index definition missing pages_per_range=32: '${normalizedDef || "empty"}'`);
+  }
+  if (!isNonNegativeInteger(probe.brinIndexBytes) || probe.brinIndexBytes <= 0) {
+    failures.push(`invalid BRIN index size: ${String(probe.brinIndexBytes)}`);
+  } else if (probe.brinIndexBytes > V440_COMMANDSTATUS_BRIN_MAX_BYTES) {
+    failures.push(
+      `commandstatus BRIN index size ${probe.brinIndexBytes} B exceeds constant-size ceiling ${V440_COMMANDSTATUS_BRIN_MAX_BYTES} B`,
+    );
+  }
+  if (probe.forbiddenGrowingObsOverlayIndexes.length > 0) {
+    failures.push(
+      `forbidden growing observation/overlay SQL indexes found: ${probe.forbiddenGrowingObsOverlayIndexes.join(", ")}`,
+    );
+  }
+
+  const plan = inspectExplainJsonForMaterializeOrSpill(probe.explainPlan);
+  if (!plan.valid) {
+    failures.push(...plan.reasons);
+  } else if (plan.hasMaterializeBarrier || plan.hasCteScanBarrier || plan.hasTempDiskSpill) {
+    failures.push(...plan.reasons);
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `brinPresent=${probe.brinIndexPresent}; brinBytes=${probe.brinIndexBytes}; ` +
+      `forbiddenGrowingIdx=${probe.forbiddenGrowingObsOverlayIndexes.length}; ` +
+      `planNodes=[${plan.nodeTypes.join(",")}]` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// #255 — Sharded YYYY/MM/ Bucket & retained-media/v2 Dual-Read Oracle
+// ============================================================================
+
+export function isYearMonthShardedKey(key: string): boolean {
+  return YEAR_MONTH_SHARDED_KEY_PATTERN.test(key.replace(/^\/+/, ""));
+}
+
+export function stripYearMonthPrefix(key: string): string | null {
+  const normalized = key.replace(/^\/+/, "");
+  if (!YEAR_MONTH_SHARDED_KEY_PATTERN.test(normalized)) {
+    return null;
+  }
+  return normalized.slice(8);
+}
+
+export function isRetainedMediaV2EventKey(key: string): boolean {
+  return RETAINED_MEDIA_V2_EVENT_PATTERN.test(key.replace(/^\/+/, ""));
+}
+
+export function isRetainedMediaV1EventKey(key: string): boolean {
+  return RETAINED_MEDIA_V1_EVENT_PATTERN.test(key.replace(/^\/+/, ""));
+}
+
+export interface BucketDualReadSample {
+  bucket: ShardedBucketName;
+  shardedKey: string;
+  flatKey: string;
+  shardedStatus: number;
+  flatStatus: number;
+  shardedBytes?: number;
+  flatBytes?: number;
+}
+
+export interface ShardedBucketDualReadObservation {
+  bucketSamples: BucketDualReadSample[];
+  dailyfileSliceStatus?: number | null;
+  retainedMediaV2Checked?: boolean;
+  retainedMediaV2RootPresent?: boolean;
+  retainedMediaV2SymlinkCount?: number;
+  retainedMediaV2WrapperDirViolations?: number;
+  shardedQueueInvalidShardDirs?: number;
+  retainedMediaApiStatus?: number | null;
+  retainedMediaApiAssetCount?: number;
+  requireAtLeastOneBucketSample?: boolean;
+}
+
+export function assessShardedBucketAndMediaV2DualRead(
+  obs: ShardedBucketDualReadObservation,
+): GelatoAssessment {
+  const failures: string[] = [];
+
+  if (obs.requireAtLeastOneBucketSample && obs.bucketSamples.length === 0) {
+    failures.push("expected at least one sharded YYYY/MM/ bucket dual-read sample");
+  }
+
+  for (const sample of obs.bucketSamples) {
+    if (!isYearMonthShardedKey(sample.shardedKey)) {
+      failures.push(`${sample.bucket}: shardedKey '${sample.shardedKey}' does not match YYYY/MM/<file>`);
+    }
+    const derivedFlat = stripYearMonthPrefix(sample.shardedKey);
+    if (!sample.flatKey || sample.flatKey.includes("/") || (derivedFlat !== null && sample.flatKey !== derivedFlat)) {
+      failures.push(`${sample.bucket}: flatKey '${sample.flatKey}' does not match stripped basename of '${sample.shardedKey}'`);
+    }
+    if (sample.shardedStatus !== 200) {
+      failures.push(`${sample.bucket}: sharded GET '${sample.shardedKey}' returned HTTP ${sample.shardedStatus}`);
+    }
+    if (sample.flatStatus !== 200) {
+      failures.push(`${sample.bucket}: dual-read flat GET '${sample.flatKey}' returned HTTP ${sample.flatStatus}`);
+    }
+    if (sample.shardedBytes !== undefined && sample.shardedBytes <= 0) {
+      failures.push(`${sample.bucket}: sharded GET '${sample.shardedKey}' returned empty body`);
+    }
+    if (
+      sample.shardedBytes !== undefined &&
+      sample.flatBytes !== undefined &&
+      sample.shardedBytes !== sample.flatBytes
+    ) {
+      failures.push(
+        `${sample.bucket}: dual-read byte mismatch (sharded=${sample.shardedBytes}, flat=${sample.flatBytes})`,
+      );
+    }
+  }
+
+  if (obs.dailyfileSliceStatus !== undefined && obs.dailyfileSliceStatus !== null && obs.dailyfileSliceStatus !== 200) {
+    failures.push(`dailyfile-slice dual-read returned HTTP ${obs.dailyfileSliceStatus}`);
+  }
+
+  if (obs.retainedMediaApiStatus !== undefined && obs.retainedMediaApiStatus !== null) {
+    if (obs.retainedMediaApiStatus !== 200) {
+      failures.push(`retained-media API returned HTTP ${obs.retainedMediaApiStatus}`);
+    } else if (obs.retainedMediaApiAssetCount !== undefined && obs.retainedMediaApiAssetCount < 1) {
+      failures.push("retained-media API returned 0 frame assets");
+    }
+  }
+
+  if (obs.retainedMediaV2Checked) {
+    if ((obs.retainedMediaV2SymlinkCount ?? 0) > 0) {
+      failures.push(`retained-media/v2 contains ${obs.retainedMediaV2SymlinkCount} symlink(s)`);
+    }
+    if ((obs.retainedMediaV2WrapperDirViolations ?? 0) > 0) {
+      failures.push(
+        `retained-media/v2/events contains ${obs.retainedMediaV2WrapperDirViolations} legacy lanes/ or cameras/ wrapper directory violation(s)`,
+      );
+    }
+    if ((obs.shardedQueueInvalidShardDirs ?? 0) > 0) {
+      failures.push(
+        `catalog-queue/pressure-queue items contains ${obs.shardedQueueInvalidShardDirs} invalid or symlinked shard dir(s)`,
+      );
+    }
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `bucketDualReadSamples=${obs.bucketSamples.length}; ` +
+      `v2Checked=${Boolean(obs.retainedMediaV2Checked)}; ` +
+      `v2Present=${Boolean(obs.retainedMediaV2RootPresent)}` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// #256 — Bind-Mounted /run/oscar-host-ipc Oracle
+// ============================================================================
+
+export interface HostIpcControlDirStatus {
+  exists: boolean;
+  isDirectory: boolean;
+  isSymlink: boolean;
+}
+
+export interface HostIpcBindMountProbe {
+  hostIpcMounted: boolean;
+  mountType: string;
+  mountDestination: string;
+  mountReadWrite: boolean;
+  rootExists: boolean;
+  rootIsDirectory: boolean;
+  rootIsSymlink: boolean;
+  controlDirs: Partial<Record<HostIpcControlDirName, HostIpcControlDirStatus>>;
+  hostAdminStatusHttp?: number | null;
+}
+
+export function assessHostIpcBindMount(
+  probe: HostIpcBindMountProbe,
+  options?: {requireBindMount?: boolean},
+): GelatoAssessment {
+  const failures: string[] = [];
+  const requireMount = options?.requireBindMount === true;
+
+  if (probe.rootIsSymlink) {
+    failures.push(`${V440_HOST_IPC_ROOT} must never be a symlink`);
+  }
+  for (const name of V440_HOST_IPC_CONTROL_DIRS) {
+    const dir = probe.controlDirs[name];
+    if (dir?.isSymlink) {
+      failures.push(`${V440_HOST_IPC_ROOT}/${name} must never be a symlink`);
+    }
+  }
+
+  if (probe.hostIpcMounted || requireMount) {
+    if (!probe.hostIpcMounted) {
+      failures.push(`${V440_HOST_IPC_ROOT} bind mount is missing on oscar container`);
+    }
+    if (probe.mountType !== "bind") {
+      failures.push(`expected ${V440_HOST_IPC_ROOT} mountType=bind, got '${probe.mountType || "none"}'`);
+    }
+    if (probe.mountDestination !== V440_HOST_IPC_ROOT) {
+      failures.push(
+        `expected mountDestination=${V440_HOST_IPC_ROOT}, got '${probe.mountDestination || "none"}'`,
+      );
+    }
+    if (!probe.mountReadWrite) {
+      failures.push(`${V440_HOST_IPC_ROOT} bind mount must be read-write`);
+    }
+    if (!probe.rootExists || !probe.rootIsDirectory) {
+      failures.push(`${V440_HOST_IPC_ROOT} directory does not exist inside oscar container`);
+    }
+    for (const name of V440_HOST_IPC_CONTROL_DIRS) {
+      const dir = probe.controlDirs[name];
+      if (!dir || !dir.exists || !dir.isDirectory) {
+        failures.push(`missing host-IPC control directory ${V440_HOST_IPC_ROOT}/${name}`);
+      }
+    }
+  }
+
+  if (probe.hostAdminStatusHttp !== undefined && probe.hostAdminStatusHttp !== null) {
+    if (probe.hostAdminStatusHttp !== 200) {
+      failures.push(`/sensorhub/oscar/host-admin/status returned HTTP ${probe.hostAdminStatusHttp}`);
+    }
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `mounted=${probe.hostIpcMounted}; type=${probe.mountType || "none"}; rw=${probe.mountReadWrite}; ` +
+      `dirsReady=${V440_HOST_IPC_CONTROL_DIRS.filter((n) => {
+        const d = probe.controlDirs[n];
+        return Boolean(d && d.exists && d.isDirectory && !d.isSymlink);
+      }).length}/${V440_HOST_IPC_CONTROL_DIRS.length}` +
+      (probe.hostAdminStatusHttp != null ? `; hostAdminHttp=${probe.hostAdminStatusHttp}` : "") +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// #260 / #257 — Extended SCADA /health Telemetry Oracle
+// ============================================================================
+
+export interface HostHealthScadaPayloadValidation {
+  valid: boolean;
+  configured: boolean;
+  available: boolean;
+  stale: boolean;
+  osFamily: string | null;
+  containerRuntime: string | null;
+  presentScadaFields: string[];
+  violations: string[];
+}
+
+export function validateHostHealthScadaPayload(payload: unknown): HostHealthScadaPayloadValidation {
+  const violations: string[] = [];
+  if (!isRecord(payload)) {
+    return {
+      valid: false,
+      configured: false,
+      available: false,
+      stale: false,
+      osFamily: null,
+      containerRuntime: null,
+      presentScadaFields: [],
+      violations: ["host-health payload must be a JSON object"],
+    };
+  }
+
+  const configured = typeof payload.configured === "boolean" ? payload.configured : false;
+  if (typeof payload.configured !== "boolean") {
+    violations.push("configured must be a boolean");
+  }
+  const available = typeof payload.available === "boolean" ? payload.available : false;
+  if (typeof payload.available !== "boolean") {
+    violations.push("available must be a boolean");
+  }
+  const stale = typeof payload.stale === "boolean" ? payload.stale : false;
+  if (typeof payload.stale !== "boolean") {
+    violations.push("stale must be a boolean");
+  }
+
+  const osFamily = isNonEmptyString(payload.osFamily) ? payload.osFamily.trim().toLowerCase() : null;
+  const containerRuntime = isNonEmptyString(payload.containerRuntime)
+    ? payload.containerRuntime.trim().toLowerCase()
+    : null;
+
+  const presentScadaFields: string[] = [];
+  for (const field of V440_EXTENDED_SCADA_FIELDS) {
+    if (payload[field] !== undefined && payload[field] !== null) {
+      presentScadaFields.push(field);
+    }
+  }
+
+  if (payload.inodeUsedPct !== undefined && payload.inodeUsedPct !== null) {
+    if (!isFiniteNumber(payload.inodeUsedPct) || payload.inodeUsedPct < 0 || payload.inodeUsedPct > 100) {
+      violations.push(`inodeUsedPct must be in [0, 100], got ${String(payload.inodeUsedPct)}`);
+    }
+  }
+  if (payload.inodeUsedCount !== undefined && payload.inodeUsedCount !== null) {
+    if (!isNonNegativeInteger(payload.inodeUsedCount)) {
+      violations.push(`inodeUsedCount must be a non-negative integer, got ${String(payload.inodeUsedCount)}`);
+    }
+  }
+  if (payload.inodeTotalCount !== undefined && payload.inodeTotalCount !== null) {
+    if (!isNonNegativeInteger(payload.inodeTotalCount) || payload.inodeTotalCount <= 0) {
+      violations.push(`inodeTotalCount must be a positive integer, got ${String(payload.inodeTotalCount)}`);
+    }
+  }
+  if (
+    isNonNegativeInteger(payload.inodeUsedCount) &&
+    isNonNegativeInteger(payload.inodeTotalCount) &&
+    payload.inodeUsedCount > payload.inodeTotalCount
+  ) {
+    violations.push(`inodeUsedCount (${payload.inodeUsedCount}) exceeds inodeTotalCount (${payload.inodeTotalCount})`);
+  }
+  if (payload.maxFlatDirEntries !== undefined && payload.maxFlatDirEntries !== null) {
+    if (!isNonNegativeInteger(payload.maxFlatDirEntries)) {
+      violations.push(`maxFlatDirEntries must be a non-negative integer, got ${String(payload.maxFlatDirEntries)}`);
+    }
+  }
+  if (payload.backupLastVerifiedAt !== undefined && payload.backupLastVerifiedAt !== null) {
+    if (!isIsoTimestamp(payload.backupLastVerifiedAt)) {
+      violations.push(`backupLastVerifiedAt must be an ISO-8601 timestamp, got ${String(payload.backupLastVerifiedAt)}`);
+    }
+  }
+  if (payload.backupVerifyPassed !== undefined && payload.backupVerifyPassed !== null) {
+    if (typeof payload.backupVerifyPassed !== "boolean") {
+      violations.push(`backupVerifyPassed must be a boolean, got ${String(payload.backupVerifyPassed)}`);
+    }
+  }
+  if (payload.backupVerifyMessage !== undefined && payload.backupVerifyMessage !== null) {
+    if (typeof payload.backupVerifyMessage !== "string") {
+      violations.push(`backupVerifyMessage must be a string, got ${typeof payload.backupVerifyMessage}`);
+    }
+  }
+  if (payload.containerRuntime !== undefined && payload.containerRuntime !== null) {
+    if (!isNonEmptyString(payload.containerRuntime)) {
+      violations.push("containerRuntime must be a non-empty string when present");
+    }
+  }
+  if (payload.hostWatchdogActive !== undefined && payload.hostWatchdogActive !== null) {
+    if (typeof payload.hostWatchdogActive !== "boolean") {
+      violations.push(`hostWatchdogActive must be a boolean, got ${String(payload.hostWatchdogActive)}`);
+    }
+  }
+  for (const byteField of ["wslVhdxBytes", "dockerBackendRssBytes", "vmmemWslBytes"] as const) {
+    if (payload[byteField] !== undefined && payload[byteField] !== null) {
+      if (!isNonNegativeInteger(payload[byteField])) {
+        violations.push(`${byteField} must be a non-negative integer, got ${String(payload[byteField])}`);
+      }
+    }
+  }
+  if (payload.wslVhdxSparse !== undefined && payload.wslVhdxSparse !== null) {
+    if (typeof payload.wslVhdxSparse !== "boolean") {
+      violations.push(`wslVhdxSparse must be a boolean, got ${String(payload.wslVhdxSparse)}`);
+    }
+  }
+
+  // Linux SCADA hygiene: Windows-only WSL/VHDX/Docker-Desktop fields must stay absent/null on Linux hosts
+  const isLinuxHost = osFamily === "linux" || (containerRuntime !== null && LINUX_RUNTIMES.has(containerRuntime));
+  if (isLinuxHost) {
+    for (const winField of V440_WINDOWS_ONLY_SCADA_FIELDS) {
+      if (payload[winField] !== undefined && payload[winField] !== null) {
+        violations.push(`Linux host-health payload must not expose Windows-only field '${winField}'`);
+      }
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    configured,
+    available,
+    stale,
+    osFamily,
+    containerRuntime,
+    presentScadaFields,
+    violations,
+  };
+}
+
+export interface ScadaHostHealthUiObservation {
+  httpStatus: number;
+  apiPayload: unknown;
+  renderedMetricTestIds: readonly string[];
+  visibleHealthPageText: string;
+  consoleErrors: readonly string[];
+  pageErrors: readonly string[];
+  expectLinuxNoWindowsVhdxClutter?: boolean;
+}
+
+export function assessScadaHostHealthUi(obs: ScadaHostHealthUiObservation): GelatoAssessment {
+  const failures: string[] = [];
+  if (obs.httpStatus !== 200) {
+    failures.push(`GET ${V440_HOST_HEALTH_ENDPOINT} returned HTTP ${obs.httpStatus}`);
+  }
+
+  const payloadCheck = validateHostHealthScadaPayload(obs.apiPayload);
+  if (!payloadCheck.valid) {
+    failures.push(...payloadCheck.violations);
+  }
+
+  const baseUrlErrors = findBaseUrlConsoleErrors([...obs.consoleErrors, ...obs.pageErrors]);
+  if (baseUrlErrors.length > 0) {
+    failures.push(`detected ${baseUrlErrors.length} baseUrl console/page error(s) on /health`);
+  }
+  if (obs.consoleErrors.length > 0) {
+    failures.push(`/health emitted ${obs.consoleErrors.length} console error(s): ${obs.consoleErrors[0]}`);
+  }
+  if (obs.pageErrors.length > 0) {
+    failures.push(`/health emitted ${obs.pageErrors.length} page error(s): ${obs.pageErrors[0]}`);
+  }
+
+  const renderedSet = new Set(obs.renderedMetricTestIds);
+  const rec = isRecord(obs.apiPayload) ? obs.apiPayload : {};
+
+  if (payloadCheck.configured && payloadCheck.available) {
+    const hasInodes =
+      isFiniteNumber(rec.inodeUsedPct) ||
+      (isNonNegativeInteger(rec.inodeUsedCount) && isNonNegativeInteger(rec.inodeTotalCount) && rec.inodeTotalCount > 0);
+    if (hasInodes && !renderedSet.has(V440_SCADA_METRIC_TESTIDS.inodes)) {
+      failures.push(`API exposed inode telemetry but /health omitted ${V440_SCADA_METRIC_TESTIDS.inodes}`);
+    }
+    if (isNonNegativeInteger(rec.maxFlatDirEntries) && !renderedSet.has(V440_SCADA_METRIC_TESTIDS.flatDir)) {
+      failures.push(`API exposed maxFlatDirEntries but /health omitted ${V440_SCADA_METRIC_TESTIDS.flatDir}`);
+    }
+    if (typeof rec.hostWatchdogActive === "boolean" && !renderedSet.has(V440_SCADA_METRIC_TESTIDS.watchdog)) {
+      failures.push(`API exposed hostWatchdogActive but /health omitted ${V440_SCADA_METRIC_TESTIDS.watchdog}`);
+    }
+    if (isNonEmptyString(rec.containerRuntime) && !renderedSet.has(V440_SCADA_METRIC_TESTIDS.runtime)) {
+      failures.push(`API exposed containerRuntime but /health omitted ${V440_SCADA_METRIC_TESTIDS.runtime}`);
+    }
+  }
+
+  const isLinux =
+    obs.expectLinuxNoWindowsVhdxClutter === true ||
+    payloadCheck.osFamily === "linux" ||
+    (payloadCheck.containerRuntime !== null && LINUX_RUNTIMES.has(payloadCheck.containerRuntime));
+  if (isLinux) {
+    for (const winTestId of V440_WINDOWS_ONLY_UI_TESTIDS) {
+      if (renderedSet.has(winTestId)) {
+        failures.push(`Linux /health must not render Windows-only metric '${winTestId}'`);
+      }
+    }
+    if (/WSL\s*2\s+Virtual\s+Disk/i.test(obs.visibleHealthPageText)) {
+      failures.push("Linux /health rendered Windows-only 'WSL 2 Virtual Disk' clutter");
+    }
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `http=${obs.httpStatus}; configured=${payloadCheck.configured}; available=${payloadCheck.available}; ` +
+      `osFamily=${payloadCheck.osFamily ?? "none"}; runtime=${payloadCheck.containerRuntime ?? "none"}; ` +
+      `scadaFields=[${payloadCheck.presentScadaFields.join(",")}]; ` +
+      `renderedMetrics=[${obs.renderedMetricTestIds.join(",")}]` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// #261 — Retired-Lane N42, Nginx Buffering & Zero 503 baseUrl Console Error
+// ============================================================================
+
+export function parseNginxSizeBytes(raw: string): number | null {
+  const match = /^\s*(\d+)\s*([kKmMgG]?)\s*;?\s*$/.exec(raw);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isSafeInteger(amount) || amount < 0) return null;
+  const unit = (match[2] ?? "").toLowerCase();
+  if (unit === "k") return amount * 1024;
+  if (unit === "m") return amount * 1024 * 1024;
+  if (unit === "g") return amount * 1024 * 1024 * 1024;
+  return amount;
+}
+
+export function findBaseUrlConsoleErrors(messages: readonly string[]): string[] {
+  return messages.filter((msg) => V440_BASEURL_CONSOLE_ERROR_PATTERN.test(msg));
+}
+
+export function findNginxClientTempWarnings(logLines: readonly string[]): string[] {
+  return logLines.filter((line) => V440_NGINX_CLIENT_TEMP_PATTERN.test(line));
+}
+
+export interface N42NginxAndBaseUrlObservation {
+  gatewayClientBodyBufferSizeBytes?: number | null;
+  nginxLogLines?: readonly string[];
+  consoleErrors: readonly string[];
+  pageErrors?: readonly string[];
+  n42UploadChecked?: boolean;
+  n42UploadSucceeded?: boolean;
+  n42PersistedOnReload?: boolean;
+  retiredLaneN42Checked?: boolean;
+  retiredLaneN42Rendered?: boolean;
+  retiredLaneN42Http5xxCount?: number;
+}
+
+export function assessN42NginxAndZeroBaseUrlErrors(
+  obs: N42NginxAndBaseUrlObservation,
+): GelatoAssessment {
+  const failures: string[] = [];
+
+  if (obs.gatewayClientBodyBufferSizeBytes !== undefined && obs.gatewayClientBodyBufferSizeBytes !== null) {
+    if (obs.gatewayClientBodyBufferSizeBytes < V440_GATEWAY_MIN_CLIENT_BODY_BUFFER_BYTES) {
+      failures.push(
+        `gateway client_body_buffer_size (${obs.gatewayClientBodyBufferSizeBytes} B) is below 512 KiB minimum`,
+      );
+    }
+  }
+
+  const tempWarnings = findNginxClientTempWarnings(obs.nginxLogLines ?? []);
+  if (tempWarnings.length > 0) {
+    failures.push(`detected ${tempWarnings.length} nginx /tmp/client_temp buffering warning(s): ${tempWarnings[0]}`);
+  }
+
+  const baseUrlErrors = findBaseUrlConsoleErrors([...obs.consoleErrors, ...(obs.pageErrors ?? [])]);
+  if (baseUrlErrors.length > 0) {
+    failures.push(
+      `detected ${baseUrlErrors.length} 'Cannot read properties of undefined (reading baseUrl)' error(s): ${baseUrlErrors[0]}`,
+    );
+  }
+
+  if (obs.n42UploadChecked) {
+    if (!obs.n42UploadSucceeded) {
+      failures.push("N42 upload/render did not succeed");
+    }
+    if (!obs.n42PersistedOnReload) {
+      failures.push("N42 report did not persist after reload");
+    }
+  }
+
+  if (obs.retiredLaneN42Checked) {
+    if (!obs.retiredLaneN42Rendered) {
+      failures.push("retired/historical lane N42 report did not render cleanly");
+    }
+    if ((obs.retiredLaneN42Http5xxCount ?? 0) > 0) {
+      failures.push(`retired/historical lane N42 view triggered ${obs.retiredLaneN42Http5xxCount} HTTP 5xx response(s)`);
+    }
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `clientBodyBufferBytes=${obs.gatewayClientBodyBufferSizeBytes ?? "unchecked"}; ` +
+      `nginxTempWarnings=${tempWarnings.length}; baseUrlErrors=${baseUrlErrors.length}; ` +
+      `n42UploadChecked=${Boolean(obs.n42UploadChecked)}` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// #248 — National Statistics Refresh Latency Oracle (< 15 s)
+// ============================================================================
+
+export interface NationalStatisticsRefreshLatencyObservation {
+  commandSubmittedOk: boolean;
+  completed: boolean;
+  renderedExactObservation: boolean;
+  durationMs: number;
+  maxDurationMs?: number;
+  consoleErrors?: readonly string[];
+}
+
+export function assessNationalStatisticsRefreshLatency(
+  obs: NationalStatisticsRefreshLatencyObservation,
+): GelatoAssessment {
+  const maxMs = obs.maxDurationMs ?? V440_NATIONAL_STATS_MAX_REFRESH_MS;
+  const failures: string[] = [];
+
+  if (!obs.commandSubmittedOk) {
+    failures.push("national statistics refresh command submission failed");
+  }
+  if (!obs.completed) {
+    failures.push("national statistics refresh command did not complete");
+  }
+  if (!obs.renderedExactObservation) {
+    failures.push("national statistics refresh did not render the exact refreshed observation");
+  }
+  if (!isFiniteNumber(obs.durationMs) || obs.durationMs < 0) {
+    failures.push(`invalid refresh durationMs: ${String(obs.durationMs)}`);
+  } else if (obs.durationMs >= maxMs) {
+    failures.push(
+      `national statistics refresh took ${obs.durationMs} ms (must complete in < ${maxMs} ms / ${(maxMs / 1000).toFixed(1)} s)`,
+    );
+  }
+  const baseUrlErrors = findBaseUrlConsoleErrors(obs.consoleErrors ?? []);
+  if (baseUrlErrors.length > 0) {
+    failures.push(`detected ${baseUrlErrors.length} baseUrl console error(s) during national statistics refresh`);
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `durationMs=${obs.durationMs}; limitMs=<${maxMs}; completed=${obs.completed}; ` +
+      `rendered=${obs.renderedExactObservation}; baseUrlErrors=${baseUrlErrors.length}` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
+
+// ============================================================================
+// Combined gelato-44-health Storage Probe Parser & Assessor
+// ============================================================================
+
+export interface Gelato44StorageProbe {
+  commandStatusBrinIndexPresent: boolean;
+  commandStatusBrinIndexDef: string;
+  commandStatusBrinIndexBytes: number;
+  forbiddenGrowingObsOverlayIndexes: string[];
+  commandStatusExplainPlan: unknown;
+  hostIpc: HostIpcBindMountProbe;
+  retainedMediaV2RootPresent: boolean;
+  retainedMediaV2SymlinkCount: number;
+  retainedMediaV2WrapperDirViolations: number;
+  shardedQueueInvalidShardDirs: number;
+  gatewayClientBodyBufferSizeBytes: number;
+  gatewayClientTempWarningCount: number;
+}
+
+export function parseGelato44StorageProbe(value: unknown): Gelato44StorageProbe {
+  if (!isRecord(value)) {
+    throw new Error("gelato-44-health probe must be a JSON object");
+  }
+  const bool = (v: unknown, field: string): boolean => {
+    if (typeof v !== "boolean") throw new Error(`${field} must be a boolean`);
+    return v;
+  };
+  const int = (v: unknown, field: string): number => {
+    if (!isNonNegativeInteger(v)) throw new Error(`${field} must be a non-negative integer`);
+    return v;
+  };
+  const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+  const rawForbidden = Array.isArray(value.forbiddenGrowingObsOverlayIndexes)
+    ? value.forbiddenGrowingObsOverlayIndexes.filter((x): x is string => typeof x === "string")
+    : [];
+
+  const rawDirs = isRecord(value.hostIpcControlDirs) ? value.hostIpcControlDirs : {};
+  const controlDirs: Partial<Record<HostIpcControlDirName, HostIpcControlDirStatus>> = {};
+  for (const name of V440_HOST_IPC_CONTROL_DIRS) {
+    const entry = rawDirs[name];
+    if (isRecord(entry)) {
+      controlDirs[name] = {
+        exists: entry.exists === true,
+        isDirectory: entry.isDirectory === true,
+        isSymlink: entry.isSymlink === true,
+      };
+    }
+  }
+
+  return {
+    commandStatusBrinIndexPresent: bool(value.commandStatusBrinIndexPresent, "commandStatusBrinIndexPresent"),
+    commandStatusBrinIndexDef: str(value.commandStatusBrinIndexDef),
+    commandStatusBrinIndexBytes: int(value.commandStatusBrinIndexBytes, "commandStatusBrinIndexBytes"),
+    forbiddenGrowingObsOverlayIndexes: rawForbidden,
+    commandStatusExplainPlan: value.commandStatusExplainPlan,
+    hostIpc: {
+      hostIpcMounted: bool(value.hostIpcMounted, "hostIpcMounted"),
+      mountType: str(value.hostIpcMountType),
+      mountDestination: str(value.hostIpcMountDestination),
+      mountReadWrite: bool(value.hostIpcMountReadWrite, "hostIpcMountReadWrite"),
+      rootExists: bool(value.hostIpcRootExists, "hostIpcRootExists"),
+      rootIsDirectory: bool(value.hostIpcRootIsDirectory, "hostIpcRootIsDirectory"),
+      rootIsSymlink: bool(value.hostIpcRootIsSymlink, "hostIpcRootIsSymlink"),
+      controlDirs,
+    },
+    retainedMediaV2RootPresent: bool(value.retainedMediaV2RootPresent, "retainedMediaV2RootPresent"),
+    retainedMediaV2SymlinkCount: int(value.retainedMediaV2SymlinkCount, "retainedMediaV2SymlinkCount"),
+    retainedMediaV2WrapperDirViolations: int(
+      value.retainedMediaV2WrapperDirViolations,
+      "retainedMediaV2WrapperDirViolations",
+    ),
+    shardedQueueInvalidShardDirs: int(value.shardedQueueInvalidShardDirs, "shardedQueueInvalidShardDirs"),
+    gatewayClientBodyBufferSizeBytes: int(
+      value.gatewayClientBodyBufferSizeBytes,
+      "gatewayClientBodyBufferSizeBytes",
+    ),
+    gatewayClientTempWarningCount: int(value.gatewayClientTempWarningCount, "gatewayClientTempWarningCount"),
+  };
+}
+
+export function assessGelato44StorageProbe(
+  raw: unknown,
+  options?: {requireHostIpcBindMount?: boolean; hostAdminStatusHttp?: number | null},
+): GelatoAssessment {
+  const probe = parseGelato44StorageProbe(raw);
+  const brin = assessCommandStatusBrinAndZeroSpill({
+    brinIndexPresent: probe.commandStatusBrinIndexPresent,
+    brinIndexDef: probe.commandStatusBrinIndexDef,
+    brinIndexBytes: probe.commandStatusBrinIndexBytes,
+    forbiddenGrowingObsOverlayIndexes: probe.forbiddenGrowingObsOverlayIndexes,
+    explainPlan: probe.commandStatusExplainPlan,
+  });
+  const hostIpc = assessHostIpcBindMount(
+    {
+      ...probe.hostIpc,
+      ...(options?.hostAdminStatusHttp !== undefined ? {hostAdminStatusHttp: options.hostAdminStatusHttp} : {}),
+    },
+    {requireBindMount: options?.requireHostIpcBindMount ?? true},
+  );
+  const mediaV2 = assessShardedBucketAndMediaV2DualRead({
+    bucketSamples: [],
+    retainedMediaV2Checked: true,
+    retainedMediaV2RootPresent: probe.retainedMediaV2RootPresent,
+    retainedMediaV2SymlinkCount: probe.retainedMediaV2SymlinkCount,
+    retainedMediaV2WrapperDirViolations: probe.retainedMediaV2WrapperDirViolations,
+    shardedQueueInvalidShardDirs: probe.shardedQueueInvalidShardDirs,
+  });
+  const nginx = assessN42NginxAndZeroBaseUrlErrors({
+    gatewayClientBodyBufferSizeBytes: probe.gatewayClientBodyBufferSizeBytes,
+    nginxLogLines: probe.gatewayClientTempWarningCount > 0
+      ? ["a client request body is buffered to a temporary file /tmp/client_temp/0000000001"]
+      : [],
+    consoleErrors: [],
+  });
+
+  const failures = [
+    ...brin.failures.map((f) => `#259:${f}`),
+    ...hostIpc.failures.map((f) => `#256:${f}`),
+    ...mediaV2.failures.map((f) => `#255:${f}`),
+    ...nginx.failures.map((f) => `#261:${f}`),
+  ];
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `brin(${brin.passed ? "ok" : "FAIL"}); hostIpc(${hostIpc.passed ? "ok" : "FAIL"}); ` +
+      `mediaV2(${mediaV2.passed ? "ok" : "FAIL"}); nginx(${nginx.passed ? "ok" : "FAIL"})` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}

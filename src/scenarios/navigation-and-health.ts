@@ -221,6 +221,11 @@ import {
   assessScopedLaneOnlineHealth,
   isMapBearingViewerRoute,
 } from "../hardening-oracles.js";
+import {
+  assessNationalStatisticsRefreshLatency,
+  isV440Release,
+  V440_NATIONAL_STATS_MAX_REFRESH_MS,
+} from "../v440-gelato-oracles.js";
 import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -1891,7 +1896,17 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
         }
       };
       page.on("response", captureExactUiObservation);
+      const refreshConsoleErrors: string[] = [];
+      const captureRefreshConsole = (msg: {type(): string; text(): string}) => {
+        if (msg.type() === "error") refreshConsoleErrors.push(msg.text());
+      };
+      const captureRefreshPageError = (err: Error) => {
+        refreshConsoleErrors.push(err.message);
+      };
+      page.on("console", captureRefreshConsole);
+      page.on("pageerror", captureRefreshPageError);
       const requestStartedAt = Date.now();
+      const enforceV440LatencySlo = isV440Release(this.config.storageExpectedRelease);
       try {
         await page.getByRole("button", {name: "Refresh Statistics"}).click();
         const response = await commandResponse;
@@ -1915,7 +1930,7 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
               `${NATIONAL_STATISTICS_COMPLETION_TIMEOUT_MS / 60_000} minutes`,
             );
           }
-          await sleep(2_000);
+          await sleep(enforceV440LatencySlo ? 500 : 2_000);
           const statusResponse = await page.context().request.get(statusUrl.toString());
           try {
             if (!statusResponse.ok()) {
@@ -1973,19 +1988,35 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
           description: `Viewer to render exact national statistics observation ${observationId}`,
         });
 
+        const refreshDurationMs = Date.now() - requestStartedAt;
         assertNationalRefreshCompletedControl(rendered.refreshControl);
-        const passed = rendered.exactObservationRequestedByViewer &&
+        const exactMatch = rendered.exactObservationRequestedByViewer &&
             nationalStatisticsEqual(rendered.statistics, refreshed.statistics);
+        const latencyCheck = enforceV440LatencySlo
+          ? assessNationalStatisticsRefreshLatency({
+            commandSubmittedOk: response.ok(),
+            completed: progress.state === "complete",
+            renderedExactObservation: exactMatch,
+            durationMs: refreshDurationMs,
+            maxDurationMs: V440_NATIONAL_STATS_MAX_REFRESH_MS,
+            consoleErrors: refreshConsoleErrors,
+          })
+          : null;
+        const passed = exactMatch && (latencyCheck ? latencyCheck.passed : true);
         return {
           passed,
           observed: `command HTTP ${response.status()}; command=${progress.commandId}; ` +
-            `terminal=${progress.statusCode}; legacy accepted result=${progress.legacyAcceptedResult}; ` +
+            `terminal=${progress.statusCode}; refreshDurationMs=${refreshDurationMs}; ` +
+            (latencyCheck ? `v440LatencySlo=(${latencyCheck.summary}); ` : "") +
+            `legacy accepted result=${progress.legacyAcceptedResult}; ` +
             `baseline=${baseline?.id ?? "none"}; refreshed=${refreshed.id}; exact Viewer fetch=` +
             `${rendered.exactObservationRequestedByViewer}; Viewer fetch failures=` +
             `${JSON.stringify(rendered.viewerFetchFailures)}; rendered=${JSON.stringify(rendered.statistics)}`,
         };
       } finally {
         page.off("response", captureExactUiObservation);
+        page.off("console", captureRefreshConsole);
+        page.off("pageerror", captureRefreshPageError);
       }
     });
 
