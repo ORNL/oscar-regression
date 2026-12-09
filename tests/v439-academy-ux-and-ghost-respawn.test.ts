@@ -129,6 +129,27 @@ test("assessDistinctSpotlightLabels validates 4 distinct sup-health labels and c
   });
   assert.equal(ok.passed, true, ok.summary);
 
+  const okSix = assessDistinctSpotlightLabels({
+    labId: "sup-health",
+    labels: [
+      "Highlight Status of Health Icon",
+      "Highlight Issues & Diagnostics Tab",
+      "Highlight Fleet Health Tab",
+      "Highlight Infrastructure Tab",
+      "Highlight National View Icon",
+      "Highlight Help & Support Icon",
+    ],
+    expectedCount: 4,
+  });
+  assert.equal(okSix.passed, true, okSix.summary);
+
+  const tooFew = assessDistinctSpotlightLabels({
+    labId: "sup-health",
+    labels: ["Highlight Status of Health Icon", "Highlight Issues & Diagnostics Tab"],
+    expectedCount: 4,
+  });
+  assert.equal(tooFew.passed, false);
+
   const duplicateBug = assessDistinctSpotlightLabels({
     labId: "sup-health",
     labels: [
