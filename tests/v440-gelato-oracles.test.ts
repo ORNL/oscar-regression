@@ -16,6 +16,9 @@ import {
   assessNationalStatisticsRefreshLatency,
   assessScadaHostHealthUi,
   assessShardedBucketAndMediaV2DualRead,
+  assessWindowsGelatoRuntime,
+  buildLinuxGelato44ReadOnlyProbeScript,
+  buildWindowsGelatoRuntimeProbeCommand,
   findBaseUrlConsoleErrors,
   findNginxClientTempWarnings,
   inspectExplainJsonForMaterializeOrSpill,
@@ -24,6 +27,7 @@ import {
   isV440Release,
   isYearMonthShardedKey,
   parseNginxSizeBytes,
+  parseWindowsGelatoRuntimeProbeOutput,
   stripYearMonthPrefix,
   V440_COMMANDSTATUS_BRIN_INDEX_NAME,
   V440_GATEWAY_MIN_CLIENT_BODY_BUFFER_BYTES,
@@ -599,7 +603,8 @@ test("Combined gelato-44-health storage probe parser/assessor and static probe/s
     ["src/scenarios/storage.ts", "gelato-44-health"],
     ["src/scenarios/diagnostics.ts", "runGelato44DiagnosticsChecks"],
     ["src/scenarios/gelato-diagnostics.ts", "assessScadaHostHealthUi"],
-    ["src/scenarios/gelato-diagnostics.ts", "assessHostIpcBindMount"],
+    ["src/scenarios/gelato-diagnostics.ts", "assessGelato44StorageProbe"],
+    ["src/scenarios/gelato-diagnostics.ts", "assessWindowsGelatoRuntime"],
     ["src/scenarios/events-and-reporting.ts", "assessShardedBucketAndMediaV2DualRead"],
     ["src/scenarios/navigation-and-health.ts", "assessNationalStatisticsRefreshLatency"],
     ["src/scenarios/rpm-and-adjudication.ts", "assessN42NginxAndZeroBaseUrlErrors"],
@@ -676,4 +681,148 @@ test("snapshot metadata-stats aggregates both retained-media/v1/events and retai
   } finally {
     rmSync(tempRoot, {recursive: true, force: true});
   }
+});
+
+test("Linux distro osFamily and linux-dockerd runtime enforce zero Windows VHDX clutter", () => {
+  const cleanLinux = validateHostHealthScadaPayload({
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "Ubuntu 26.04.1 LTS",
+    containerRuntime: "linux-dockerd",
+    inodeUsedPct: 5.2,
+    inodeUsedCount: 54_408,
+    inodeTotalCount: 1_048_576,
+    hostWatchdogActive: false,
+  });
+  assert.equal(cleanLinux.valid, true, cleanLinux.violations.join(" | "));
+
+  const leakyLinux = validateHostHealthScadaPayload({
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "Ubuntu 26.04.1 LTS",
+    containerRuntime: "linux-dockerd",
+    wslVhdxBytes: 1_073_741_824,
+  });
+  assert.equal(leakyLinux.valid, false);
+  assert.ok(leakyLinux.violations.some((v) => v.includes("wslVhdxBytes")));
+});
+
+test("buildLinuxGelato44ReadOnlyProbeScript emits valid read-only bash covering #259, #256, #255, and #261", () => {
+  const script = buildLinuxGelato44ReadOnlyProbeScript();
+  assert.ok(script.includes("commandstatus_reporttime_brin_idx"));
+  assert.ok(script.includes("EXPLAIN (FORMAT JSON)"));
+  assert.ok(script.includes("/run/oscar-host-ipc"));
+  assert.ok(script.includes("retained-media/v2"));
+  assert.ok(script.includes("client_body_buffer_size"));
+  assert.doesNotMatch(script, /docker\.sock/);
+  assert.doesNotMatch(script, /CREATE\s+INDEX|ALTER\s+TABLE|DROP\s+TABLE|DELETE\s+FROM/i);
+  // Syntax-check with local bash -n
+  execFileSync("bash", ["-n"], {input: script, encoding: "utf8"});
+});
+
+test("#257 Windows Gelato runtime probe command, parser, and assessor enforce wsl-native hardening and S4U tasks", () => {
+  const encoded = buildWindowsGelatoRuntimeProbeCommand("C:\\OSCAR\\oscar-4.4.0");
+  assert.ok(encoded.startsWith("powershell -NoProfile -NonInteractive -EncodedCommand "));
+  const decoded = Buffer.from(encoded.split("-EncodedCommand ")[1]!, "base64").toString("utf16le");
+  assert.ok(decoded.includes("runtime.json"));
+  assert.ok(decoded.includes("OSCAR-WslMaintenance"));
+  assert.ok(decoded.includes("OSCAR-WSL-BootStart"));
+  assert.ok(decoded.includes("SparseFile"));
+  assert.ok(decoded.includes("BUILTIN\\USERS"));
+  assert.ok(decoded.includes("/etc/wsl.conf"));
+  assert.ok(decoded.includes("/etc/docker/daemon.json"));
+
+  const validWslNativeJson = JSON.stringify({
+    runtimeJsonPresent: true,
+    runtime: "wsl-native",
+    wslDistro: "OSCAR-Linux",
+    installDir: "C:\\ProgramData\\OSCAR\\wsl\\OSCAR-Linux",
+    wslMaintenanceTaskPresent: true,
+    wslMaintenanceTaskState: "Ready",
+    wslMaintenanceTaskUserId: "LABHOST\\oscar-admin",
+    wslBootStartTaskPresent: true,
+    wslBootStartTaskState: "Ready",
+    wslBootStartTaskUserId: "LABHOST\\oscar-admin",
+    vhdxPathPresent: true,
+    vhdxSparse: true,
+    vhdxUsersAcePresent: false,
+    vhdxAclReadError: null,
+    wslConfInteropDisabled: true,
+    wslConfSystemdEnabled: true,
+    dockerDaemonIccFalse: true,
+  });
+  const parsed = parseWindowsGelatoRuntimeProbeOutput(`noise\n${validWslNativeJson}\n`);
+  const passRes = assessWindowsGelatoRuntime({
+    ...parsed,
+    hostHealthAvailable: true,
+    hostHealthContainerRuntime: "windows-wsl-native",
+    hostHealthWslVhdxBytes: 24 * 1024 ** 3,
+    hostHealthWslVhdxSparse: true,
+    hostHealthVmmemWslBytes: 3 * 1024 ** 3,
+    renderedMetricTestIds: [
+      V440_SCADA_METRIC_TESTIDS.runtime,
+      V440_SCADA_METRIC_TESTIDS.wslVhdx,
+      V440_SCADA_METRIC_TESTIDS.vmmemWsl,
+    ],
+  });
+  assert.equal(passRes.passed, true, passRes.summary);
+
+  // Rejects SYSTEM principal, non-sparse VHDX, BUILTIN\Users ACE, interop enabled, icc=true, and runtime mismatch
+  const failRes = assessWindowsGelatoRuntime({
+    ...parsed,
+    wslMaintenanceTaskUserId: "NT AUTHORITY\\SYSTEM",
+    wslBootStartTaskUserId: "SYSTEM",
+    vhdxSparse: false,
+    vhdxUsersAcePresent: true,
+    wslConfInteropDisabled: false,
+    dockerDaemonIccFalse: false,
+    hostHealthAvailable: true,
+    hostHealthContainerRuntime: "windows-docker-desktop",
+    hostHealthWslVhdxBytes: 24 * 1024 ** 3,
+    hostHealthWslVhdxSparse: false,
+    renderedMetricTestIds: [V440_SCADA_METRIC_TESTIDS.runtime],
+  });
+  assert.equal(failRes.passed, false);
+  assert.ok(failRes.failures.some((f) => f.includes("OSCAR-WslMaintenance")));
+  assert.ok(failRes.failures.some((f) => f.includes("OSCAR-WSL-BootStart")));
+  assert.ok(failRes.failures.some((f) => f.includes("SparseFile")));
+  assert.ok(failRes.failures.some((f) => f.includes("BUILTIN\\Users")));
+  assert.ok(failRes.failures.some((f) => f.includes("[interop] enabled=false")));
+  assert.ok(failRes.failures.some((f) => f.includes("\"icc\": false")));
+  assert.ok(failRes.failures.some((f) => f.includes("windows-wsl-native")));
+  assert.ok(failRes.failures.some((f) => f.includes(V440_SCADA_METRIC_TESTIDS.wslVhdx)));
+
+  // Clean docker-desktop host passes without demanding OSCAR-Linux VHDX or /etc/wsl.conf
+  const ddPass = assessWindowsGelatoRuntime({
+    runtimeJsonPresent: false,
+    runtime: "docker-desktop",
+    wslDistro: "OSCAR-Linux",
+    installDir: null,
+    wslMaintenanceTaskPresent: true,
+    wslMaintenanceTaskState: "Ready",
+    wslMaintenanceTaskUserId: "LABHOST\\oscar-admin",
+    wslBootStartTaskPresent: false,
+    wslBootStartTaskState: null,
+    wslBootStartTaskUserId: null,
+    vhdxPathPresent: false,
+    vhdxSparse: null,
+    vhdxUsersAcePresent: null,
+    vhdxAclReadError: null,
+    wslConfInteropDisabled: null,
+    wslConfSystemdEnabled: null,
+    dockerDaemonIccFalse: null,
+    hostHealthAvailable: true,
+    hostHealthContainerRuntime: "windows-docker-desktop",
+    hostHealthWslVhdxBytes: 42 * 1024 ** 3,
+    hostHealthWslVhdxSparse: true,
+    hostHealthVmmemWslBytes: 4 * 1024 ** 3,
+    renderedMetricTestIds: [
+      V440_SCADA_METRIC_TESTIDS.runtime,
+      V440_SCADA_METRIC_TESTIDS.wslVhdx,
+      V440_SCADA_METRIC_TESTIDS.vmmemWsl,
+    ],
+  });
+  assert.equal(ddPass.passed, true, ddPass.summary);
 });

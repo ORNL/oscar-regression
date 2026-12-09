@@ -987,3 +987,479 @@ export function assessGelato44StorageProbe(
       (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
   };
 }
+
+// ============================================================================
+// Live Read-Only Linux gelato-44-health Probe Builder (Nimo Local & Remote SSH)
+// ============================================================================
+
+/**
+ * Builds a strictly read-only bash script that discovers running OSCAR containers
+ * by `com.docker.compose.project=oscar` labels (working identically on both remote
+ * Linux lab hosts and Nimo's isolated local 10-year certification stack even when
+ * `STORAGE_WORKFLOW=disabled`) and emits the JSON contract parsed by
+ * {@link assessGelato44StorageProbe}.
+ */
+export function buildLinuxGelato44ReadOnlyProbeScript(): string {
+  return [
+    "set -euo pipefail",
+    "pg_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=postgres --format '{{.ID}}' | head -n 1 | tr -d '[:space:]')",
+    "oscar_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=oscar --format '{{.ID}}' | head -n 1 | tr -d '[:space:]')",
+    "gw_cid=$(docker ps --filter status=running --filter label=com.docker.compose.project=oscar --filter label=com.docker.compose.service=gateway --format '{{.ID}}' | head -n 1 | tr -d '[:space:]')",
+    "test -n \"$pg_cid\" && test -n \"$oscar_cid\" && test -n \"$gw_cid\"",
+    "psql_ro() {",
+    "  docker exec -i \"$pg_cid\" sh -eu -c '",
+    "    PGPASSWORD=$(cat /run/secrets/postgres_bootstrap_password)",
+    "    PGOPTIONS=\"-csearch_path=oscar,public -ctimezone=UTC\"",
+    "    export PGPASSWORD PGOPTIONS",
+    "    exec psql --set=ON_ERROR_STOP=1 --username oscar_bootstrap --dbname gis \"$@\"",
+    "  ' psql-ro \"$@\"",
+    "}",
+    "brin_json=$(psql_ro --quiet --tuples-only --no-align -f - <<'SQL'",
+    "WITH brin AS (",
+    "  SELECT indexdef,",
+    "         pg_relation_size(format('%I.%I', schemaname, indexname)::regclass) AS bytes",
+    "  FROM pg_indexes",
+    "  WHERE schemaname = 'oscar'",
+    "    AND tablename = 'commandstatus'",
+    "    AND indexname = 'commandstatus_reporttime_brin_idx'",
+    "  LIMIT 1",
+    "),",
+    "forbidden_idx AS (",
+    "  SELECT indexname",
+    "  FROM pg_indexes",
+    "  WHERE schemaname = 'oscar'",
+    "    AND (",
+    "      (tablename = 'obs' AND indexname NOT IN (",
+    "        'obs_pkey','obs_unique_constraint_v2','obs_result_time_idx',",
+    "        'obs_datastream_result_time_id_idx',",
+    "        'obs_phenomenon_time_id_nulls_first_idx',",
+    "        'obs_phenomenon_time_desc_id_nulls_first_idx',",
+    "        'obs_datastream_phenomenon_time_id_nulls_first_idx',",
+    "        'obs_datastream_phenomenon_time_desc_id_nulls_first_idx',",
+    "        'obs_foi_idx','obs_unadjudicated_alarm_idx',",
+    "        'obs_result_path_ops_idx','obs_result_occupancy_count_idx',",
+    "        'obs_result_max_gamma_idx','obs_result_max_neutron_idx',",
+    "        'obs_non_alarm_ptime_desc_idx'",
+    "      ))",
+    "      OR (tablename = 'oscar_obs_overlay' AND (",
+    "        indexdef ~* 'using[[:space:]]+gin'",
+    "        OR indexname NOT IN (",
+    "          'oscar_obs_overlay_pkey',",
+    "          'oscar_obs_overlay_legacy_schema_idx',",
+    "          'oscar_obs_overlay_stream_result_idx',",
+    "          'oscar_obs_overlay_generation_idx',",
+    "          'oscar_obs_overlay_query_idx'",
+    "        )",
+    "      ))",
+    "    )",
+    "  ORDER BY indexname",
+    ")",
+    "SELECT json_build_object(",
+    "  'commandStatusBrinIndexPresent', EXISTS(SELECT 1 FROM brin),",
+    "  'commandStatusBrinIndexDef', coalesce((SELECT indexdef FROM brin), ''),",
+    "  'commandStatusBrinIndexBytes', coalesce((SELECT bytes FROM brin), 0)::bigint,",
+    "  'forbiddenGrowingObsOverlayIndexes', coalesce((SELECT json_agg(indexname) FROM forbidden_idx), '[]'::json)",
+    ");",
+    "SQL",
+    ")",
+    "brin_json=${brin_json%$'\\r'}",
+    "brin_inner=${brin_json#\\{}",
+    "brin_inner=${brin_inner%\\}}",
+    "explain_json=$(psql_ro --quiet --tuples-only --no-align -f - <<'SQL'",
+    "EXPLAIN (FORMAT JSON)",
+    "SELECT cs.*, c.commandstreamid AS _oscar_cmd_stream_id",
+    "FROM oscar.commandstatus cs",
+    "LEFT JOIN oscar.cmd c ON c.id = cs.commandid",
+    "WHERE cs.reporttime >= (now() AT TIME ZONE 'UTC') - interval '30 days'",
+    "  AND cs.result IS NOT NULL",
+    "  AND (cs.result::text COLLATE \"C\") ILIKE '%EGHU%'",
+    "ORDER BY cs.reporttime DESC, cs.id DESC",
+    "LIMIT 50;",
+    "SQL",
+    ")",
+    "explain_compact=$(printf '%s' \"$explain_json\" | tr -d '\\r\\n')",
+    "[[ -n $explain_compact ]] || explain_compact='[]'",
+    "ipc_mounted=false; ipc_mount_type=''; ipc_mount_dest=''; ipc_mount_rw=false",
+    "while IFS='|' read -r mtype mdest mrw; do",
+    "  if [[ $mdest == /run/oscar-host-ipc ]]; then",
+    "    ipc_mounted=true; ipc_mount_type=$mtype; ipc_mount_dest=$mdest",
+    "    [[ $mrw == true ]] && ipc_mount_rw=true",
+    "    break",
+    "  fi",
+    "done < <(docker inspect --format '{{range .Mounts}}{{.Type}}|{{.Destination}}|{{.RW}}{{println}}{{end}}' \"$oscar_cid\")",
+    "ipc_exec_json=$(docker exec \"$oscar_cid\" sh -eu -c '",
+    "  stat_dir() {",
+    "    p=$1; ex=false; isd=false; isl=false",
+    "    [ -L \"$p\" ] && isl=true",
+    "    { [ -e \"$p\" ] || [ -L \"$p\" ]; } && ex=true",
+    "    [ -d \"$p\" ] && [ ! -L \"$p\" ] && isd=true",
+    "    printf \"{\\\"exists\\\":%s,\\\"isDirectory\\\":%s,\\\"isSymlink\\\":%s}\" \"$ex\" \"$isd\" \"$isl\"",
+    "  }",
+    "  r_ex=false; r_isd=false; r_isl=false",
+    "  [ -L /run/oscar-host-ipc ] && r_isl=true",
+    "  { [ -e /run/oscar-host-ipc ] || [ -L /run/oscar-host-ipc ]; } && r_ex=true",
+    "  [ -d /run/oscar-host-ipc ] && [ ! -L /run/oscar-host-ipc ] && r_isd=true",
+    "  printf \"\\\"hostIpcRootExists\\\":%s,\\\"hostIpcRootIsDirectory\\\":%s,\\\"hostIpcRootIsSymlink\\\":%s,\\\"hostIpcControlDirs\\\":{\\\"usb-backup-control\\\":%s,\\\"sandbox-control\\\":%s,\\\"host-admin-control\\\":%s,\\\"update-control\\\":%s}\" \\",
+    "    \"$r_ex\" \"$r_isd\" \"$r_isl\" \\",
+    "    \"$(stat_dir /run/oscar-host-ipc/usb-backup-control)\" \\",
+    "    \"$(stat_dir /run/oscar-host-ipc/sandbox-control)\" \\",
+    "    \"$(stat_dir /run/oscar-host-ipc/host-admin-control)\" \\",
+    "    \"$(stat_dir /run/oscar-host-ipc/update-control)\"",
+    "')",
+    "media_v2_stats=$(docker exec \"$oscar_cid\" sh -eu -c '",
+    "  v2_root=/var/lib/oscar/files/videos/retained-media/v2",
+    "  v2_present=false; v2_symlinks=0; v2_wrapper_violations=0",
+    "  if [ -L \"$v2_root\" ]; then",
+    "    v2_symlinks=1",
+    "  elif [ -d \"$v2_root\" ]; then",
+    "    v2_present=true",
+    "    v2_symlinks=$(find \"$v2_root\" -xdev -type l 2>/dev/null | wc -l | tr -d \"[:space:]\")",
+    "    if [ -d \"$v2_root/events\" ] && [ ! -L \"$v2_root/events\" ]; then",
+    "      v2_wrapper_violations=$(find \"$v2_root/events\" -xdev -mindepth 3 -maxdepth 6 -type d \\( -name lanes -o -name cameras \\) 2>/dev/null | wc -l | tr -d \"[:space:]\")",
+    "    fi",
+    "  fi",
+    "  bad_queue_shards=0",
+    "  for qroot in /var/lib/oscar/files/videos/retained-media/v1/catalog-queue/items /var/lib/oscar/files/videos/retained-media/v1/pressure-queue/items; do",
+    "    if [ -L \"$qroot\" ]; then",
+    "      bad_queue_shards=$((bad_queue_shards + 1))",
+    "    elif [ -d \"$qroot\" ]; then",
+    "      q_links=$(find \"$qroot\" -xdev -mindepth 1 -maxdepth 2 -type l 2>/dev/null | wc -l | tr -d \"[:space:]\")",
+    "      q_bad=$(find \"$qroot\" -xdev -mindepth 1 -maxdepth 1 -type d ! -name \"[0-9a-f][0-9a-f]\" 2>/dev/null | wc -l | tr -d \"[:space:]\")",
+    "      bad_queue_shards=$((bad_queue_shards + q_links + q_bad))",
+    "    fi",
+    "  done",
+    "  printf \"%s|%s|%s|%s\\n\" \"$v2_present\" \"${v2_symlinks:-0}\" \"${v2_wrapper_violations:-0}\" \"${bad_queue_shards:-0}\"",
+    "')",
+    "IFS='|' read -r v2_present v2_symlinks v2_wrapper_violations bad_queue_shards <<<\"$media_v2_stats\"",
+    "gw_conf=$(docker exec \"$gw_cid\" cat /etc/nginx/conf.d/default.conf)",
+    "gw_buf_raw=$(printf '%s\\n' \"$gw_conf\" | awk '$1 == \"client_body_buffer_size\" { gsub(/;/, \"\", $2); print $2; exit }' | tr -d '[:space:]')",
+    "gw_buf_bytes=0",
+    "if [[ $gw_buf_raw =~ ^([0-9]+)([kKmMgG]?)$ ]]; then",
+    "  gw_buf_num=${BASH_REMATCH[1]}; gw_buf_unit=${BASH_REMATCH[2],,}",
+    "  case $gw_buf_unit in",
+    "    k) gw_buf_bytes=$((gw_buf_num * 1024)) ;;",
+    "    m) gw_buf_bytes=$((gw_buf_num * 1024 * 1024)) ;;",
+    "    g) gw_buf_bytes=$((gw_buf_num * 1024 * 1024 * 1024)) ;;",
+    "    *) gw_buf_bytes=$gw_buf_num ;;",
+    "  esac",
+    "fi",
+    "gw_temp_warns=$(docker logs --tail 500 \"$gw_cid\" 2>&1 | grep -Eic 'a client request body is buffered to a temporary file|/tmp/client_temp' || true)",
+    "gw_temp_warns=${gw_temp_warns:-0}",
+    "printf '{%s,\"commandStatusExplainPlan\":%s,\"hostIpcMounted\":%s,\"hostIpcMountType\":\"%s\",\"hostIpcMountDestination\":\"%s\",\"hostIpcMountReadWrite\":%s,%s,\"retainedMediaV2RootPresent\":%s,\"retainedMediaV2SymlinkCount\":%s,\"retainedMediaV2WrapperDirViolations\":%s,\"shardedQueueInvalidShardDirs\":%s,\"gatewayClientBodyBufferSizeBytes\":%s,\"gatewayClientTempWarningCount\":%s}\\n' \\",
+    "  \"$brin_inner\" \"$explain_compact\" \\",
+    "  \"$ipc_mounted\" \"$ipc_mount_type\" \"$ipc_mount_dest\" \"$ipc_mount_rw\" \"$ipc_exec_json\" \\",
+    "  \"$v2_present\" \"${v2_symlinks:-0}\" \"${v2_wrapper_violations:-0}\" \"${bad_queue_shards:-0}\" \\",
+    "  \"${gw_buf_bytes:-0}\" \"${gw_temp_warns:-0}\"",
+  ].join("\n");
+}
+
+// ============================================================================
+// #257 — Windows 11 wsl-native (OSCAR-Linux) & docker-desktop Runtime Probe
+// ============================================================================
+
+export type WindowsRuntimeMode = "wsl-native" | "docker-desktop";
+
+export interface WindowsGelatoRuntimeProbe {
+  runtimeJsonPresent: boolean;
+  runtime: string;
+  wslDistro: string;
+  installDir: string | null;
+  wslMaintenanceTaskPresent: boolean;
+  wslMaintenanceTaskState: string | null;
+  wslMaintenanceTaskUserId: string | null;
+  wslBootStartTaskPresent: boolean;
+  wslBootStartTaskState: string | null;
+  wslBootStartTaskUserId: string | null;
+  vhdxPathPresent: boolean;
+  vhdxSparse: boolean | null;
+  vhdxUsersAcePresent: boolean | null;
+  vhdxAclReadError: string | null;
+  wslConfInteropDisabled: boolean | null;
+  wslConfSystemdEnabled: boolean | null;
+  dockerDaemonIccFalse: boolean | null;
+  hostHealthAvailable?: boolean;
+  hostHealthContainerRuntime?: string | null;
+  hostHealthWslVhdxBytes?: number | null;
+  hostHealthWslVhdxSparse?: boolean | null;
+  hostHealthVmmemWslBytes?: number | null;
+  hostHealthDockerBackendRssBytes?: number | null;
+  renderedMetricTestIds?: readonly string[];
+}
+
+function isSystemScheduledTaskPrincipal(userId: string | null | undefined): boolean {
+  if (!isNonEmptyString(userId)) return false;
+  const norm = userId.trim().toUpperCase();
+  return norm === "SYSTEM" || norm === "NT AUTHORITY\\SYSTEM" || norm === "S-1-5-18";
+}
+
+function isHealthyScheduledTaskState(state: string | null | undefined): boolean {
+  if (!isNonEmptyString(state)) return false;
+  const norm = state.trim().toLowerCase();
+  return norm === "ready" || norm === "running" || norm === "3" || norm === "4";
+}
+
+/**
+ * Builds a strictly read-only PowerShell `-EncodedCommand` probe inspecting
+ * OSCAR v4.4.0 Windows runtime configuration (`%ProgramData%\OSCAR\runtime.json`),
+ * S4U scheduled tasks (`OSCAR-WslMaintenance`, `OSCAR-WSL-BootStart`), and
+ * `wsl-native` defense-in-depth hardening (`ext4.vhdx` `SparseFile` + admin-only ACL,
+ * `/etc/wsl.conf` `[interop] enabled=false` + `[boot] systemd=true`, and
+ * `/etc/docker/daemon.json` `"icc": false`).
+ */
+export function buildWindowsGelatoRuntimeProbeCommand(releaseDirectory: string): string {
+  const escapedDir = releaseDirectory.replaceAll("'", "''");
+  const ps = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$releaseDir = '${escapedDir}'`,
+    "$progData = if ($env:ProgramData) { $env:ProgramData } else { 'C:\\ProgramData' }",
+    "$rtPath = [System.IO.Path]::Combine($progData, 'OSCAR', 'runtime.json')",
+    "$rtPresent = Test-Path -LiteralPath $rtPath",
+    "$runtime = 'docker-desktop'",
+    "$wslDistro = 'OSCAR-Linux'",
+    "$installDir = $null",
+    "if ($rtPresent) {",
+    "  try {",
+    "    $parsed = Get-Content -LiteralPath $rtPath -Raw -Encoding UTF8 | ConvertFrom-Json",
+    "    if ($parsed.runtime) { $runtime = ([string]$parsed.runtime).Trim().ToLowerInvariant() }",
+    "    if ($parsed.wslDistro) { $wslDistro = ([string]$parsed.wslDistro).Trim() }",
+    "    if ($parsed.installDir) { $installDir = ([string]$parsed.installDir).Trim() }",
+    "  } catch {}",
+    "}",
+    "$maintTask = Get-ScheduledTask -TaskName 'OSCAR-WslMaintenance' -ErrorAction SilentlyContinue",
+    "$bootTask = Get-ScheduledTask -TaskName 'OSCAR-WSL-BootStart' -ErrorAction SilentlyContinue",
+    "$vhdxPath = $null",
+    "$vhdxSparse = $null",
+    "$vhdxUsersAce = $null",
+    "$vhdxAclErr = $null",
+    "$interopDisabled = $null",
+    "$systemdEnabled = $null",
+    "$daemonIccFalse = $null",
+    "if ($runtime -ceq 'wsl-native') {",
+    "  $candidates = New-Object System.Collections.Generic.List[string]",
+    "  if ($installDir) { [void]$candidates.Add((Join-Path $installDir 'ext4.vhdx')) }",
+    "  [void]$candidates.Add([System.IO.Path]::Combine($progData, 'OSCAR', 'wsl', $wslDistro, 'ext4.vhdx'))",
+    "  if ($env:USERPROFILE) { [void]$candidates.Add((Join-Path $env:USERPROFILE ('AppData\\Local\\OSCAR\\wsl\\' + $wslDistro + '\\ext4.vhdx'))) }",
+    "  try {",
+    "    Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' -ErrorAction SilentlyContinue | ForEach-Object {",
+    "      $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue",
+    "      if ($p -and $p.DistributionName -ceq $wslDistro -and $p.BasePath) {",
+    "        $bp = ([string]$p.BasePath) -replace '^\\\\\\\\\\?\\\\', ''",
+    "        [void]$candidates.Add((Join-Path $bp 'ext4.vhdx'))",
+    "      }",
+    "    }",
+    "  } catch {}",
+    "  foreach ($c in $candidates) {",
+    "    if ($c -and (Test-Path -LiteralPath $c)) { $vhdxPath = $c; break }",
+    "  }",
+    "  if ($vhdxPath) {",
+    "    try {",
+    "      $item = Get-Item -LiteralPath $vhdxPath -Force -ErrorAction Stop",
+    "      $vhdxSparse = (($item.Attributes -band [System.IO.FileAttributes]::SparseFile) -ne 0)",
+    "    } catch {}",
+    "    try {",
+    "      $acl = Get-Acl -LiteralPath $vhdxPath -ErrorAction Stop",
+    "      $hasBroadAllow = $false",
+    "      foreach ($ace in $acl.Access) {",
+    "        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }",
+    "        $id = ([string]$ace.IdentityReference).Trim().ToUpperInvariant()",
+    "        if ($id -eq 'BUILTIN\\USERS' -or $id -eq 'USERS' -or $id -eq 'EVERYONE' -or $id -eq 'NT AUTHORITY\\AUTHENTICATED USERS' -or $id -eq 'S-1-5-32-545' -or $id -eq 'S-1-1-0' -or $id -eq 'S-1-5-11') {",
+    "          $hasBroadAllow = $true; break",
+    "        }",
+    "      }",
+    "      $vhdxUsersAce = $hasBroadAllow",
+    "    } catch {",
+    "      $vhdxAclErr = $_.Exception.Message",
+    "    }",
+    "  }",
+    "  try {",
+    "    $wslConf = (& wsl.exe -d $wslDistro -- sh -c 'cat /etc/wsl.conf 2>/dev/null' 2>$null) -join \"`n\"",
+    "    if ($wslConf) {",
+    "      $section = ''",
+    "      $interopVal = $null",
+    "      $systemdVal = $null",
+    "      foreach ($rawLine in ($wslConf -split \"`r?`n\")) {",
+    "        $line = ($rawLine -replace '#.*$', '').Trim()",
+    "        if (-not $line) { continue }",
+    "        if ($line -match '^\\[(.+)\\]$') { $section = $Matches[1].Trim().ToLowerInvariant(); continue }",
+    "        if ($line -match '^([A-Za-z0-9_.-]+)\\s*=\\s*(.+)$') {",
+    "          $k = $Matches[1].Trim().ToLowerInvariant()",
+    "          $v = $Matches[2].Trim().ToLowerInvariant()",
+    "          if ($section -eq 'interop' -and $k -eq 'enabled') { $interopVal = ($v -eq 'false') }",
+    "          if ($section -eq 'boot' -and $k -eq 'systemd') { $systemdVal = ($v -eq 'true') }",
+    "        }",
+    "      }",
+    "      $interopDisabled = $interopVal",
+    "      $systemdEnabled = $systemdVal",
+    "    }",
+    "  } catch {}",
+    "  try {",
+    "    $daemonRaw = (& wsl.exe -d $wslDistro -- sh -c 'cat /etc/docker/daemon.json 2>/dev/null' 2>$null) -join \"`n\"",
+    "    if ($daemonRaw) {",
+    "      $dj = $daemonRaw | ConvertFrom-Json",
+    "      if ($null -ne $dj.PSObject.Properties['icc']) { $daemonIccFalse = ($dj.icc -eq $false) }",
+    "    }",
+    "  } catch {}",
+    "}",
+    "$out = [ordered]@{",
+    "  releaseDirectory = $releaseDir",
+    "  runtimeJsonPresent = [bool]$rtPresent",
+    "  runtime = $runtime",
+    "  wslDistro = $wslDistro",
+    "  installDir = $installDir",
+    "  wslMaintenanceTaskPresent = ($null -ne $maintTask)",
+    "  wslMaintenanceTaskState = if ($maintTask) { [string]$maintTask.State } else { $null }",
+    "  wslMaintenanceTaskUserId = if ($maintTask -and $maintTask.Principal) { [string]$maintTask.Principal.UserId } else { $null }",
+    "  wslBootStartTaskPresent = ($null -ne $bootTask)",
+    "  wslBootStartTaskState = if ($bootTask) { [string]$bootTask.State } else { $null }",
+    "  wslBootStartTaskUserId = if ($bootTask -and $bootTask.Principal) { [string]$bootTask.Principal.UserId } else { $null }",
+    "  vhdxPathPresent = ($null -ne $vhdxPath)",
+    "  vhdxSparse = $vhdxSparse",
+    "  vhdxUsersAcePresent = $vhdxUsersAce",
+    "  vhdxAclReadError = $vhdxAclErr",
+    "  wslConfInteropDisabled = $interopDisabled",
+    "  wslConfSystemdEnabled = $systemdEnabled",
+    "  dockerDaemonIccFalse = $daemonIccFalse",
+    "}",
+    "[Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))",
+  ].join("\n");
+  return `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, "utf16le").toString("base64")}`;
+}
+
+export function parseWindowsGelatoRuntimeProbeOutput(stdout: string): WindowsGelatoRuntimeProbe {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("{") && line.endsWith("}"));
+  const jsonLine = lines[lines.length - 1];
+  if (!jsonLine) {
+    throw new Error(`Windows Gelato runtime probe returned no JSON payload (stdout=${stdout.slice(0, 200)})`);
+  }
+  const parsed: unknown = JSON.parse(jsonLine);
+  if (!isRecord(parsed)) {
+    throw new Error("Windows Gelato runtime probe JSON must be an object");
+  }
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  const optStr = (v: unknown): string | null => (isNonEmptyString(v) ? v.trim() : null);
+  return {
+    runtimeJsonPresent: Boolean(parsed.runtimeJsonPresent),
+    runtime: isNonEmptyString(parsed.runtime) ? parsed.runtime.trim().toLowerCase() : "",
+    wslDistro: isNonEmptyString(parsed.wslDistro) ? parsed.wslDistro.trim() : "",
+    installDir: optStr(parsed.installDir),
+    wslMaintenanceTaskPresent: Boolean(parsed.wslMaintenanceTaskPresent),
+    wslMaintenanceTaskState: optStr(parsed.wslMaintenanceTaskState),
+    wslMaintenanceTaskUserId: optStr(parsed.wslMaintenanceTaskUserId),
+    wslBootStartTaskPresent: Boolean(parsed.wslBootStartTaskPresent),
+    wslBootStartTaskState: optStr(parsed.wslBootStartTaskState),
+    wslBootStartTaskUserId: optStr(parsed.wslBootStartTaskUserId),
+    vhdxPathPresent: Boolean(parsed.vhdxPathPresent),
+    vhdxSparse: optBool(parsed.vhdxSparse),
+    vhdxUsersAcePresent: optBool(parsed.vhdxUsersAcePresent),
+    vhdxAclReadError: optStr(parsed.vhdxAclReadError),
+    wslConfInteropDisabled: optBool(parsed.wslConfInteropDisabled),
+    wslConfSystemdEnabled: optBool(parsed.wslConfSystemdEnabled),
+    dockerDaemonIccFalse: optBool(parsed.dockerDaemonIccFalse),
+  };
+}
+
+export function assessWindowsGelatoRuntime(
+  probe: WindowsGelatoRuntimeProbe,
+  options?: {requireScheduledTasks?: boolean},
+): GelatoAssessment {
+  const failures: string[] = [];
+  const requireTasks = options?.requireScheduledTasks ?? true;
+
+  if (probe.runtime !== "wsl-native" && probe.runtime !== "docker-desktop") {
+    failures.push(`unsupported Windows runtime '${probe.runtime || "empty"}' (expected wsl-native or docker-desktop)`);
+  }
+
+  if (requireTasks) {
+    if (!probe.wslMaintenanceTaskPresent) {
+      failures.push("scheduled task OSCAR-WslMaintenance is not registered");
+    } else {
+      if (!isHealthyScheduledTaskState(probe.wslMaintenanceTaskState)) {
+        failures.push(`OSCAR-WslMaintenance state must be Ready/Running, got '${probe.wslMaintenanceTaskState ?? "unknown"}'`);
+      }
+      if (isSystemScheduledTaskPrincipal(probe.wslMaintenanceTaskUserId)) {
+        failures.push(`OSCAR-WslMaintenance must run under owning admin S4U principal, not '${probe.wslMaintenanceTaskUserId}'`);
+      }
+    }
+  }
+
+  if (probe.runtime === "wsl-native") {
+    if (!probe.runtimeJsonPresent) {
+      failures.push("wsl-native runtime requires %ProgramData%\\OSCAR\\runtime.json");
+    }
+    if (requireTasks) {
+      if (!probe.wslBootStartTaskPresent) {
+        failures.push("scheduled task OSCAR-WSL-BootStart is not registered for wsl-native");
+      } else {
+        if (!isHealthyScheduledTaskState(probe.wslBootStartTaskState)) {
+          failures.push(`OSCAR-WSL-BootStart state must be Ready/Running, got '${probe.wslBootStartTaskState ?? "unknown"}'`);
+        }
+        if (isSystemScheduledTaskPrincipal(probe.wslBootStartTaskUserId)) {
+          failures.push(`OSCAR-WSL-BootStart must run under owning admin S4U principal, not '${probe.wslBootStartTaskUserId}'`);
+        }
+      }
+    }
+    if (!probe.vhdxPathPresent) {
+      failures.push(`OSCAR-Linux ext4.vhdx not found for distro '${probe.wslDistro || "OSCAR-Linux"}'`);
+    } else {
+      if (probe.vhdxSparse !== true) {
+        failures.push(`ext4.vhdx SparseFile attribute must be true, got ${String(probe.vhdxSparse)}`);
+      }
+      if (probe.vhdxAclReadError) {
+        failures.push(`unable to verify ext4.vhdx admin-only ACL: ${probe.vhdxAclReadError}`);
+      } else if (probe.vhdxUsersAcePresent !== false) {
+        failures.push("ext4.vhdx NTFS ACL must strip BUILTIN\\Users / Everyone / Authenticated Users (Protect-AdminOnlyPath)");
+      }
+    }
+    if (probe.wslConfInteropDisabled !== true) {
+      failures.push(`/etc/wsl.conf inside ${probe.wslDistro || "OSCAR-Linux"} must set [interop] enabled=false`);
+    }
+    if (probe.wslConfSystemdEnabled !== true) {
+      failures.push(`/etc/wsl.conf inside ${probe.wslDistro || "OSCAR-Linux"} must set [boot] systemd=true`);
+    }
+    if (probe.dockerDaemonIccFalse !== true) {
+      failures.push(`/etc/docker/daemon.json inside ${probe.wslDistro || "OSCAR-Linux"} must set "icc": false`);
+    }
+  }
+
+  if (probe.hostHealthAvailable === true) {
+    const expectedRuntime = probe.runtime === "wsl-native" ? "windows-wsl-native" : "windows-docker-desktop";
+    const actualRuntime = isNonEmptyString(probe.hostHealthContainerRuntime)
+      ? probe.hostHealthContainerRuntime.trim().toLowerCase()
+      : "";
+    if (actualRuntime !== expectedRuntime) {
+      failures.push(`host-health containerRuntime '${actualRuntime || "none"}' does not match Windows runtime '${expectedRuntime}'`);
+    }
+    if (!isNonNegativeInteger(probe.hostHealthWslVhdxBytes) || probe.hostHealthWslVhdxBytes <= 0) {
+      failures.push(`Windows host-health must expose positive wslVhdxBytes, got ${String(probe.hostHealthWslVhdxBytes)}`);
+    }
+    if (probe.runtime === "wsl-native" && probe.hostHealthWslVhdxSparse !== true) {
+      failures.push(`wsl-native host-health must report wslVhdxSparse=true, got ${String(probe.hostHealthWslVhdxSparse)}`);
+    }
+    if (probe.renderedMetricTestIds) {
+      const rendered = new Set(probe.renderedMetricTestIds);
+      for (const reqId of [V440_SCADA_METRIC_TESTIDS.runtime, V440_SCADA_METRIC_TESTIDS.wslVhdx] as const) {
+        if (!rendered.has(reqId)) {
+          failures.push(`Windows /health?tab=infrastructure omitted required card '${reqId}'`);
+        }
+      }
+      if (isNonNegativeInteger(probe.hostHealthVmmemWslBytes) && !rendered.has(V440_SCADA_METRIC_TESTIDS.vmmemWsl)) {
+        failures.push(`Windows /health?tab=infrastructure omitted '${V440_SCADA_METRIC_TESTIDS.vmmemWsl}'`);
+      }
+    }
+  }
+
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `runtime=${probe.runtime || "unknown"} (distro=${probe.wslDistro || "none"}); ` +
+      `maintTask=${probe.wslMaintenanceTaskPresent ? (probe.wslMaintenanceTaskState ?? "present") : "missing"}; ` +
+      `vhdxSparse=${String(probe.vhdxSparse)}; vhdxUsersAce=${String(probe.vhdxUsersAcePresent)}; ` +
+      `interopOff=${String(probe.wslConfInteropDisabled)}; iccFalse=${String(probe.dockerDaemonIccFalse)}` +
+      (failures.length > 0 ? `; failures=${failures.join(" | ")}` : ""),
+  };
+}
