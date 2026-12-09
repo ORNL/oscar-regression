@@ -91,6 +91,17 @@ import {
   type DiagnosticsExtHttpObservation,
 } from "../diagnostics-extension.js";
 import {
+  assessSopRuntimeExtension,
+  buildValidCustomSopPack,
+  buildXssSopPack,
+  extractSopSource,
+  isV439Release,
+  MALFORMED_SOP_JSON_PAYLOAD,
+  SOP_CANARY_ORGANIZATION_NAME,
+  SOP_EXTENSION_ENDPOINTS,
+  type SopExtHttpObservation,
+} from "../sop-extension.js";
+import {
   assessVisualRuleEditorUi,
   isV420Release,
   V420_ENDPOINTS,
@@ -234,6 +245,7 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
   const diagCsrfHeaders = {"X-Requested-With": "XMLHttpRequest"};
   const requireDiagnosticsExtension = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2);
   const requireDiagnosticsActiveCatalog = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 3);
+  const requireSopExtension = isV439Release(this.config.storageExpectedRelease);
   const mapFileName = "regression-region.pmtiles";
   const certFileName = "regression-ephemeral-ca.pem";
   let preOcrCustom = false;
@@ -242,6 +254,8 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
   let preTrustCustom = false;
   let prePolicyCustom = false;
   let preDiagnosticsCustom = false;
+  let preSopCustom = false;
+  let sopSupported = false;
 
   try {
     await this.check({
@@ -258,15 +272,34 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       };
     });
 
-    const expectedTabCount = requireDiagnosticsExtension ? 8 : 7;
+    // Feature-detect v4.3.9+ Pluggable Organization SOP Extension so <=4.3.8 portals keep expecting
+    // 8/7 tabs while v4.3.9+ portals strictly validate the 9th SOP domain tab & endpoints.
+    const sopProbeRes = await page.context().request.get(
+      this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+      {headers: {Accept: "application/json"}},
+    ).catch(() => null);
+    if (sopProbeRes) {
+      const sopProbeStatus = sopProbeRes.status();
+      if (sopProbeStatus === 200) {
+        sopSupported = true;
+        const sopProbeBody: unknown = await sopProbeRes.json().catch(() => null);
+        preSopCustom = extractSopSource(sopProbeBody) === "custom";
+      }
+      await sopProbeRes.dispose();
+    }
+
+    const expectSopTab = requireSopExtension || sopSupported;
+    const expectedTabCount = expectSopTab ? 9 : requireDiagnosticsExtension ? 8 : 7;
     await this.check({
       scenario: "runtime-extensions",
       category: "viewer",
       action: "render /extensions accessible tabs and starter templates",
       target: "/extensions",
-      expected: requireDiagnosticsExtension
-        ? "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 8 domains (including Cargo NII WCO UFF and Predictive Maintenance Diagnostics), and downloadable OCR starter template ZIP"
-        : "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 7 domains (including Cargo NII WCO UFF disabled by default), and downloadable OCR starter template ZIP",
+      expected: expectSopTab
+        ? "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 9 domains (including Cargo NII WCO UFF, Predictive Maintenance Diagnostics, and Organization SOP), and downloadable OCR starter template ZIP"
+        : requireDiagnosticsExtension
+          ? "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 8 domains (including Cargo NII WCO UFF and Predictive Maintenance Diagnostics), and downloadable OCR starter template ZIP"
+          : "visible Pluggable Runtime Extensions & Regional Packs heading, ARIA tablist across 7 domains (including Cargo NII WCO UFF disabled by default), and downloadable OCR starter template ZIP",
     }, async () => {
       const status = await this.goto(page, "/extensions");
       const headingVisible = await page
@@ -281,9 +314,18 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         .getByTestId("extensions-tab-diagnostics")
         .isVisible()
         .catch(() => false);
-      // v4.3.0+ uses <OverflowTabs>: at standard desktop widths, trailing tabs (#7 UFF, #8 Diagnostics)
+      let sopTabVisible = !expectSopTab || await page
+        .locator('[data-testid="ext-tab-sop"], [data-testid="extensions-tab-sop"]')
+        .first()
+        .isVisible()
+        .catch(() => false) || await page
+        .getByRole("tab", {name: /SOP|Standard Operating|Triage|Playbook/i})
+        .first()
+        .isVisible()
+        .catch(() => false);
+      // v4.3.0+ uses <OverflowTabs>: at standard desktop widths, trailing tabs (#7 UFF, #8 Diagnostics, #9 SOP)
       // move into the accessible "⋯" overflow popover (ext-tabs-more-btn -> ext-more-item-<domain>).
-      if (!uffTabVisible || !diagnosticsTabVisible) {
+      if (!uffTabVisible || !diagnosticsTabVisible || !sopTabVisible) {
         const moreBtn = page.getByTestId("ext-tabs-more-btn");
         if (await moreBtn.isVisible().catch(() => false)) {
           await moreBtn.click().catch(() => undefined);
@@ -292,6 +334,17 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
           }
           if (!diagnosticsTabVisible) {
             diagnosticsTabVisible = await page.getByTestId("ext-more-item-diagnostics").isVisible().catch(() => false);
+          }
+          if (!sopTabVisible) {
+            sopTabVisible = await page
+              .locator('[data-testid="ext-more-item-sop"], [data-testid="extensions-more-item-sop"]')
+              .first()
+              .isVisible()
+              .catch(() => false) || await page
+              .getByRole("menuitem", {name: /SOP|Standard Operating|Triage|Playbook/i})
+              .first()
+              .isVisible()
+              .catch(() => false);
           }
           await page.keyboard.press("Escape").catch(() => undefined);
         }
@@ -302,11 +355,11 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
       const tplBytes = tplRes.ok() ? (await tplRes.body()).length : 0;
       await tplRes.dispose();
       const passed = status >= 200 && status < 400 && headingVisible && tabCount === expectedTabCount &&
-        uffTabVisible && diagnosticsTabVisible && tplBytes > 100;
+        uffTabVisible && diagnosticsTabVisible && sopTabVisible && tplBytes > 100;
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "runtime-extensions-ui-failed");
       return {
         passed,
-        observed: `HTTP ${status}; heading=${headingVisible}; tabs=${tabCount}/${expectedTabCount}; uffTab=${uffTabVisible}; diagTab=${diagnosticsTabVisible}; templateZipBytes=${tplBytes}`,
+        observed: `HTTP ${status}; heading=${headingVisible}; tabs=${tabCount}/${expectedTabCount}; uffTab=${uffTabVisible}; diagTab=${diagnosticsTabVisible}; sopTab=${sopTabVisible}; templateZipBytes=${tplBytes}`,
         evidence,
       };
     });
@@ -1230,6 +1283,308 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         };
       });
     }
+
+    // v4.3.9+ Pluggable Organization SOP Extension (GET/POST/DELETE /sensorhub/oscar/extensions/sop + UI)
+    if (expectSopTab) {
+      await this.check({
+        scenario: "runtime-extensions",
+        category: "sop",
+        action: "verify Pluggable Organization SOP Extension default pack, template download, malformed/XSS 400 rejection, custom upload, DELETE/reset restoration, /extensions SOP tab, and Help (?) Triage Playbook & Org SOP viewer",
+        target: `${SOP_EXTENSION_ENDPOINTS.active}, ${SOP_EXTENSION_ENDPOINTS.template}, /extensions?tab=sop, and Help (?)`,
+        expected: "GET /sop returns HTTP 200 source='default' with 6 required triage scenarios and 11 dispositionGuidance codes (1-11); GET /sop/template returns valid JSON; malformed JSON and <script> XSS return HTTP 400 with zero mutation; valid custom SOP activates source='custom' with organizationName; DELETE/reset restores source='default'; /extensions SOP tab and Help (?) Triage Playbook & Org SOP viewer render cleanly with 0 page errors",
+      }, async () => {
+        const fetchSopObs = async (path: string): Promise<SopExtHttpObservation> => {
+          const res = await page.context().request.get(this.viewerUrl(path), {
+            headers: {Accept: "application/json"},
+          });
+          const status = res.status();
+          const rawText = await res.text().catch(() => "");
+          await res.dispose();
+          let body: unknown = null;
+          if (rawText) {
+            try {
+              body = JSON.parse(rawText);
+            } catch {
+              body = null;
+            }
+          }
+          return {status, body, rawText};
+        };
+
+        const resetSopToDefault = async (): Promise<SopExtHttpObservation> => {
+          const delRes = await page.context().request.delete(
+            this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+            {headers: {...extHeaders, Accept: "application/json"}},
+          );
+          const delStatus = delRes.status();
+          const delText = await delRes.text().catch(() => "");
+          await delRes.dispose();
+          if (delStatus !== 404 && delStatus !== 405) {
+            let delBody: unknown = null;
+            if (delText) {
+              try {
+                delBody = JSON.parse(delText);
+              } catch {
+                delBody = null;
+              }
+            }
+            return {status: delStatus, body: delBody, rawText: delText};
+          }
+          const resetRes = await page.context().request.post(
+            this.viewerUrl(SOP_EXTENSION_ENDPOINTS.reset),
+            {
+              headers: {...extHeaders, Accept: "application/json", "Content-Type": "application/json"},
+              data: {},
+            },
+          );
+          const resetStatus = resetRes.status();
+          const resetText = await resetRes.text().catch(() => "");
+          await resetRes.dispose();
+          let resetBody: unknown = null;
+          if (resetText) {
+            try {
+              resetBody = JSON.parse(resetText);
+            } catch {
+              resetBody = null;
+            }
+          }
+          return {status: resetStatus, body: resetBody, rawText: resetText};
+        };
+
+        const [initialGet, templateGet] = await Promise.all([
+          fetchSopObs(SOP_EXTENSION_ENDPOINTS.active),
+          fetchSopObs(SOP_EXTENSION_ENDPOINTS.template),
+        ]);
+
+        const malformedRes = await page.context().request.post(
+          this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+          {
+            headers: {...extHeaders, Accept: "application/json", "Content-Type": "application/json"},
+            data: Buffer.from(MALFORMED_SOP_JSON_PAYLOAD, "utf8"),
+          },
+        );
+        const malformedJsonPostStatus = malformedRes.status();
+        await malformedRes.dispose();
+
+        const xssPack = buildXssSopPack(templateGet.body ?? initialGet.body);
+        const xssRes = await page.context().request.post(
+          this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+          {
+            headers: {...extHeaders, Accept: "application/json", "Content-Type": "application/json"},
+            data: Buffer.from(JSON.stringify(xssPack), "utf8"),
+          },
+        );
+        const xssPayloadPostStatus = xssRes.status();
+        await xssRes.dispose();
+
+        const postInvalidGet = await fetchSopObs(SOP_EXTENSION_ENDPOINTS.active);
+
+        let customUploadPost: SopExtHttpObservation | undefined;
+        let afterCustomUploadGet: SopExtHttpObservation | undefined;
+        let resetOrDeleteResponse: SopExtHttpObservation | undefined;
+        let afterResetGet: SopExtHttpObservation | undefined;
+
+        if (!preSopCustom) {
+          let uploadedCustomSop = false;
+          let resetCompleted = false;
+          try {
+            const customPack = buildValidCustomSopPack(
+              templateGet.body ?? initialGet.body,
+              SOP_CANARY_ORGANIZATION_NAME,
+            );
+            uploadedCustomSop = true;
+            const upRes = await page.context().request.post(
+              this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+              {
+                headers: {...extHeaders, Accept: "application/json", "Content-Type": "application/json"},
+                data: Buffer.from(JSON.stringify(customPack), "utf8"),
+              },
+            );
+            const upStatus = upRes.status();
+            const upText = await upRes.text().catch(() => "");
+            await upRes.dispose();
+            let upBody: unknown = null;
+            if (upText) {
+              try {
+                upBody = JSON.parse(upText);
+              } catch {
+                upBody = null;
+              }
+            }
+            customUploadPost = {status: upStatus, body: upBody, rawText: upText};
+
+            afterCustomUploadGet = await fetchSopObs(SOP_EXTENSION_ENDPOINTS.active);
+
+            resetOrDeleteResponse = await resetSopToDefault();
+            afterResetGet = await fetchSopObs(SOP_EXTENSION_ENDPOINTS.active);
+            if (
+              (resetOrDeleteResponse.status === 200 || resetOrDeleteResponse.status === 204) &&
+              afterResetGet.status === 200 &&
+              extractSopSource(afterResetGet.body) === "default"
+            ) {
+              resetCompleted = true;
+            }
+          } finally {
+            if (uploadedCustomSop && !resetCompleted) {
+              await resetSopToDefault().catch(() => undefined);
+            }
+          }
+        }
+
+        // Playwright UI checks: /extensions SOP tab & Help (?) Triage Playbook & Org SOP viewer
+        const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+        const extensionsNavStatus = await this.goto(page, "/extensions?tab=sop");
+        let extensionsSopTabVisible = await page
+          .locator('[data-testid="ext-tab-sop"], [data-testid="extensions-tab-sop"]')
+          .first()
+          .waitFor({state: "visible", timeout: 5_000})
+          .then(() => true)
+          .catch(() => false);
+        if (!extensionsSopTabVisible) {
+          extensionsSopTabVisible = await page
+            .getByRole("tab", {name: /SOP|Standard Operating|Triage|Playbook/i})
+            .first()
+            .isVisible()
+            .catch(() => false);
+        }
+        if (!extensionsSopTabVisible) {
+          const moreBtn = page.getByTestId("ext-tabs-more-btn");
+          if (await moreBtn.isVisible().catch(() => false)) {
+            await moreBtn.click().catch(() => undefined);
+            const moreSopItem = page
+              .locator('[data-testid="ext-more-item-sop"], [data-testid="extensions-more-item-sop"]')
+              .first();
+            if (await moreSopItem.isVisible().catch(() => false)) {
+              extensionsSopTabVisible = true;
+              await moreSopItem.click().catch(() => undefined);
+            } else {
+              const roleMenuItem = page
+                .getByRole("menuitem", {name: /SOP|Standard Operating|Triage|Playbook/i})
+                .first();
+              if (await roleMenuItem.isVisible().catch(() => false)) {
+                extensionsSopTabVisible = true;
+                await roleMenuItem.click().catch(() => undefined);
+              } else {
+                await page.keyboard.press("Escape").catch(() => undefined);
+              }
+            }
+          }
+        } else {
+          const sopTabEl = page
+            .locator('[data-testid="ext-tab-sop"], [data-testid="extensions-tab-sop"]')
+            .first();
+          if (await sopTabEl.isVisible().catch(() => false)) {
+            await sopTabEl.click().catch(() => undefined);
+          } else {
+            await page
+              .getByRole("tab", {name: /SOP|Standard Operating|Triage|Playbook/i})
+              .first()
+              .click()
+              .catch(() => undefined);
+          }
+        }
+
+        let extensionsSopPanelVisible = await page
+          .locator('[data-testid="sop-extension-panel"], [data-testid="sop-extension-tab-panel"], [data-testid="extensions-panel-sop"], [data-testid="ext-panel-sop"]')
+          .first()
+          .waitFor({state: "visible", timeout: 8_000})
+          .then(() => true)
+          .catch(() => false);
+        if (!extensionsSopPanelVisible) {
+          const extBodyText = await page.evaluate(() => document.body?.innerText || "");
+          extensionsSopPanelVisible =
+            /Standard Operating Procedure|Organization SOP|Triage Playbook/i.test(extBodyText) &&
+            /Template|Upload|Default/i.test(extBodyText);
+        }
+
+        let helpDialogOpened = false;
+        let helpSopViewerVisible = false;
+        const helpBtn = page.getByTestId("navbar-help-button");
+        if (await helpBtn.isVisible().catch(() => false)) {
+          await helpBtn.click().catch(() => undefined);
+          const helpDialog = page.locator('[role="dialog"]').first();
+          helpDialogOpened = await helpDialog
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+          if (helpDialogOpened) {
+            const directHelpSopTab = helpDialog
+              .locator('[data-testid="help-tab-sop"], [data-testid="help-tab-triage"], [data-testid="help-tab-playbook"]')
+              .first();
+            const roleHelpSopTab = helpDialog
+              .getByRole("tab", {name: /Triage|Playbook|SOP/i})
+              .first();
+            if (await directHelpSopTab.isVisible().catch(() => false)) {
+              await directHelpSopTab.click().catch(() => undefined);
+            } else if (await roleHelpSopTab.isVisible().catch(() => false)) {
+              await roleHelpSopTab.click().catch(() => undefined);
+            } else {
+              const helpMoreBtn = helpDialog.getByTestId("help-tabs-more-btn");
+              if (await helpMoreBtn.isVisible().catch(() => false)) {
+                await helpMoreBtn.click().catch(() => undefined);
+                const helpMoreItem = page
+                  .locator('[data-testid^="help-more-item-"]')
+                  .filter({hasText: /Triage|Playbook|SOP/i})
+                  .first();
+                if (await helpMoreItem.isVisible().catch(() => false)) {
+                  await helpMoreItem.click().catch(() => undefined);
+                } else {
+                  await page.keyboard.press("Escape").catch(() => undefined);
+                }
+              }
+            }
+
+            helpSopViewerVisible = await helpDialog
+              .locator('[data-testid="help-sop-playbook-panel"], [data-testid="help-sop-playbook"], [data-testid="help-sop-viewer"], [data-testid="help-triage-playbook"], [data-testid="sop-playbook-viewer"]')
+              .first()
+              .waitFor({state: "visible", timeout: 5_000})
+              .then(() => true)
+              .catch(() => false);
+            if (!helpSopViewerVisible) {
+              const helpText = await helpDialog.innerText().catch(() => "");
+              helpSopViewerVisible =
+                /Triage Playbook|Organization SOP|Standard Operating Procedure/i.test(helpText) &&
+                /Neutron|Gamma|Disposition/i.test(helpText);
+            }
+            await page.keyboard.press("Escape").catch(() => undefined);
+            await helpDialog.waitFor({state: "hidden", timeout: 3_000}).catch(() => undefined);
+          }
+        }
+        const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
+
+        const assessment = assessSopRuntimeExtension({
+          initialGet,
+          templateGet,
+          malformedJsonPostStatus,
+          xssPayloadPostStatus,
+          postInvalidGet,
+          ...(preSopCustom ? {preservedPreExistingCustom: true} : {}),
+          expectedCustomOrganizationName: SOP_CANARY_ORGANIZATION_NAME,
+          ...(customUploadPost !== undefined ? {customUploadPost} : {}),
+          ...(afterCustomUploadGet !== undefined ? {afterCustomUploadGet} : {}),
+          ...(resetOrDeleteResponse !== undefined ? {resetOrDeleteResponse} : {}),
+          ...(afterResetGet !== undefined ? {afterResetGet} : {}),
+          ui: {
+            extensionsNavStatus,
+            extensionsSopTabVisible,
+            extensionsSopPanelVisible,
+            helpDialogOpened,
+            helpSopViewerVisible,
+            newPageErrors: afterPageErrors - beforePageErrors,
+          },
+        });
+        const evidence = assessment.passed
+          ? ""
+          : await this.screenshotOnFailure(page, "runtime-extensions-sop-failed");
+        return {
+          passed: assessment.passed,
+          observed: assessment.failures.length > 0
+            ? `${assessment.summary}; failures=${assessment.failures.join(" | ")}`
+            : assessment.summary,
+          evidence,
+        };
+      });
+    }
   } finally {
     if (!preOcrCustom) {
       await page.context().request.post(this.viewerUrl("/sensorhub/oscar/extensions/ocr/action"), {
@@ -1269,6 +1624,20 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
         data: {action: "reset"},
       }).then(r => r.dispose()).catch(() => {});
     }
+    if ((requireSopExtension || sopSupported) && !preSopCustom) {
+      const delRes = await page.context().request.delete(
+        this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+        {headers: {...extHeaders, Accept: "application/json"}},
+      ).catch(() => null);
+      const delStatus = delRes ? delRes.status() : 0;
+      if (delRes) await delRes.dispose().catch(() => {});
+      if (delStatus === 404 || delStatus === 405) {
+        await page.context().request.post(
+          this.viewerUrl(SOP_EXTENSION_ENDPOINTS.reset),
+          {headers: {...extHeaders, "Content-Type": "application/json"}, data: {}},
+        ).then(r => r.dispose()).catch(() => {});
+      }
+    }
   }
 
   await this.check({
@@ -1285,16 +1654,29 @@ export async function runtimeExtensions(this: ScenarioRunnerHost): Promise<void>
     const st = res.ok() ? (await res.json()) as Record<string, Record<string, unknown>> : {};
     const code = res.status();
     await res.dispose();
+    let sopSourceAfterReset: string | null = null;
+    let sopOk = true;
+    if ((requireSopExtension || sopSupported) && !preSopCustom) {
+      const sopRes = await page.context().request.get(
+        this.viewerUrl(SOP_EXTENSION_ENDPOINTS.active),
+        {headers: {Accept: "application/json"}},
+      );
+      const sopBody: unknown = sopRes.ok() ? await sopRes.json().catch(() => null) : null;
+      const sopCode = sopRes.status();
+      await sopRes.dispose();
+      sopSourceAfterReset = extractSopSource(sopBody);
+      sopOk = sopCode === 200 && sopSourceAfterReset === "default";
+    }
     const ocrOk = preOcrCustom || st.ocr?.customActive === false;
     const mapsOk = preMapsCustom || st.maps?.customActive === false;
     const specOk = preSpecCustom || st.spectroscopy?.customActive === false;
     const trustOk = preTrustCustom || st.trustedCerts?.customActive === false;
     const polOk = prePolicyCustom || st.policyPacks?.customActive === false;
     const diagOk = !requireDiagnosticsExtension || preDiagnosticsCustom || st.diagnostics?.customActive === false;
-    const passed = code === 200 && ocrOk && mapsOk && specOk && trustOk && polOk && diagOk;
+    const passed = code === 200 && ocrOk && mapsOk && specOk && trustOk && polOk && diagOk && sopOk;
     return {
       passed,
-      observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}${requireDiagnosticsExtension ? `; diagnostics=${String(st.diagnostics?.customActive)}` : ""}`,
+      observed: `HTTP ${code}; ocr=${String(st.ocr?.customActive)}; maps=${String(st.maps?.customActive)}; spec=${String(st.spectroscopy?.customActive)}; trust=${String(st.trustedCerts?.customActive)}; policy=${String(st.policyPacks?.customActive)}${requireDiagnosticsExtension ? `; diagnostics=${String(st.diagnostics?.customActive)}` : ""}${requireSopExtension || sopSupported ? `; sopSource=${String(sopSourceAfterReset ?? (preSopCustom ? "preserved-custom" : "unknown"))}` : ""}`,
     };
   });
 

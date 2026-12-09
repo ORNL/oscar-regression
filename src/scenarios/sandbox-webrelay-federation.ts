@@ -213,11 +213,18 @@ import {
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
 import {
+  assessCoachActiveLabPersistence,
+  assessDistinctSpotlightLabels,
+  assessFreshSandboxBootProgress,
+  assessLab13LaneViewNavigation,
   assessPresenceSecurityChecks,
   assessSharedPresenceTeardown,
   assessSharedSandboxPresenceSnapshot,
+  assessTrainingCompletionPdf,
+  assessWelcomePrimerAndFourTrackLayout,
   hasSandboxPresenceFeature,
   isV430Release,
+  isV439AcademyRelease,
   type SandboxActiveStatusPayload,
   type SandboxPresenceSnapshot,
 } from "../academy-oracles.js";
@@ -350,6 +357,228 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         ]);
       }
 
+      await sbPage.getByTestId("navbar-sandbox-indicator").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      if (!(await sbPage.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+        await sbPage.getByTestId("navbar-training-coach-toggle").click();
+      }
+      await sbPage.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
+
+      const requireV439Academy = isV439AcademyRelease(this.config.storageExpectedRelease);
+      const detectedTrackBtnCount = await sbPage.locator('[data-testid^="training-track-btn-"]').count();
+      const verifyV439Academy = requireV439Academy || detectedTrackBtnCount >= 4;
+
+      if (verifyV439Academy) {
+        await this.check({
+          scenario: "training-sandbox",
+          category: "fresh-boot-zero-auto-verify-and-primer",
+          action: "verify fresh sandbox boots with 0 completed/verified labs, renders 3-step Welcome Primer, and exposes all 4 curriculum tracks",
+          target: `${sandboxBaseUrl}/`,
+          expected: "0/N completed labs on fresh boot (zero premature auto-verification), visible 3-step Welcome Primer, and 4 tracks (Operator Core, Supervisor Core, Admin Core, Optional Specialty)",
+        }, async () => {
+          // Wait briefly for initial /sandbox/active hydration so any premature auto-check regression manifests.
+          await sbPage.waitForTimeout(1_500);
+
+          const freshMetrics = await sbPage.evaluate(() => {
+            const progressWrap = document.querySelector('[data-testid="training-track-progress"]');
+            const progressEl = progressWrap?.querySelector("progress") as HTMLProgressElement | null;
+            const metaSpans = progressWrap
+              ? Array.from(progressWrap.querySelectorAll(".oscar-coach-progress-meta span"))
+                .map((el) => (el.textContent || "").trim())
+                .filter(Boolean)
+              : [];
+            const trackProgressText = metaSpans[0] ?? (progressWrap?.textContent || "").trim();
+            const overallProgressText = metaSpans[1] ?? "";
+            const chips = Array.from(document.querySelectorAll('[data-testid^="training-lab-chip-"]'));
+            let verifiedOrCompletedChipCount = 0;
+            for (const chip of chips) {
+              const cls = chip.className || "";
+              const hasCheckIcon = Boolean(
+                chip.querySelector('[data-testid="CheckCircleRoundedIcon"], [data-testid="CheckCircleIcon"], svg[data-testid*="Check"]'),
+              );
+              if (cls.includes("MuiChip-colorSuccess") || cls.includes("MuiChip-colorInfo") || hasCheckIcon) {
+                verifiedOrCompletedChipCount += 1;
+              }
+            }
+            const activeLabStatusText = (
+              document.querySelector('[data-testid="training-active-lab-status"]')?.textContent || ""
+            ).trim();
+
+            const dock = document.querySelector('[data-testid="training-coach-dock"]');
+            const primerEl = dock?.querySelector(
+              '[data-testid="training-welcome-primer"], [data-testid="training-coach-welcome-primer"], [data-testid="training-coach-primer"], [data-testid="coach-welcome-primer"], [data-testid*="primer"], [data-testid*="welcome"]',
+            ) ?? null;
+            let primerVisible = false;
+            let primerStepCount = 0;
+            if (primerEl) {
+              const rect = primerEl.getBoundingClientRect();
+              primerVisible = rect.width > 0 && rect.height > 0;
+              const explicitSteps = primerEl.querySelectorAll(
+                '[data-testid^="training-primer-step-"], [data-testid^="training-welcome-step-"], [data-testid^="coach-primer-step-"], [data-testid*="-step-"], li',
+              ).length;
+              primerStepCount = explicitSteps;
+              if (primerStepCount < 3) {
+                const txt = primerEl.textContent || "";
+                const numbered = txt.match(/(?:^|\s)[123][.):\s]/g);
+                if (numbered && numbered.length > primerStepCount) {
+                  primerStepCount = numbered.length;
+                }
+              }
+            }
+
+            const trackButtons = Array.from(document.querySelectorAll('[data-testid^="training-track-btn-"]')).map(
+              (btn) => ({
+                testId: btn.getAttribute("data-testid") || "",
+                label: (btn.textContent || "").replace(/\s+/g, " ").trim(),
+              }),
+            );
+
+            return {
+              trackProgressValue: progressEl ? Number(progressEl.value) : -1,
+              trackProgressText,
+              overallProgressText,
+              verifiedOrCompletedChipCount,
+              activeLabStatusText,
+              primerVisible,
+              primerStepCount,
+              trackButtons,
+            };
+          });
+
+          const bootProgress = assessFreshSandboxBootProgress({
+            trackProgressValue: freshMetrics.trackProgressValue,
+            trackProgressText: freshMetrics.trackProgressText,
+            ...(freshMetrics.overallProgressText ? {overallProgressText: freshMetrics.overallProgressText} : {}),
+            verifiedOrCompletedChipCount: freshMetrics.verifiedOrCompletedChipCount,
+            activeLabStatusText: freshMetrics.activeLabStatusText,
+          });
+          const primerAndTracks = assessWelcomePrimerAndFourTrackLayout({
+            primerVisible: freshMetrics.primerVisible,
+            primerStepCount: freshMetrics.primerStepCount,
+            trackButtons: freshMetrics.trackButtons,
+          });
+
+          const passed = bootProgress.passed && primerAndTracks.passed;
+          const evidence = passed
+            ? ""
+            : await this.screenshotOnFailure(sbPage, "training-sandbox-fresh-boot-primer-failed");
+          return {
+            passed,
+            observed: `boot=[${bootProgress.summary}] | primerAndTracks=[${primerAndTracks.summary}]`,
+            evidence,
+          };
+        });
+
+        await this.check({
+          scenario: "training-sandbox",
+          category: "v439-academy-ux-correctness",
+          action: "verify Lab 1.3 /lane-view binds DemoLane01 with zero 'Lane ID: null', sup-health renders 4 distinct spotlight labels, and Lab 1.4 persists across /event-details navigation",
+          target: `${sandboxBaseUrl}/lane-view, sup-health spotlights, and /event-details`,
+          expected: "Lab 1.3 loads DemoLane01 without 'Lane ID: null'; sup-health renders 4 distinct spotlight labels; navigating to /event-details from Lab 1.4 keeps Lab 1.4 active instead of resetting to Lab 1.1",
+        }, async () => {
+          // 1. Lab 1.3 -> Go to Lab Page -> /lane-view DemoLane01 (zero "Lane ID: null")
+          await sbPage.getByTestId("training-track-btn-operator").click();
+          const lab13Chip = sbPage.getByTestId("training-lab-chip-op-lane-map");
+          if (await lab13Chip.isVisible().catch(() => false)) {
+            await lab13Chip.click();
+          } else {
+            await sbPage.locator('[data-testid^="training-lab-chip-"]').filter({hasText: /^1\.3\b/}).first().click();
+          }
+          await sbPage.getByTestId("training-open-lab-page").click();
+          await sbPage.waitForURL((u) => u.pathname.includes("/lane-view"), {timeout: 12_000}).catch(() => {});
+          await sbPage.waitForFunction(
+            () => (document.body?.innerText || "").toLowerCase().includes("demolane01"),
+            {timeout: 10_000},
+          ).catch(() => {});
+          const lab13Url = sbPage.url();
+          const lab13PageText = await sbPage.evaluate(() => document.body?.innerText || "");
+          const lab13Assessment = assessLab13LaneViewNavigation({
+            navigatedUrl: lab13Url,
+            pageText: lab13PageText,
+            expectedLaneName: "DemoLane01",
+          });
+
+          // 2. Supervisor Subsystem Health (sup-health) renders 4 distinct spotlight labels
+          await sbPage.getByTestId("training-track-btn-supervisor").click();
+          const supHealthChip = sbPage.getByTestId("training-lab-chip-sup-health");
+          if (await supHealthChip.isVisible().catch(() => false)) {
+            await supHealthChip.click();
+          } else {
+            await sbPage.locator('[data-testid^="training-lab-chip-"]').filter({hasText: /Subsystem Health/i}).first().click();
+          }
+          await sbPage.getByTestId("training-active-lab-card").waitFor({state: "visible", timeout: 8_000});
+          const spotlightLabels = await sbPage
+            .locator('[data-testid="training-active-lab-card"] [data-testid="training-spotlight-btn"], [data-testid="training-active-lab-card"] [data-testid^="training-spotlight-btn-"]')
+            .allInnerTexts();
+          const spotlightAssessment = assessDistinctSpotlightLabels({
+            labId: "sup-health",
+            labels: spotlightLabels,
+            expectedCount: 4,
+          });
+
+          // 3. Coach Active-Lab Persistence: select Lab 1.4 -> navigate to /event-details -> Lab 1.4 stays active
+          await sbPage.getByTestId("training-track-btn-operator").click();
+          const lab14Chip = sbPage.getByTestId("training-lab-chip-op-2");
+          let beforeLabId = "op-2";
+          if (await lab14Chip.isVisible().catch(() => false)) {
+            await lab14Chip.click();
+          } else {
+            const fallback14 = sbPage.locator('[data-testid^="training-lab-chip-"]').filter({hasText: /^1\.4\b/}).first();
+            beforeLabId = (await fallback14.getAttribute("data-testid").catch(() => ""))?.replace("training-lab-chip-", "") ?? "";
+            await fallback14.click();
+          }
+          const beforeBadgeText = (
+            await sbPage.locator('[data-testid="training-active-lab-card"] .MuiChip-label').first().innerText().catch(() => "")
+          ).trim();
+
+          await sbPage.goto(`${sandboxBaseUrl}/event-details`, {
+            waitUntil: "domcontentloaded",
+            timeout: this.config.uiTimeoutMs,
+          });
+          await sbPage.getByTestId("navbar-sandbox-indicator").waitFor({state: "visible", timeout: this.config.uiTimeoutMs}).catch(() => {});
+          if (!(await sbPage.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+            await sbPage.getByTestId("navbar-training-coach-toggle").click().catch(() => {});
+          }
+          const coachVisibleAfterNav = await sbPage
+            .getByTestId("training-coach-dock")
+            .waitFor({state: "visible", timeout: 10_000})
+            .then(() => true)
+            .catch(() => false);
+          const afterBadgeText = coachVisibleAfterNav
+            ? (await sbPage.locator('[data-testid="training-active-lab-card"] .MuiChip-label').first().innerText().catch(() => "")).trim()
+            : "";
+          const afterLabId = coachVisibleAfterNav
+            ? await sbPage.evaluate(() => {
+              const filled = document.querySelector(
+                '[data-testid^="training-lab-chip-"].MuiChip-filled, [data-testid^="training-lab-chip-"].MuiChip-colorPrimary',
+              );
+              const tid = filled?.getAttribute("data-testid") || "";
+              return tid.startsWith("training-lab-chip-") ? tid.slice("training-lab-chip-".length) : "";
+            })
+            : "";
+
+          const persistenceAssessment = assessCoachActiveLabPersistence({
+            expectedLabBadge: "1.4",
+            forbiddenResetBadge: "1.1",
+            beforeBadgeText,
+            ...(beforeLabId ? {beforeLabId} : {}),
+            navigatedPathname: new URL(sbPage.url()).pathname,
+            afterBadgeText,
+            ...(afterLabId ? {afterLabId} : {}),
+            coachVisibleAfterNav,
+          });
+
+          const passed = lab13Assessment.passed && spotlightAssessment.passed && persistenceAssessment.passed;
+          const evidence = passed
+            ? ""
+            : await this.screenshotOnFailure(sbPage, "training-sandbox-v439-ux-correctness-failed");
+          return {
+            passed,
+            observed: `lab13=[${lab13Assessment.summary}] | spotlights=[${spotlightAssessment.summary}] | persistence=[${persistenceAssessment.summary}]`,
+            evidence,
+          };
+        });
+      }
+
       await this.check({
         scenario: "training-sandbox",
         category: "operator-academy-lab",
@@ -372,6 +601,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
             await sbPage.getByTestId("navbar-training-coach-toggle").click();
           }
           await sbPage.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
+          await sbPage.getByTestId("training-track-btn-operator").click();
           await sbPage.getByTestId("training-lab-chip-op-3").click();
           await sbPage.waitForURL((u) => u.pathname.includes("/event-log"), {timeout: 10_000});
           await sbPage.getByTestId("training-inject-norm_eml").click();
@@ -429,9 +659,11 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
       await this.check({
         scenario: "training-sandbox",
         category: "certificate-and-admin-split",
-        action: "verify watermarked PDF Completion Record export and Track 3 Split-Pane SensorHub Admin",
+        action: "verify watermarked PDF Completion Record export quality and Track 3 Split-Pane SensorHub Admin",
         target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`,
-        expected: "certificate endpoint returns valid PDF >= 4 KiB and Track 3 opens /sensorhub/admin iframe",
+        expected: verifyV439Academy
+          ? "certificate PDF starts with %PDF-, >= 4 KiB, contains TRAINING SANDBOX — NON-OPERATIONAL, omits stale OSCAR 4.0.0 and raw Markdown backticks, and Track 3 opens /sensorhub/admin iframe"
+          : "certificate endpoint returns valid PDF >= 4 KiB with TRAINING SANDBOX — NON-OPERATIONAL watermark and Track 3 opens /sensorhub/admin iframe",
       }, async () => {
         const certRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`, {
           headers: {
@@ -441,14 +673,39 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           data: {
             traineeName: "Regression Operator",
             completedLabs: [
-              {trackId: "operator", labId: "1.3", title: "NORM (Code 9999)", status: "verified"},
+              {
+                trackId: "operator",
+                labId: "1.3",
+                title: "Live Lane `DemoLane01` & NORM (Code 9999)",
+                status: "verified",
+              },
             ],
           },
         });
         const certStatus = certRes.status();
+        const certContentDisposition = certRes.headers()["content-disposition"] ?? null;
         const certBytes = certRes.ok() ? await certRes.body() : Buffer.alloc(0);
         await certRes.dispose();
-        const pdfValid = certStatus === 200 && certBytes.length >= 4096 && certBytes.subarray(0, 5).toString("ascii") === "%PDF-";
+
+        let certExtractedText = "";
+        if (certBytes.length >= 5 && certBytes.subarray(0, 5).toString("ascii") === "%PDF-") {
+          const pdfParser = new PDFParse({data: certBytes});
+          try {
+            const parsed = await pdfParser.getText();
+            certExtractedText = parsed.text ?? "";
+          } finally {
+            await pdfParser.destroy();
+          }
+        }
+        const pdfAssessment = assessTrainingCompletionPdf({
+          httpStatus: certStatus,
+          contentDisposition: certContentDisposition,
+          pdfBytes: certBytes,
+          extractedText: certExtractedText,
+          requireNoStale400Version: verifyV439Academy,
+          requireNoMarkdownBackticks: verifyV439Academy,
+          expectedSubstrings: ["Regression Operator", "DemoLane01"],
+        });
 
         await sbPage.getByTestId("training-track-btn-administrator").click();
         const splitBtn = sbPage.getByTestId("training-toggle-split-admin");
@@ -457,7 +714,18 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         await sbPage.getByTestId("sandbox-split-admin-shell").waitFor({state: "visible", timeout: 15_000});
         const iframeVisible = await sbPage.getByTestId("sandbox-admin-iframe").isVisible();
 
-        await sbPage.getByTestId("training-lab-chip-adm-5").click();
+        // In v4.3.9 4-track layout, WebRelay lab (adm-5) may reside in either Admin Core or Optional Specialty.
+        let adm5Chip = sbPage.getByTestId("training-lab-chip-adm-5");
+        if (!(await adm5Chip.isVisible().catch(() => false))) {
+          const specialtyTrackBtn = sbPage
+            .locator('[data-testid^="training-track-btn-"]:not([data-testid="training-track-btn-operator"]):not([data-testid="training-track-btn-supervisor"]):not([data-testid="training-track-btn-administrator"])')
+            .first();
+          if (await specialtyTrackBtn.isVisible().catch(() => false)) {
+            await specialtyTrackBtn.click();
+            adm5Chip = sbPage.getByTestId("training-lab-chip-adm-5");
+          }
+        }
+        await adm5Chip.click();
         await sbPage.waitForURL((u) => u.pathname.includes("/health"), {timeout: 10_000});
         await sbPage.getByTestId("training-inject-stage_webrelay_demo").click();
         await sbPage.waitForFunction(
@@ -469,11 +737,11 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         );
         const lab35Verified = true;
 
-        const passed = pdfValid && iframeVisible && lab35Verified;
+        const passed = pdfAssessment.passed && iframeVisible && lab35Verified;
         const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-admin-split-failed");
         return {
           passed,
-          observed: `certStatus=${certStatus}; certBytes=${certBytes.length}; splitAdminIframe=${iframeVisible}; lab35WebRelayVerified=${lab35Verified}`,
+          observed: `pdf=[${pdfAssessment.summary}]; splitAdminIframe=${iframeVisible}; lab35WebRelayVerified=${lab35Verified}`,
           evidence,
         };
       });
@@ -485,9 +753,13 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         await this.check({
           scenario: "training-sandbox",
           category: expect411Plus ? "guided-academy-23-labs" : "guided-academy-22-labs",
-          action: `verify holistic ${expectedTotalLabs}-lab (8/${expectedSupCount}/9) Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Lab 3.9 Release Channels`,
+          action: verifyV439Academy
+            ? `verify holistic ${expectedTotalLabs}+ lab 4-track Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Release Channels lab`
+            : `verify holistic ${expectedTotalLabs}-lab (8/${expectedSupCount}/9) Guided Academy UX: role scope, native progress bar, Key Terms accordion, Common Pitfalls, and Lab 3.9 Release Channels`,
           target: `${sandboxBaseUrl}/`,
-          expected: `tracks expose 8 Operator + ${expectedSupCount} Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades`,
+          expected: verifyV439Academy
+            ? `4 curriculum tracks expose >= ${expectedTotalLabs} total labs with >= 1 lab per track, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Release Channels lab covers Release Channels`
+            : `tracks expose 8 Operator + ${expectedSupCount} Supervisor + 9 Administrator labs, role scope + native <progress> + pitfalls + expandable Key Terms <dl> render cleanly, and Lab 3.9 covers Release Channels and 4.0.0+ upgrades`,
         }, async () => {
           await sbPage.getByTestId("training-track-btn-operator").click();
           const opCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
@@ -508,14 +780,35 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           await sbPage.getByTestId("training-track-btn-administrator").click();
           const admCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
 
-          await sbPage.getByTestId("training-lab-chip-adm-lifecycle").click();
+          let specialtyCount = 0;
+          const specialtyTrackBtn = sbPage
+            .locator('[data-testid^="training-track-btn-"]:not([data-testid="training-track-btn-operator"]):not([data-testid="training-track-btn-supervisor"]):not([data-testid="training-track-btn-administrator"])')
+            .first();
+          const hasSpecialtyTrack = await specialtyTrackBtn.isVisible().catch(() => false);
+          if (hasSpecialtyTrack) {
+            await specialtyTrackBtn.click();
+            specialtyCount = await sbPage.locator('[data-testid^="training-lab-chip-"]').count();
+          }
+
+          // Locate adm-lifecycle across Admin Core and Optional Specialty tracks.
+          let lifecycleChip = sbPage.getByTestId("training-lab-chip-adm-lifecycle");
+          if (!(await lifecycleChip.isVisible().catch(() => false))) {
+            await sbPage.getByTestId("training-track-btn-administrator").click();
+            lifecycleChip = sbPage.getByTestId("training-lab-chip-adm-lifecycle");
+          }
+          await lifecycleChip.click();
           const dockText = await sbPage.getByTestId("training-coach-dock").innerText();
-          const lifecycleCoversChannels = /Release Channel/i.test(dockText) && /4\.0\.0/i.test(dockText);
+          const lifecycleCoversChannels = verifyV439Academy
+            ? /Release Channel/i.test(dockText)
+            : /Release Channel/i.test(dockText) && /4\.0\.0/i.test(dockText);
+
+          const totalLabCount = opCount + supCount + admCount + specialtyCount;
+          const countsOk = verifyV439Academy
+            ? hasSpecialtyTrack && opCount >= 1 && supCount >= 1 && admCount >= 1 && specialtyCount >= 1 && totalLabCount >= expectedTotalLabs
+            : opCount === 8 && supCount === expectedSupCount && admCount === 9;
 
           const passed =
-            opCount === 8 &&
-            supCount === expectedSupCount &&
-            admCount === 9 &&
+            countsOk &&
             roleScopeVisible &&
             nativeProgressVisible &&
             pitfallsVisible &&
@@ -525,7 +818,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, `training-sandbox-${expectedTotalLabs}-labs-failed`);
           return {
             passed,
-            observed: `labCounts=${opCount}/${supCount}/${admCount}; roleScope=${roleScopeVisible}; progress=${nativeProgressVisible}; pitfalls=${pitfallsVisible}; keyTermsDt=${keyTermsDtCount}; lifecycleChannels=${lifecycleCoversChannels}`,
+            observed: `labCounts=${opCount}/${supCount}/${admCount}${hasSpecialtyTrack ? `/${specialtyCount}` : ""} (total=${totalLabCount}); roleScope=${roleScopeVisible}; progress=${nativeProgressVisible}; pitfalls=${pitfallsVisible}; keyTermsDt=${keyTermsDtCount}; lifecycleChannels=${lifecycleCoversChannels}`,
             evidence,
           };
         });
