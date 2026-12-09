@@ -1,4 +1,5 @@
 import {isWindowsReleasePath} from "./config.js";
+import {WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES} from "./metrics.js";
 
 export const WINDOWS_STOP_PRIMARY_COMPOSE_PROJECT = "oscar";
 export const WINDOWS_STOP_BRIDGE_PROJECTS = [
@@ -360,6 +361,7 @@ export function buildWindowsStopQuiescenceCommand(
   const ps = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Continue'",
+    ...WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES,
     `$releaseDir = '${escapedDir}'`,
     "$bat = Join-Path $releaseDir 'oscar.bat'",
     "if (-not (Test-Path -LiteralPath $bat)) { [Console]::Out.WriteLine('__STOP_EXIT__\t127'); [Console]::Out.WriteLine('__END__'); exit 0 }",
@@ -399,6 +401,7 @@ export function buildWindowsStartDeploymentCommand(releaseDirectory: string): st
   const ps = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Continue'",
+    ...WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES,
     `$releaseDir = '${escapedDir}'`,
     "$bat = Join-Path $releaseDir 'oscar.bat'",
     "& cmd.exe /c \"`\"$bat`\" start\"",
