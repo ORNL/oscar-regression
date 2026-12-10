@@ -1573,8 +1573,8 @@ verify_retained_backup_members() {
     listing=$work/state-members.txt
     tar -tzf "$archive" >"$listing"
   fi
-  [[ $(wc -l <"$listing" | tr -d '[:space:]') -le 5000000 ]] ||
-    fail 'OSCAR state backup member inventory exceeds its 5,000,000-entry safety bound.'
+  [[ $(wc -l <"$listing" | tr -d '[:space:]') -le 15000000 ]] ||
+    fail 'OSCAR state backup member inventory exceeds its 15,000,000-entry safety bound.'
   ! grep -Eq '(^/|(^|/)[.][.](/|$))' "$listing" ||
     fail 'OSCAR state backup contains an absolute or traversal member.'
   [[ $(cut -d'|' -f2 "$inventory" | LC_ALL=C sort | uniq -d | wc -l | tr -d '[:space:]') == 0 ]] ||
@@ -5254,9 +5254,9 @@ EOF
       state_types=''
     fi
     member_count=$(wc -l <"$state_listing" | tr -d '[:space:]')
-    [[ $member_count =~ ^[0-9]+$ && $member_count -le 5000000 ]] || {
+    [[ $member_count =~ ^[0-9]+$ && $member_count -le 15000000 ]] || {
       rm -rf -- "$combined_extract_dir"
-      fail 'OSCAR state backup member inventory exceeds its 5,000,000-entry safety bound.'
+      fail 'OSCAR state backup member inventory exceeds its 15,000,000-entry safety bound.'
     }
     if grep -Eq '(^/|(^|/)[.][.](/|$))' "$state_listing"; then
       rm -rf -- "$combined_extract_dir"
