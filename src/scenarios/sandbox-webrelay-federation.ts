@@ -627,14 +627,43 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
           await sbPage.getByTestId("training-lab-chip-op-3").click();
           await sbPage.waitForURL((u) => u.pathname.includes("/event-log"), {timeout: 10_000});
-          await sbPage.getByTestId("training-inject-norm_eml").click();
+
+          // Track staging triggers an initial 4.1s gamma_alarm on DemoLane01; if that pass is still
+          // active when the NORM button is clicked, /sandbox/inject legitimately returns HTTP 409
+          // ("An occupancy pass is already in progress"). Retry the button click until HTTP 200.
+          let injectAccepted = false;
+          for (let attempt = 1; attempt <= 6; attempt++) {
+            const injectRespPromise = sbPage
+              .waitForResponse(
+                (resp) =>
+                  resp.url().includes("/sensorhub/oscar/sandbox/inject") &&
+                  resp.request().method() === "POST",
+                {timeout: 8_000},
+              )
+              .catch(() => null);
+            await sbPage.getByTestId("training-inject-norm_eml").click();
+            const injectResp = await injectRespPromise;
+            if (injectResp && injectResp.ok()) {
+              injectAccepted = true;
+              break;
+            }
+            if (injectResp && injectResp.status() === 409 && attempt < 6) {
+              await sbPage.waitForTimeout(1_500);
+              continue;
+            }
+            if (!injectResp && attempt < 6) {
+              await sbPage.waitForTimeout(1_000);
+              continue;
+            }
+            break;
+          }
 
           let activeJson: {
             sandboxMode?: boolean;
             archiveEnabled?: boolean;
             verification?: {onlineLaneCount?: number; emlCode9999Count?: number};
           } = {};
-          const deadline = Date.now() + 20_000;
+          const deadline = Date.now() + 25_000;
           while (Date.now() < deadline) {
             const r = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/active`, {
               headers: {Accept: "application/json"},
@@ -661,6 +690,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           const navigatedToEventLog = sbPage.url().includes("/event-log");
 
           const passed =
+            injectAccepted &&
             activeJson.sandboxMode === true &&
             activeJson.archiveEnabled === false &&
             (activeJson.verification?.onlineLaneCount ?? 0) >= 1 &&
@@ -671,7 +701,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-operator-lab-failed");
           return {
             passed,
-            observed: `sandboxMode=${String(activeJson.sandboxMode)}; archiveEnabled=${String(activeJson.archiveEnabled)}; onlineLanes=${activeJson.verification?.onlineLaneCount ?? 0}; emlCode9999=${activeJson.verification?.emlCode9999Count ?? 0}; navigatedToEventLog=${navigatedToEventLog}; visibleCode9999=${visibleCode9999}; preloadWarnings=${preloadWarnings.length}`,
+            observed: `injectAccepted=${injectAccepted}; sandboxMode=${String(activeJson.sandboxMode)}; archiveEnabled=${String(activeJson.archiveEnabled)}; onlineLanes=${activeJson.verification?.onlineLaneCount ?? 0}; emlCode9999=${activeJson.verification?.emlCode9999Count ?? 0}; navigatedToEventLog=${navigatedToEventLog}; visibleCode9999=${visibleCode9999}; preloadWarnings=${preloadWarnings.length}`,
             evidence,
           };
         } finally {

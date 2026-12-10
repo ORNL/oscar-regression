@@ -1488,7 +1488,7 @@ append_quiesced_backup_member() {
   local snapshot result_sha result_bytes extra
   [[ $kind =~ ^(M|J|C|P|D)$ && -n $image ]] ||
     fail 'Quiesced retained backup expectation has an invalid member kind or image.'
-  [[ $member =~ ^files/videos/retained-media/v1/[A-Za-z0-9._/-]+$ &&
+  [[ $member =~ ^files/videos/retained-media/v[12]/[A-Za-z0-9._/-]+$ &&
      $member != *'/../'* && $member != */.. && $member != *'//' ]] ||
     fail 'Quiesced retained backup expectation has an unsafe member path.'
   snapshot=$(docker run --rm --network none --read-only --cap-drop ALL \
