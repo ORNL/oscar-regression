@@ -27,7 +27,7 @@ const execFileAsync = promisify(execFile);
  *    `EXPLAIN`, bind-mounted `/run/oscar-host-ipc` + `/sensorhub/oscar/host-admin/status` HTTP 200,
  *    `retained-media/v2` & sharded queue hygiene, and Nginx `client_body_buffer_size >= 512k`.
  * 3. On Windows host targets: read-only `runtime.json`, S4U `OSCAR-WslMaintenance` / `OSCAR-WSL-BootStart`,
- *    `wsl-native` `ext4.vhdx` `SparseFile` + admin-only ACL, `[interop] enabled=false`, `"icc": false`,
+ *    `wsl-native` safe non-sparse `ext4.vhdx` + admin-only ACL, `[interop] enabled=false`, `"icc": false`,
  *    and Windows `/health?tab=infrastructure` SCADA telemetry verification.
  */
 export async function runGelato44DiagnosticsChecks(
@@ -172,9 +172,9 @@ export async function runGelato44DiagnosticsChecks(
     await this.check({
       scenario: "subsystem-diagnostics",
       category: "scada-hardening",
-      action: "verify v4.4.0 Windows runtime.json, S4U WSL maintenance tasks, wsl-native VHDX sparse/ACL & interop/icc hardening, and Windows SCADA /health telemetry",
+      action: "verify v4.4.2 Windows runtime.json, S4U WSL maintenance tasks, wsl-native non-sparse VHDX/ACL & interop/icc hardening, and Windows SCADA /health telemetry",
       target: `${this.config.oscarSshTarget} (%ProgramData%\\OSCAR\\runtime.json)`,
-      expected: "runtime.json reports wsl-native or docker-desktop, OSCAR-WslMaintenance runs as non-SYSTEM S4U Ready/Running, wsl-native enforces OSCAR-WSL-BootStart S4U + SparseFile admin-only ext4.vhdx + [interop] enabled=false + icc=false, and Windows host-health /health cards match active runtime",
+      expected: "runtime.json reports wsl-native or docker-desktop, OSCAR-WslMaintenance runs as non-SYSTEM S4U Ready/Running, wsl-native enforces OSCAR-WSL-BootStart S4U + safe non-sparse admin-only ext4.vhdx + [interop] enabled=false + icc=false, and Windows host-health /health cards match active runtime",
     }, async () => {
       const sshTarget = this.config.oscarSshTarget!;
       const encodedCmd = buildWindowsGelatoRuntimeProbeCommand(this.config.oscarReleaseDirectory!);

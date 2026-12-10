@@ -1405,8 +1405,8 @@ export function assessWindowsGelatoRuntime(
     if (!probe.vhdxPathPresent) {
       failures.push(`OSCAR-Linux ext4.vhdx not found for distro '${probe.wslDistro || "OSCAR-Linux"}'`);
     } else {
-      if (probe.vhdxSparse !== true) {
-        failures.push(`ext4.vhdx SparseFile attribute must be true, got ${String(probe.vhdxSparse)}`);
+      if (probe.vhdxSparse !== false) {
+        failures.push(`ext4.vhdx SparseFile attribute must be false (safe non-sparse dynamic VHDX on WSL 2.5.6+/2.7.x), got ${String(probe.vhdxSparse)}`);
       }
       if (probe.vhdxAclReadError) {
         failures.push(`unable to verify ext4.vhdx admin-only ACL: ${probe.vhdxAclReadError}`);
@@ -1436,8 +1436,8 @@ export function assessWindowsGelatoRuntime(
     if (!isNonNegativeInteger(probe.hostHealthWslVhdxBytes) || probe.hostHealthWslVhdxBytes <= 0) {
       failures.push(`Windows host-health must expose positive wslVhdxBytes, got ${String(probe.hostHealthWslVhdxBytes)}`);
     }
-    if (probe.runtime === "wsl-native" && probe.hostHealthWslVhdxSparse !== true) {
-      failures.push(`wsl-native host-health must report wslVhdxSparse=true, got ${String(probe.hostHealthWslVhdxSparse)}`);
+    if (probe.runtime === "wsl-native" && probe.hostHealthWslVhdxSparse !== false) {
+      failures.push(`wsl-native host-health must report wslVhdxSparse=false (safe non-sparse dynamic VHDX), got ${String(probe.hostHealthWslVhdxSparse)}`);
     }
     if (probe.renderedMetricTestIds) {
       const rendered = new Set(probe.renderedMetricTestIds);

@@ -746,7 +746,7 @@ test("#257 Windows Gelato runtime probe command, parser, and assessor enforce ws
     wslBootStartTaskState: "Ready",
     wslBootStartTaskUserId: "LABHOST\\oscar-admin",
     vhdxPathPresent: true,
-    vhdxSparse: true,
+    vhdxSparse: false,
     vhdxUsersAcePresent: false,
     vhdxAclReadError: null,
     wslConfInteropDisabled: true,
@@ -759,7 +759,7 @@ test("#257 Windows Gelato runtime probe command, parser, and assessor enforce ws
     hostHealthAvailable: true,
     hostHealthContainerRuntime: "windows-wsl-native",
     hostHealthWslVhdxBytes: 24 * 1024 ** 3,
-    hostHealthWslVhdxSparse: true,
+    hostHealthWslVhdxSparse: false,
     hostHealthVmmemWslBytes: 3 * 1024 ** 3,
     renderedMetricTestIds: [
       V440_SCADA_METRIC_TESTIDS.runtime,
@@ -769,19 +769,19 @@ test("#257 Windows Gelato runtime probe command, parser, and assessor enforce ws
   });
   assert.equal(passRes.passed, true, passRes.summary);
 
-  // Rejects SYSTEM principal, non-sparse VHDX, BUILTIN\Users ACE, interop enabled, icc=true, and runtime mismatch
+  // Rejects SYSTEM principal, unsafe sparse VHDX, BUILTIN\Users ACE, interop enabled, icc=true, and runtime mismatch
   const failRes = assessWindowsGelatoRuntime({
     ...parsed,
     wslMaintenanceTaskUserId: "NT AUTHORITY\\SYSTEM",
     wslBootStartTaskUserId: "SYSTEM",
-    vhdxSparse: false,
+    vhdxSparse: true,
     vhdxUsersAcePresent: true,
     wslConfInteropDisabled: false,
     dockerDaemonIccFalse: false,
     hostHealthAvailable: true,
     hostHealthContainerRuntime: "windows-docker-desktop",
     hostHealthWslVhdxBytes: 24 * 1024 ** 3,
-    hostHealthWslVhdxSparse: false,
+    hostHealthWslVhdxSparse: true,
     renderedMetricTestIds: [V440_SCADA_METRIC_TESTIDS.runtime],
   });
   assert.equal(failRes.passed, false);
