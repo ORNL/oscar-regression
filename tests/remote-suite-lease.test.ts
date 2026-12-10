@@ -119,13 +119,14 @@ test("remote lease refuses a symlinked release directory before creating the loc
   }
 });
 
-test("windows lease PowerShell polls release signal, parent SSH liveness, async stdin EOF, and max TTL without blocking ReadLine", () => {
+test("windows lease PowerShell polls release signal, parent and grandparent SSH liveness, and max TTL without blocking Console.In", () => {
   const token = "a".repeat(64);
   const script = windowsLeasePowerShell("C:\\oscar\\3.12.0-rc1\\oscar-3.11.15", token);
   assert.match(script, /FileShare\]::None/);
   assert.match(script, /release-.*\+.*\.signal/);
   assert.match(script, /ParentProcessId/);
-  assert.match(script, /ReadLineAsync\(\)/);
+  assert.match(script, /watchedPids/);
   assert.match(script, /AddHours\(4\)/);
   assert.doesNotMatch(script, /ReadLine\(\)/);
+  assert.doesNotMatch(script, /ReadLineAsync\(\)/);
 });
