@@ -817,3 +817,21 @@ test("#177 assessVisualRuleEditorUi validates 20 rules, switches, bounded numeri
   assert.equal(fail.passed, false);
   assert.equal(fail.failures.length, 4);
 });
+
+test("#271 validateHostAdminStatusPayload allows wsl-vhdx-compact only on Windows hosts", () => {
+  const basePayload = {
+    schemaVersion: 1,
+    agentActive: true,
+    busy: false,
+    supportedActions: [...HOST_ADMIN_ALLOWED_ACTIONS, "wsl-vhdx-compact"],
+    recentTasks: [],
+    latestByAction: {},
+  };
+  const winRes = validateHostAdminStatusPayload({...basePayload, hostOs: "windows"});
+  assert.equal(winRes.valid, true, winRes.violations.join(" | "));
+  assert.equal(winRes.supportedActionCount, HOST_ADMIN_ALLOWED_ACTIONS.length + 1);
+
+  const linuxRes = validateHostAdminStatusPayload({...basePayload, hostOs: "linux"});
+  assert.equal(linuxRes.valid, false);
+  assert.ok(linuxRes.violations.some((v) => v.includes("wsl-vhdx-compact") && v.includes("linux")));
+});

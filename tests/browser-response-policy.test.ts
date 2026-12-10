@@ -127,3 +127,27 @@ test("BrowserHarness.withExpectedDisruptionPhase unwinds depth on throw and stor
     "expected storage.ts to wrap stage-lifecycle-witness, restart, backup, restore-drill, and windows-stop-quiescence disruption phases with withExpectedDisruptionPhase",
   );
 });
+
+test("isExpectedHistoricalClipMiss handles nested paths, ISO-T timestamps, +/-1 day pre-roll, and never masks same-day misses", () => {
+  const expected = new Set<string>(["2025-11-15"]);
+  const today = "2026-12-10";
+  // Standard flat path and nested lane/camera path with ISO-T timestamp
+  assert.equal(
+    isExpectedHistoricalClipMiss(baseUrl, "GET", 404, `${baseUrl}/sensorhub/buckets/videos/clips/Lane01/2025-11-15_12-00-00.mp4`, expected, today),
+    true,
+  );
+  assert.equal(
+    isExpectedHistoricalClipMiss(baseUrl, "GET", 404, `${baseUrl}/sensorhub/buckets/videos/clips/Lane01/Cam01/2025-11-14T23-59-55Z.mp4`, expected, today),
+    true,
+  );
+  // Outside +/-1 day window fails closed
+  assert.equal(
+    isExpectedHistoricalClipMiss(baseUrl, "GET", 404, `${baseUrl}/sensorhub/buckets/videos/clips/Lane01/2025-11-12_12-00-00.mp4`, expected, today),
+    false,
+  );
+  // Same-day live clip miss NEVER masked even if today is in expected set
+  assert.equal(
+    isExpectedHistoricalClipMiss(baseUrl, "GET", 404, `${baseUrl}/sensorhub/buckets/videos/clips/Lane01/2026-12-10_08-00-00.mp4`, new Set<string>([today]), today),
+    false,
+  );
+});
