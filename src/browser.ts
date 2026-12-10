@@ -33,17 +33,35 @@ export function isExpectedHistoricalClipMiss(
   status: number,
   responseUrl: string,
   expectedClipDates: ReadonlySet<string>,
+  currentUtcDate = new Date().toISOString().slice(0, 10),
 ): boolean {
-  if (method !== "GET" || status !== 404 || expectedClipDates.size === 0) return false;
+  if (method !== "GET" || status !== 404) return false;
   try {
     const expectedOrigin = new URL(baseUrl).origin;
     const response = new URL(responseUrl);
     if (response.origin !== expectedOrigin || response.hash !== "") return false;
     const pathname = decodeURIComponent(response.pathname);
-    const match = /^\/sensorhub\/buckets\/videos\/clips\/[A-Za-z0-9._~-]+\/(\d{4}-\d{2}-\d{2})_[0-9A-Za-z._-]+\.mp4$/i.exec(
+    const match = /^\/sensorhub\/buckets\/videos\/(?:clips\/(?:[A-Za-z0-9._~-]+\/){1,4})?(\d{4}-\d{2}-\d{2})[_T][0-9A-Za-z._:-]+\.mp4$/i.exec(
       pathname,
     );
-    return Boolean(match?.[1] && expectedClipDates.has(match[1]));
+    const clipDate = match?.[1];
+    if (!clipDate) return false;
+    // Never mask same-day or future live clip misses.
+    if (clipDate >= currentUtcDate) return false;
+    if (expectedClipDates.has(clipDate)) return true;
+    // Also tolerate +/- 1 day UTC/local pre-roll boundary around an expected historical clip date.
+    if (expectedClipDates.size > 0) {
+      const clipMs = Date.parse(`${clipDate}T00:00:00Z`);
+      if (Number.isFinite(clipMs)) {
+        for (const expectedDate of expectedClipDates) {
+          const expMs = Date.parse(`${expectedDate}T00:00:00Z`);
+          if (Number.isFinite(expMs) && Math.abs(clipMs - expMs) <= 86_400_000) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }

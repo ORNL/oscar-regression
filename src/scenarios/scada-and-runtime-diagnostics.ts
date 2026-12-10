@@ -200,6 +200,10 @@ export async function runGelato44DiagnosticsChecks(
         hostHealthContainerRuntime: typeof hh?.containerRuntime === "string" ? hh.containerRuntime : null,
         hostHealthWslVhdxBytes: typeof hh?.wslVhdxBytes === "number" ? hh.wslVhdxBytes : null,
         hostHealthWslVhdxSparse: typeof hh?.wslVhdxSparse === "boolean" ? hh.wslVhdxSparse : null,
+        hostHealthWslVhdxExt4UsedBytes:
+          typeof hh?.wslVhdxExt4UsedBytes === "number" ? hh.wslVhdxExt4UsedBytes : null,
+        hostHealthWslVhdxSlackBytes:
+          typeof hh?.wslVhdxSlackBytes === "number" ? hh.wslVhdxSlackBytes : null,
         hostHealthVmmemWslBytes: typeof hh?.vmmemWslBytes === "number" ? hh.vmmemWslBytes : null,
         hostHealthDockerBackendRssBytes:
           typeof hh?.dockerBackendRssBytes === "number" ? hh.dockerBackendRssBytes : null,

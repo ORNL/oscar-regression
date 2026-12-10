@@ -844,4 +844,74 @@ test("Windows metrics & stop-quiescence SSH commands route docker through OSCAR-
     assert.ok(decoded.includes("wsl.exe -d $script:OscarWslDistro -u root -- docker"), "missing wsl.exe -u root docker routing");
     assert.ok(decoded.includes("^[A-Za-z0-9._-]{1,64}$"), "missing distro name validation");
   }
+
+  // Verify buildWindowsOscarMetricsCommand batches wsl-native Docker inspection into one wsl.exe call
+  const metricsDecoded = Buffer.from(buildWindowsOscarMetricsCommand().split(" ").at(-1)!, "base64").toString("utf16le");
+  assert.ok(
+    metricsDecoded.includes("if ($script:OscarDockerMode -eq 'wsl-native')"),
+    "expected wsl-native single-call batch branch in metrics command",
+  );
+  assert.ok(
+    metricsDecoded.includes("base64 -d | sh"),
+    "expected base64-encoded shell batch in wsl-native metrics command",
+  );
+});
+
+test("#271 assessWindowsGelatoRuntime validates wslVhdxExt4UsedBytes and wslVhdxSlackBytes", () => {
+  const okRes = assessWindowsGelatoRuntime({
+    runtimeJsonPresent: true,
+    runtime: "wsl-native",
+    wslDistro: "OSCAR-Linux",
+    installDir: "C:\\oscar\\4.4.3\\oscar-4.4.3",
+    wslMaintenanceTaskPresent: true,
+    wslMaintenanceTaskState: "Ready",
+    wslMaintenanceTaskUserId: "LABHOST\\oscar-admin",
+    wslBootStartTaskPresent: true,
+    wslBootStartTaskState: "Running",
+    wslBootStartTaskUserId: "LABHOST\\oscar-admin",
+    vhdxPathPresent: true,
+    vhdxSparse: false,
+    vhdxUsersAcePresent: false,
+    vhdxAclReadError: null,
+    wslConfInteropDisabled: true,
+    wslConfSystemdEnabled: true,
+    dockerDaemonIccFalse: true,
+    hostHealthAvailable: true,
+    hostHealthContainerRuntime: "windows-wsl-native",
+    hostHealthWslVhdxBytes: 88 * 1024 ** 3,
+    hostHealthWslVhdxSparse: false,
+    hostHealthWslVhdxExt4UsedBytes: 24 * 1024 ** 3,
+    hostHealthWslVhdxSlackBytes: 64 * 1024 ** 3,
+    hostHealthVmmemWslBytes: 4 * 1024 ** 3,
+  });
+  assert.equal(okRes.passed, true, okRes.failures.join(" | "));
+
+  const badExt4 = assessWindowsGelatoRuntime({
+    runtimeJsonPresent: true,
+    runtime: "wsl-native",
+    wslDistro: "OSCAR-Linux",
+    installDir: "C:\\oscar\\4.4.3\\oscar-4.4.3",
+    wslMaintenanceTaskPresent: true,
+    wslMaintenanceTaskState: "Ready",
+    wslMaintenanceTaskUserId: "LABHOST\\oscar-admin",
+    wslBootStartTaskPresent: true,
+    wslBootStartTaskState: "Running",
+    wslBootStartTaskUserId: "LABHOST\\oscar-admin",
+    vhdxPathPresent: true,
+    vhdxSparse: false,
+    vhdxUsersAcePresent: false,
+    vhdxAclReadError: null,
+    wslConfInteropDisabled: true,
+    wslConfSystemdEnabled: true,
+    dockerDaemonIccFalse: true,
+    hostHealthAvailable: true,
+    hostHealthContainerRuntime: "windows-wsl-native",
+    hostHealthWslVhdxBytes: 88 * 1024 ** 3,
+    hostHealthWslVhdxSparse: false,
+    hostHealthWslVhdxExt4UsedBytes: 0,
+    hostHealthWslVhdxSlackBytes: -5,
+    hostHealthVmmemWslBytes: 4 * 1024 ** 3,
+  });
+  assert.equal(badExt4.passed, false);
+  assert.ok(badExt4.failures.some((f) => f.includes("wslVhdxExt4UsedBytes")));
 });

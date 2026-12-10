@@ -1181,6 +1181,8 @@ export interface WindowsGelatoRuntimeProbe {
   hostHealthContainerRuntime?: string | null;
   hostHealthWslVhdxBytes?: number | null;
   hostHealthWslVhdxSparse?: boolean | null;
+  hostHealthWslVhdxExt4UsedBytes?: number | null;
+  hostHealthWslVhdxSlackBytes?: number | null;
   hostHealthVmmemWslBytes?: number | null;
   hostHealthDockerBackendRssBytes?: number | null;
   renderedMetricTestIds?: readonly string[];
@@ -1438,6 +1440,18 @@ export function assessWindowsGelatoRuntime(
     }
     if (probe.runtime === "wsl-native" && probe.hostHealthWslVhdxSparse !== false) {
       failures.push(`wsl-native host-health must report wslVhdxSparse=false (safe non-sparse dynamic VHDX), got ${String(probe.hostHealthWslVhdxSparse)}`);
+    }
+    if (probe.hostHealthWslVhdxExt4UsedBytes !== undefined && probe.hostHealthWslVhdxExt4UsedBytes !== null) {
+      if (!isNonNegativeInteger(probe.hostHealthWslVhdxExt4UsedBytes) || probe.hostHealthWslVhdxExt4UsedBytes <= 0) {
+        failures.push(`Windows host-health wslVhdxExt4UsedBytes must be positive when present, got ${String(probe.hostHealthWslVhdxExt4UsedBytes)}`);
+      } else if (
+        isNonNegativeInteger(probe.hostHealthWslVhdxBytes)
+        && probe.hostHealthWslVhdxSlackBytes !== undefined
+        && probe.hostHealthWslVhdxSlackBytes !== null
+        && (!isNonNegativeInteger(probe.hostHealthWslVhdxSlackBytes) || probe.hostHealthWslVhdxSlackBytes < 0)
+      ) {
+        failures.push(`Windows host-health wslVhdxSlackBytes must be non-negative when present, got ${String(probe.hostHealthWslVhdxSlackBytes)}`);
+      }
     }
     if (probe.renderedMetricTestIds) {
       const rendered = new Set(probe.renderedMetricTestIds);
