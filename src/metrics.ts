@@ -175,7 +175,7 @@ export function buildOscarMetricsCommand(): string {
 
 /**
  * PowerShell 5.1 prelude that checks `%ProgramData%\OSCAR\runtime.json` and
- * defines a `docker` function routing through `wsl.exe -d <wslDistro> -- docker`
+ * defines a `docker` function routing through `wsl.exe -d <wslDistro> -u root -- docker`
  * when the Windows host runs headless `wsl-native` (OSCAR-Linux), or delegating
  * to native `docker.exe` on `docker-desktop` hosts.
  */
@@ -186,7 +186,7 @@ export const WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES: readonly string[] = [
   "if (Test-Path -LiteralPath $rtPath -PathType Leaf) {",
   "  try {",
   "    $rtObj = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($rtPath))",
-  "    if ($rtObj -and [string]$rtObj.mode -eq 'wsl-native') {",
+  "    if ($rtObj -and ([string]$rtObj.runtime -eq 'wsl-native' -or [string]$rtObj.mode -eq 'wsl-native')) {",
   "      $script:OscarDockerMode = 'wsl-native'",
   "      if ($rtObj.wslDistro -and ([string]$rtObj.wslDistro -cmatch '^[A-Za-z0-9._-]{1,64}$')) {",
   "        $script:OscarWslDistro = [string]$rtObj.wslDistro",
@@ -205,7 +205,7 @@ export const WINDOWS_DOCKER_RUNTIME_SHIM_PS_LINES: readonly string[] = [
   "    }",
   "  }",
   "  if ($script:OscarDockerMode -eq 'wsl-native') {",
-  "    & wsl.exe -d $script:OscarWslDistro -- docker @flat",
+  "    & wsl.exe -d $script:OscarWslDistro -u root -- docker @flat",
   "  } elseif ($script:OscarDockerBin) {",
   "    & $script:OscarDockerBin @flat",
   "  } else {",

@@ -839,8 +839,9 @@ test("Windows metrics & stop-quiescence SSH commands route docker through OSCAR-
     assert.match(cmd, /^powershell -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
     const decoded = Buffer.from(cmd.split(" ").at(-1)!, "base64").toString("utf16le");
     assert.ok(decoded.includes("OSCAR\\runtime.json"), "missing runtime.json lookup");
+    assert.ok(decoded.includes("$rtObj.runtime -eq 'wsl-native'"), "missing runtime.json .runtime check");
     assert.ok(decoded.includes("wsl-native"), "missing wsl-native branch");
-    assert.ok(decoded.includes("wsl.exe -d $script:OscarWslDistro -- docker"), "missing wsl.exe docker routing");
+    assert.ok(decoded.includes("wsl.exe -d $script:OscarWslDistro -u root -- docker"), "missing wsl.exe -u root docker routing");
     assert.ok(decoded.includes("^[A-Za-z0-9._-]{1,64}$"), "missing distro name validation");
   }
 });
