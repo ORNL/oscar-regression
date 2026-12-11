@@ -2183,6 +2183,25 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
         const pre40FloorBody = await pre40FloorRes.text().catch(() => "");
         await pre40FloorRes.dispose();
 
+        // Wave 2 (#274): verify idle POST /cancel-wait rejects with HTTP 409 Conflict (or 404/405 on pre-4.4.5 targets)
+        // and out-of-range waitForBackupSeconds returns HTTP 400.
+        const cancelIdleRes = await page.context().request.post(
+          this.viewerUrl("/sensorhub/oscar/system-update/cancel-wait"),
+          {headers: csrfHeaders, data: {}},
+        );
+        const cancelIdleStatus = cancelIdleRes.status();
+        await cancelIdleRes.dispose();
+        const cancelWaitSupported = cancelIdleStatus !== 404 && cancelIdleStatus !== 405;
+        let badWaitBudgetStatus = 400;
+        if (cancelWaitSupported) {
+          const badWaitRes = await page.context().request.post(
+            this.viewerUrl("/sensorhub/oscar/system-update/apply"),
+            {headers: csrfHeaders, data: {targetVersion: "4.4.5", waitForBackupSeconds: 99999}},
+          );
+          badWaitBudgetStatus = badWaitRes.status();
+          await badWaitRes.dispose();
+        }
+
         await this.goto(page, "/users?tab=update");
         const channelGroup = page.getByTestId("system-update-channel-group");
         await channelGroup.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
@@ -2228,6 +2247,7 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
           invalidChannelStatus === 400 &&
           pre40FloorStatus === 400 &&
           /4\.0\.0/i.test(pre40FloorBody) &&
+          (!cancelWaitSupported || (cancelIdleStatus === 409 && badWaitBudgetStatus === 400)) &&
           initialStablePressed &&
           initialNoticeHidden &&
           switchDevOk &&
@@ -2240,7 +2260,8 @@ export async function mapNationalServers(this: ScenarioRunnerHost): Promise<void
         return {
           passed,
           observed: `initialChannel=${String(initialChannel)}; invalidChannelStatus=${invalidChannelStatus}; ` +
-            `pre40FloorStatus=${pre40FloorStatus}; initialStable=${initialStablePressed}; ` +
+            `pre40FloorStatus=${pre40FloorStatus}; cancelIdleStatus=${cancelIdleStatus}; badWaitBudgetStatus=${badWaitBudgetStatus}; ` +
+            `initialStable=${initialStablePressed}; ` +
             `devChannel=${String(switchDevJson.releaseChannel)}; devNotice=${devNoticeVisible}; ` +
             `devCliHint=${devCliHintVisible}; restoredChannel=${String(switchStableJson.releaseChannel)}; ` +
             `restoredNoticeHidden=${restoredNoticeHidden}`,
