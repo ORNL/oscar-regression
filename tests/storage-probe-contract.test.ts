@@ -1822,17 +1822,21 @@ test("media-metadata-health streams GNU find into perl -0 -e without STDIN theft
   }
 });
 
-test("backup-check python3 single-pass inspector verifies compressed SHA-256, rejects tampering/traversal/symlinks, and selectively extracts witnesses", () => {
+test("backup-check compiled C and Python 3 fallback single-pass inspectors match exactly, handle >100-char GNU/PAX paths, reject tampering/traversal/symlinks, and selectively extract witnesses", () => {
   const block = probe.slice(probe.indexOf("  backup-check)"), probe.indexOf("  restore-drill)"));
   const listStart = block.indexOf("    state_listing=$backup_work/state-listing.txt");
   const listEnd = block.indexOf("    if ! $python_stream_inspected; then", listStart);
-  assert.ok(listStart >= 0 && listEnd > listStart, "missing python3 single-pass listing snippet");
+  assert.ok(listStart >= 0 && listEnd > listStart, "missing single-pass listing snippet");
   const listSnippet = block.slice(listStart, listEnd);
 
-  const work = mkdtempSync(resolve(tmpdir(), "oscar-backup-py-"));
+  const work = mkdtempSync(resolve(tmpdir(), "oscar-backup-c-py-"));
   try {
+    const longEventId = "event-2026-12-11-very-long-identifier-exceeding-one-hundred-characters-for-gnu-and-pax-tar-headers-0001";
+    const longManifestRel = `files/videos/retained-media/v1/events/${longEventId}/lanes/lane-50/cameras/cam-01/manifest.json`;
+    assert.ok(longManifestRel.length > 120, "expected >100-char retained manifest path");
     const srcDir = resolve(work, "src");
     mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1"), {recursive: true});
+    mkdirSync(resolve(srcDir, `files/videos/retained-media/v1/events/${longEventId}/lanes/lane-50/cameras/cam-01`), {recursive: true});
     mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/retention-processed-index"), {recursive: true});
     mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/deletion-index/aa"), {recursive: true});
     mkdirSync(resolve(srcDir, "files/.dailyfile-journal/segments/lane-1/2026-12-10"), {recursive: true});
@@ -1841,72 +1845,17 @@ test("backup-check python3 single-pass inspector verifies compressed SHA-256, re
     writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/deletion-index/aa/aabb.idx"), "DEL1");
     writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "{\"ok\":true}\n");
     writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg"), "JPEG1");
+    writeFileSync(resolve(srcDir, longManifestRel), "{\"longPath\":true}\n");
     writeFileSync(resolve(srcDir, "files/.dailyfile-journal/segments/lane-1/2026-12-10/000001.seg"), "SEGDATA");
     writeFileSync(resolve(srcDir, "unrelated-heavy.bin"), "DO_NOT_EXTRACT");
 
-    const rootDir = resolve(work, "backup-root");
-    mkdirSync(rootDir, {recursive: true});
-    const archivePath = resolve(rootDir, "oscar-state.tar.gz");
-    execFileSync("tar", ["-C", srcDir, "-czf", archivePath, "."]);
-    const actualSha = execFileSync("sha256sum", [archivePath], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
+    const gnuArchivePath = resolve(work, "gnu-oscar-state.tar.gz");
+    const paxArchivePath = resolve(work, "pax-oscar-state.tar.gz");
+    execFileSync("tar", ["--format=gnu", "-C", srcDir, "-czf", gnuArchivePath, "."]);
+    execFileSync("tar", ["--format=posix", "-C", srcDir, "-czf", paxArchivePath, "."]);
+    const gnuSha = execFileSync("sha256sum", [gnuArchivePath], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
+    const paxSha = execFileSync("sha256sum", [paxArchivePath], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
 
-    const runInspector = (label: string, expectedSha: string, customArchive?: string) => {
-      const backupWork = resolve(work, `work-${label}`);
-      mkdirSync(backupWork, {recursive: true});
-      const targetRoot = customArchive ? resolve(work, `root-${label}`) : rootDir;
-      if (customArchive) {
-        mkdirSync(targetRoot, {recursive: true});
-        execFileSync("cp", [customArchive, resolve(targetRoot, "oscar-state.tar.gz")]);
-      }
-      const expectedInventory = resolve(backupWork, "expected-retained-members.txt");
-      writeFileSync(
-        expectedInventory,
-        "M|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json|sha|12\n" +
-        "J|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg|sha|5\n",
-      );
-      const script = [
-        "set -Eeuo pipefail",
-        'fail() { echo "FAIL: $*" >&2; exit 1; }',
-        `root=${JSON.stringify(targetRoot)}`,
-        `backup_work=${JSON.stringify(backupWork)}`,
-        `expected_inventory=${JSON.stringify(expectedInventory)}`,
-        "journal_confirmed_count=1",
-        `oscar_state_sha=${JSON.stringify(expectedSha)}`,
-        listSnippet,
-        'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" "$python_stream_inspected" "$state_sha_verified" "$member_count" "$duck_scratch_excluded" "$retained_prefix" "$checkpoint_included" "$processed_indexes" "$deletion_indexes" "$retained_manifests" "$retained_jpegs"',
-      ].join("\n");
-      const out = execFileSync("bash", ["-c", script], {encoding: "utf8"}).trim();
-      return {out, backupWork};
-    };
-
-    const ok = runInspector("ok", actualSha);
-    const fields = ok.out.split("|");
-    assert.equal(fields[0], "true", "expected python3 single-pass path");
-    assert.equal(fields[1], "true", "expected compressed SHA-256 verified");
-    assert.equal(fields[3], "true", "duck_scratch_excluded");
-    assert.equal(fields[4], "true", "retained_prefix");
-    assert.equal(fields[5], "true", "checkpoint_included");
-    assert.equal(fields[6], "1", "processed_indexes");
-    assert.equal(fields[7], "1", "deletion_indexes");
-    assert.equal(fields[8], "1", "retained_manifests");
-    assert.equal(fields[9], "1", "retained_jpegs");
-    assert.equal(
-      readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "utf8"),
-      "{\"ok\":true}\n",
-    );
-    assert.equal(
-      readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/.dailyfile-journal/segments/lane-1/2026-12-10/000001.seg"), "utf8"),
-      "SEGDATA",
-    );
-    assert.equal(existsSync(resolve(ok.backupWork, "state-combined-extracted/unrelated-heavy.bin")), false);
-
-    // Tampered compressed SHA-256 must fail closed
-    assert.throws(
-      () => runInspector("bad-sha", "0".repeat(64)),
-      /Independent OSCAR state archive checksum verification failed/,
-    );
-
-    // Symlink inside journal segment tree must fail closed
     const badSymArchive = resolve(work, "bad-sym.tar.gz");
     execFileSync("python3", ["-c", `
 import io, tarfile, sys
@@ -1917,12 +1866,7 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     tf.addfile(ti)
 `, badSymArchive]);
     const badSymSha = execFileSync("sha256sum", [badSymArchive], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
-    assert.throws(
-      () => runInspector("bad-sym", badSymSha, badSymArchive),
-      /non-regular\/non-directory member/,
-    );
 
-    // Path traversal member must fail closed
     const badTravArchive = resolve(work, "bad-trav.tar.gz");
     execFileSync("python3", ["-c", `
 import io, tarfile, sys
@@ -1932,13 +1876,112 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
     tf.addfile(ti, io.BytesIO(b"x"))
 `, badTravArchive]);
     const badTravSha = execFileSync("sha256sum", [badTravArchive], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
-    assert.throws(
-      () => runInspector("bad-trav", badTravSha, badTravArchive),
-      /absolute or traversal member/,
-    );
+
+    const runInspector = (label: string, expectedSha: string, customArchive: string, forcePython: boolean) => {
+      const backupWork = resolve(work, `work-${label}`);
+      mkdirSync(backupWork, {recursive: true});
+      const targetRoot = resolve(work, `root-${label}`);
+      mkdirSync(targetRoot, {recursive: true});
+      execFileSync("cp", [customArchive, resolve(targetRoot, "oscar-state.tar.gz")]);
+      const expectedInventory = resolve(backupWork, "expected-retained-members.txt");
+      writeFileSync(
+        expectedInventory,
+        "M|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json|sha|12\n" +
+        `M|${longManifestRel}|sha|18\n` +
+        "J|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg|sha|5\n",
+      );
+      const script = [
+        "set -Eeuo pipefail",
+        'fail() { echo "FAIL: $*" >&2; exit 1; }',
+        `export OSCAR_PROBE_FORCE_PYTHON_TAR=${forcePython ? "1" : "0"}`,
+        `root=${JSON.stringify(targetRoot)}`,
+        `backup_work=${JSON.stringify(backupWork)}`,
+        `expected_inventory=${JSON.stringify(expectedInventory)}`,
+        "journal_confirmed_count=1",
+        `oscar_state_sha=${JSON.stringify(expectedSha)}`,
+        listSnippet,
+        'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" "$use_c_inspector" "$python_stream_inspected" "$state_sha_verified" "$member_count" "$duck_scratch_excluded" "$retained_prefix" "$checkpoint_included" "$processed_indexes" "$deletion_indexes" "$retained_manifests" "$retained_jpegs"',
+      ].join("\n");
+      const out = execFileSync("bash", ["-c", script], {encoding: "utf8"}).trim();
+      return {out, backupWork};
+    };
+
+    let cFieldsGnu: string[] | undefined;
+    for (const forcePython of [false, true]) {
+      const mode = forcePython ? "py" : "c";
+      for (const [fmt, arch, sha] of [
+        ["gnu", gnuArchivePath, gnuSha],
+        ["pax", paxArchivePath, paxSha],
+      ] as const) {
+        const ok = runInspector(`ok-${mode}-${fmt}`, sha, arch, forcePython);
+        const fields = ok.out.split("|");
+        if (forcePython) {
+          assert.equal(fields[0], "false", "forced python mode must not use C inspector");
+        }
+        assert.equal(fields[1], "true", `${mode}/${fmt}: expected single-pass streaming inspection`);
+        assert.equal(fields[2], "true", `${mode}/${fmt}: expected compressed SHA-256 verified`);
+        assert.equal(fields[4], "true", `${mode}/${fmt}: duck_scratch_excluded`);
+        assert.equal(fields[5], "true", `${mode}/${fmt}: retained_prefix`);
+        assert.equal(fields[6], "true", `${mode}/${fmt}: checkpoint_included`);
+        assert.equal(fields[7], "1", `${mode}/${fmt}: processed_indexes`);
+        assert.equal(fields[8], "1", `${mode}/${fmt}: deletion_indexes`);
+        assert.equal(fields[9], "2", `${mode}/${fmt}: retained_manifests (short + >100-char long)`);
+        assert.equal(fields[10], "1", `${mode}/${fmt}: retained_jpegs`);
+        assert.equal(
+          readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "utf8"),
+          "{\"ok\":true}\n",
+        );
+        assert.equal(
+          readFileSync(resolve(ok.backupWork, `state-combined-extracted/${longManifestRel}`), "utf8"),
+          "{\"longPath\":true}\n",
+        );
+        assert.equal(
+          readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/.dailyfile-journal/segments/lane-1/2026-12-10/000001.seg"), "utf8"),
+          "SEGDATA",
+        );
+        assert.equal(existsSync(resolve(ok.backupWork, "state-combined-extracted/unrelated-heavy.bin")), false);
+        if (!forcePython && fmt === "gnu") {
+          cFieldsGnu = fields.slice(1);
+        } else if (forcePython && fmt === "gnu" && cFieldsGnu) {
+          assert.deepEqual(fields.slice(1), cFieldsGnu, "C and Python streaming inspectors must report identical summary fields");
+        }
+      }
+
+      assert.throws(
+        () => runInspector(`bad-sha-${mode}`, "0".repeat(64), gnuArchivePath, forcePython),
+        /Independent OSCAR state archive checksum verification failed/,
+      );
+      assert.throws(
+        () => runInspector(`bad-sym-${mode}`, badSymSha, badSymArchive, forcePython),
+        /non-regular\/non-directory member/,
+      );
+      assert.throws(
+        () => runInspector(`bad-trav-${mode}`, badTravSha, badTravArchive, forcePython),
+        /absolute or traversal member/,
+      );
+    }
   } finally {
     rmSync(work, {recursive: true, force: true});
   }
+});
+
+test("backup-check runs oscar.sh backup-verify concurrently with independent stream inspection and supports opt-in --skip-redundant-backup-reverify", () => {
+  const block = probe.slice(probe.indexOf("  backup-check)"), probe.indexOf("  restore-drill)"));
+  const launchIdx = block.indexOf("sudo bash oscar.sh backup-verify");
+  const streamIdx = block.indexOf("backup-check: inspecting oscar-state.tar.gz stream + compressed SHA-256");
+  const waitIdx = block.indexOf('wait "$backup_verify_pid" || true');
+  const receiptIdx = block.indexOf("SELECT count(*) FROM oscar_backup_epoch");
+  assert.ok(launchIdx > 0 && streamIdx > launchIdx, "backup-verify must launch before independent stream inspection");
+  assert.ok(waitIdx > streamIdx, "backup-verify must be awaited after independent stream inspection overlaps it");
+  assert.ok(receiptIdx > waitIdx, "catalog receipt query must run only after concurrent backup-verify finishes");
+  assert.ok(block.includes('if [[ ${1:-} == --skip-redundant-backup-reverify ]]; then'));
+  assert.ok(block.includes('"redundantBackupReverifySkipped":%s'));
+  assert.ok(block.includes("if [[ -n ${backup_verify_pid:-} ]]; then"), "cleanup_backup_check must reap background backup-verify");
+  const storageScenario = readFileSync(resolve("src/scenarios/storage.ts"), "utf8");
+  assert.ok(
+    storageScenario.includes('this.config.skipRedundantBackupReverify'),
+    "storageLifecycle must wire skipRedundantBackupReverify to backup-check",
+  );
 });
 
 test("compaction-health uses set-based stream_set_flags join instead of per-generation LATERAL UNION", () => {

@@ -197,14 +197,16 @@ interface ParsedArguments {
   scenario?: string;
   failFastPhase?: boolean;
   failOnSkip?: boolean;
+  skipRedundantBackupReverify?: boolean;
 }
 
 function parseArguments(args: string[]): ParsedArguments {
   const values = new Map<string, string>();
   const supported = new Set(["--profile", "--scenario"]);
-  const booleanFlags = new Set(["--fail-fast-phase", "--fail-on-skip"]);
+  const booleanFlags = new Set(["--fail-fast-phase", "--fail-on-skip", "--skip-redundant-backup-reverify"]);
   let failFastPhase = false;
   let failOnSkip = false;
+  let skipRedundantBackupReverify = false;
 
   for (let index = 0; index < args.length; index++) {
     const flag = args[index] ?? "";
@@ -215,6 +217,9 @@ function parseArguments(args: string[]): ParsedArguments {
       } else if (flag === "--fail-on-skip") {
         if (failOnSkip) throw new Error(`Duplicate argument ${flag}`);
         failOnSkip = true;
+      } else if (flag === "--skip-redundant-backup-reverify") {
+        if (skipRedundantBackupReverify) throw new Error(`Duplicate argument ${flag}`);
+        skipRedundantBackupReverify = true;
       }
       continue;
     }
@@ -239,6 +244,7 @@ function parseArguments(args: string[]): ParsedArguments {
     ...(scenario === undefined ? {} : {scenario}),
     ...(failFastPhase ? {failFastPhase: true} : {}),
     ...(failOnSkip ? {failOnSkip: true} : {}),
+    ...(skipRedundantBackupReverify ? {skipRedundantBackupReverify: true} : {}),
   };
 }
 
@@ -290,6 +296,13 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
   const isReleaseCertification = profile === "3.9.2-release" || profile === "3.11.0-release";
   if (isReleaseCertification && scenarioValues.length > 0) {
     throw new Error(`--profile ${profile} must be an unfiltered full certification run`);
+  }
+  const skipRedundantBackupReverify = Boolean(
+    parsedArguments.skipRedundantBackupReverify ||
+    boolean("OSCAR_REGRESSION_SKIP_REDUNDANT_BACKUP_REVERIFY", false),
+  );
+  if (isReleaseCertification && skipRedundantBackupReverify) {
+    throw new Error(`--profile ${profile} does not permit --skip-redundant-backup-reverify`);
   }
   const oscarReleaseDirectory = canonicalReleasePath("OSCAR_RELEASE_DIR");
   const restoreArchiveDirectory = canonicalRestorePath("OSCAR_RESTORE_ARCHIVE_DIR");
@@ -565,6 +578,7 @@ export function loadConfig(args = process.argv.slice(2)): SuiteConfig {
     scenarioFilter: new Set(scenarioValues),
     failFastPhase: Boolean(parsedArguments.failFastPhase || boolean("OSCAR_FAIL_FAST_PHASE", false)),
     failOnSkip: Boolean(parsedArguments.failOnSkip || boolean("OSCAR_FAIL_ON_SKIP", false)),
+    skipRedundantBackupReverify,
   };
 }
 

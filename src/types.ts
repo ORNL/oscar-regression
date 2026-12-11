@@ -126,6 +126,7 @@ export interface SuiteConfig {
   scenarioFilter: Set<string>;
   failFastPhase?: boolean;
   failOnSkip?: boolean;
+  skipRedundantBackupReverify?: boolean;
 }
 
 export interface FunctionalResult {
