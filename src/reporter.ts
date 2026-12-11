@@ -195,6 +195,8 @@ export interface LiveRunStatus {
   currentScenario: string | null;
   currentSubstep: string | null;
   currentSubstepStartedAt: string | null;
+  currentSubstepPhase?: string | null;
+  currentSubstepPhaseUpdatedAt?: string | null;
   counts: {
     total: number;
     correct: number;
@@ -230,6 +232,8 @@ export class RunReporter {
   private currentScenario: string | null = null;
   private currentSubstep: string | null = null;
   private currentSubstepStartedAt: string | null = null;
+  private currentSubstepPhase: string | null = null;
+  private currentSubstepPhaseUpdatedAt: string | null = null;
   private liveState: "running" | "PASS" | "FAIL" = "running";
   private liveCounts = {total: 0, correct: 0, incorrect: 0, skipped: 0, errors: 0, warnings: 0};
   private scenarioStartCount = 0;
@@ -274,6 +278,8 @@ export class RunReporter {
         currentScenario: this.currentScenario,
         currentSubstep: this.currentSubstep,
         currentSubstepStartedAt: this.currentSubstepStartedAt,
+        currentSubstepPhase: this.currentSubstepPhase,
+        currentSubstepPhaseUpdatedAt: this.currentSubstepPhaseUpdatedAt,
         counts: {...this.liveCounts},
         scenariosCompleted: this.completedScenarios,
         failures: this.liveFailures,
@@ -292,6 +298,8 @@ export class RunReporter {
     this.currentScenario = scenario;
     this.currentSubstep = null;
     this.currentSubstepStartedAt = null;
+    this.currentSubstepPhase = null;
+    this.currentSubstepPhaseUpdatedAt = null;
     this.scenarioStartCount = this.functional.length;
     this.appendProgressEvent({
       type: "scenario_start",
@@ -304,17 +312,28 @@ export class RunReporter {
   setSubstep(
     scenario: string,
     substep: string,
-    state: "started" | "completed" | "failed",
+    state: "started" | "progress" | "heartbeat" | "completed" | "failed",
     durationMs?: number,
+    detail?: string,
   ): void {
     const now = new Date();
     const label = oneLine(substep);
+    const cleanDetail = detail ? truncateLiveText(this.redact(detail)) : "";
     if (state === "started") {
       this.currentSubstep = label || null;
       this.currentSubstepStartedAt = now.toISOString();
+      this.currentSubstepPhase = null;
+      this.currentSubstepPhaseUpdatedAt = null;
+    } else if (state === "progress" || state === "heartbeat") {
+      if (cleanDetail) {
+        this.currentSubstepPhase = cleanDetail;
+        this.currentSubstepPhaseUpdatedAt = now.toISOString();
+      }
     } else if (this.currentSubstep === label) {
       this.currentSubstep = null;
       this.currentSubstepStartedAt = null;
+      this.currentSubstepPhase = null;
+      this.currentSubstepPhaseUpdatedAt = null;
     }
     this.appendProgressEvent({
       type: "substep",
@@ -323,6 +342,7 @@ export class RunReporter {
       substep: label,
       state,
       ...(typeof durationMs === "number" ? {durationMs} : {}),
+      ...(cleanDetail ? {detail: cleanDetail} : {}),
     });
     this.writeLiveStatus(now);
   }
@@ -351,6 +371,8 @@ export class RunReporter {
       this.currentScenario = null;
       this.currentSubstep = null;
       this.currentSubstepStartedAt = null;
+      this.currentSubstepPhase = null;
+      this.currentSubstepPhaseUpdatedAt = null;
     }
     this.appendProgressEvent({
       type: "scenario_end",

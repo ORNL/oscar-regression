@@ -1650,7 +1650,7 @@ export async function viewerNavigation(this: ScenarioRunnerHost): Promise<void> 
             .waitFor({timeout: this.config.uiTimeoutMs})
             .then(() => true)
             .catch(() => false);
-          await page.waitForTimeout(1_500);
+          await page.waitForLoadState("networkidle", {timeout: 1_500}).catch(() => undefined);
           const bodyText = await page.locator("body").innerText();
           detailsVerified = uuidVisible && canvasVisible && !/application error|internal server error/i.test(bodyText);
         });

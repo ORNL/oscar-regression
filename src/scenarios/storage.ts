@@ -172,6 +172,7 @@ import {
   isReleaseAtLeast,
   MAX_RETAINED_FRAME_BYTES,
   mediaMetadataHealthIsSafe,
+  mediaMetadataIndexesAreSafe,
   OSCAR_STORAGE_SCHEMA_CHECKSUM,
   OSCAR_STORAGE_SCHEMA_VERSION,
   parseCollectionIds,
@@ -827,8 +828,10 @@ export async function storageHealth(this: ScenarioRunnerHost): Promise<void> {
         {timeoutMs: 360_000, intervalMs: 1_000,
           description: "retained-media metadata to reach an atomic clean boundary"},
       );
+      const passed = mediaMetadataHealthIsSafe(value, requirePopulated);
+      if (passed) this.storageHealthMediaMetadataVerified = true;
       return {
-        passed: mediaMetadataHealthIsSafe(value, requirePopulated),
+        passed,
         observed: JSON.stringify(value),
       };
     });
@@ -1240,6 +1243,20 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
       expected: "generated five-frame media has schema-2 checkpoint state and compact hourly processed indexes with no legacy or unsafe metadata",
     }, async () => {
       const requirePopulated = this.generatedAlarmMedia.size > 0;
+      if (this.storageHealthMediaMetadataVerified) {
+        // storage-health already completed a full 5M-inode walk and pre-backup below executes
+        // a second full walk after restart; use --indexes-only here to verify checkpoint and
+        // binary index updates immediately after alarm retention without a redundant 5M-inode scan.
+        const value = await poll(
+          async () => assessMediaMetadataHealth(
+            await probe.runJson("media-metadata-health", ["--indexes-only"]),
+          ),
+          candidate => mediaMetadataIndexesAreSafe(candidate, requirePopulated),
+          {timeoutMs: 360_000, intervalMs: 1_000,
+            description: "retained-media metadata indexes to reach an atomic clean boundary"},
+        );
+        return {passed: mediaMetadataIndexesAreSafe(value, requirePopulated), observed: JSON.stringify(value)};
+      }
       const value = await poll(
         async () => assessMediaMetadataHealth(await probe.runJson("media-metadata-health")),
         candidate => mediaMetadataHealthIsSafe(candidate, requirePopulated),
@@ -1250,7 +1267,7 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
     });
     const lifecycleBefore = storageMetricFromProbe(
       "storage-lifecycle-before",
-      await probe.runJson("snapshot"),
+      await probe.runJson("snapshot", ["--db-only"]),
     );
     this.reporter.storageMetric(lifecycleBefore);
     const beforeLatencyPage = await this.browser.oscarPage();
@@ -1415,7 +1432,7 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
     }
     const afterWholeChildRetirement = storageMetricFromProbe(
       "storage-lifecycle-after-whole-child-retirement",
-      await probe.runJson("snapshot"),
+      await probe.runJson("snapshot", ["--db-only"]),
     );
     this.reporter.storageMetric(afterWholeChildRetirement);
     const exportDisruptionPhase = "storage-lifecycle-export-disruption";
@@ -1675,45 +1692,38 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
         let previousProcessedFiles = -1;
         let previousDeletionFiles = -1;
         let stableMetadataSamples = 0;
-        let previousManifestFiles = -1;
-        let previousJpegFiles = -1;
-        const mediaBeforeBackup = await poll(
+        // Poll lightweight --indexes-only (<200ms) until processed/deletion index buckets stabilize
+        // across consecutive clean samples, then execute ONE full 5M-inode media-metadata-health
+        // audit immediately before quiesced backup creation.
+        await poll(
           async () => assessMediaMetadataHealth(
-            await probe.runJson("media-metadata-health"),
+            await probe.runJson("media-metadata-health", ["--indexes-only"]),
           ),
           (value) => {
-            // Stabilize processed/deletion index buckets across consecutive clean samples while
-            // allowing live non-reserved lanes to monotonically append new complete manifest sets
-            // (and at most +1 UTC hour-boundary processed-index bucket rollover) without resetting.
             const processedDelta = previousProcessedFiles < 0
               ? 0 : value.processedIndexFiles - previousProcessedFiles;
             const deletionStable = previousDeletionFiles < 0
               ? true : value.deletionIndexFiles === previousDeletionFiles;
             const processedStable = previousProcessedFiles >= 0 &&
               processedDelta >= 0 && processedDelta <= 1;
-            const manifestsDelta = previousManifestFiles < 0
-              ? 0 : value.retainedManifestFiles - previousManifestFiles;
-            const jpegsDelta = previousJpegFiles < 0
-              ? 0 : value.retainedJpegFiles - previousJpegFiles;
-            const manifestsMonotonic = manifestsDelta >= 0;
-            const jpegsConsistent = value.retainedJpegFiles >= value.retainedManifestFiles &&
-              jpegsDelta >= manifestsDelta;
-            const safe = mediaMetadataHealthIsSafe(value, true);
+            const safe = mediaMetadataIndexesAreSafe(value, true);
             previousProcessedFiles = value.processedIndexFiles;
             previousDeletionFiles = value.deletionIndexFiles;
-            previousManifestFiles = value.retainedManifestFiles;
-            previousJpegFiles = value.retainedJpegFiles;
-            stableMetadataSamples = safe && processedStable && deletionStable &&
-                manifestsMonotonic && jpegsConsistent
+            stableMetadataSamples = safe && processedStable && deletionStable
               ? stableMetadataSamples + 1 : (safe ? 1 : 0);
-            // On 10-year fixtures (>=100k entries), each scan spans ~3 minutes (>3x the 1-min
-            // retention cycle), so 2 consecutive clean scans prove >6 minutes of stability.
-            const requiredStableSamples = value.totalEntries >= 100_000 ? 2 : 3;
-            return safe && stableMetadataSamples >= requiredStableSamples;
+            return safe && stableMetadataSamples >= 3;
           },
-          {timeoutMs: 1_200_000, intervalMs: 2_000,
+          {timeoutMs: 1_200_000, intervalMs: 5_000,
             description: "retained-media indexes to repopulate and stabilize after restart"},
         );
+        const mediaBeforeBackup = assessMediaMetadataHealth(
+          await probe.runJson("media-metadata-health"),
+        );
+        if (!mediaMetadataHealthIsSafe(mediaBeforeBackup, true)) {
+          throw new Error(
+            `Post-restart retained-media full audit failed before backup: ${JSON.stringify(mediaBeforeBackup)}`,
+          );
+        }
         const retainedExpectations = [...this.retainedBackupExpectations.values()].sort().slice(-8);
         if (retainedExpectations.length === 0) {
           throw new Error("Backup certification requires at least one exact retained-media set");

@@ -790,7 +790,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           }
         }
       },
-      {colorScheme: "dark", viewport: DARK_MODE_DESKTOP_VIEWPORT},
+      {colorScheme: "dark", viewport: DARK_MODE_DESKTOP_VIEWPORT, reuseCookieSession: true},
     );
 
     const assessment = assessDarkModeContrastSweep({
@@ -951,6 +951,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           await hygienePage.close().catch(() => undefined);
         }
       },
+      {reuseCookieSession: true},
     );
 
     const assessment = assessWanHttpHygiene({
@@ -1136,6 +1137,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           await stepDownPage.close().catch(() => undefined);
         }
       },
+      {reuseCookieSession: true},
     );
 
     const assessment = assessMidStartupAbrStepDown({
@@ -1402,7 +1404,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           await rtlPage.close().catch(() => undefined);
         }
       },
-      {colorScheme: "dark", viewport: RTL_DARK_MOBILE_VIEWPORT},
+      {colorScheme: "dark", viewport: RTL_DARK_MOBILE_VIEWPORT, reuseCookieSession: true},
     );
 
     const assessment = assessRtlDarkMobileSweep({
@@ -1638,6 +1640,7 @@ export async function operatorJourneyWan(this: ScenarioRunnerHost): Promise<void
           await stormPage.close().catch(() => undefined);
         }
       },
+      {reuseCookieSession: true},
     );
 
     const assessment = assessCellularReconnectStorm({

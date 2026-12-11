@@ -346,7 +346,7 @@ export async function waitHealthText(this: ScenarioRunnerHost, page: Page, expec
     (value) => typeof expected === "string"
       ? value.toLowerCase().includes(expected.toLowerCase())
       : expected.test(value),
-    {timeoutMs, intervalMs: 1_000, description: `${this.config.testLaneLabel} health to match ${description}`},
+    {timeoutMs, intervalMs: 500, description: `${this.config.testLaneLabel} health to match ${description}`},
   );
   return row.innerText();
 }
@@ -455,6 +455,9 @@ export async function faultViaApi(this: ScenarioRunnerHost, page: Page, type: "g
     await this.emulator.waitForIdle(this.config.testRpmId);
     await this.emulator.fault(this.config.testRpmId, type, true);
     await this.emulator.waitForStatus(this.config.testRpmId, (status) => this.faultFlag(status, type), `${type} fault to assert`);
+    // Wait one full 5s emulator status-broadcast cycle before loading /health so the initial
+    // /health REST snapshot already observes the fault (avoiding a 30s /health poll wait and
+    // keeping StatusTable within page 1 of 15 rows).
     await sleep(6_000);
     await this.check({
       scenario: "rpm-faults", category: "fault-detection", action: `detect ${label}`,
@@ -478,6 +481,7 @@ export async function faultViaApi(this: ScenarioRunnerHost, page: Page, type: "g
     await this.emulator.fault(this.config.testRpmId, type, false).catch((error) => this.reporter.error("rpm-faults", `clear-${type}`, error));
   }
   await this.emulator.waitForStatus(this.config.testRpmId, (status) => !this.faultFlag(status, type), `${type} fault to clear`);
+  // Wait one full 5s emulator status-broadcast cycle before loading /health so clear lands on first snapshot.
   await sleep(6_000);
   await this.check({
     scenario: "rpm-faults", category: "fault-resolution", action: `resolve ${label}`,

@@ -1,4 +1,4 @@
-import {execFile} from "node:child_process";
+import {execFile, spawn} from "node:child_process";
 import {resolve} from "node:path";
 import {promisify} from "node:util";
 import {sshMuxOptions} from "./ssh-mux.js";
@@ -11,6 +11,18 @@ const ARGUMENT_PATTERN = /^[A-Za-z0-9_./:@+=,-]{1,2048}$/;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
 const REMOTE_WORKSPACE_PATTERN = /^\/tmp\/oscar-storage-regression\.[A-Za-z0-9]{6,32}$/;
 const REMOTE_RESTORE_STATE_PATTERN = /^(?:complete:[0-9]{1,3}|running|terminated|cancelled)$/;
+const PROGRESS_LINE_PATTERN = /^\[(?:probe-phase|backup |backup-verify )/;
+const MAX_STDERR_TAIL_BYTES = 64 * 1024;
+const HEARTBEAT_INTERVAL_MS = 300_000;
+
+function formatStderrTail(stderrText: string): string {
+  const lines = stderrText
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith("** "));
+  if (!lines.length) return "";
+  return lines.slice(-3).join(" | ").slice(0, 500);
+}
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise(resolveDelay => setTimeout(resolveDelay, milliseconds));
@@ -28,8 +40,9 @@ function shellQuote(value: string): string {
 
 export type StorageProbeSubstepCallback = (
   action: string,
-  state: "started" | "completed" | "failed",
+  state: "started" | "progress" | "heartbeat" | "completed" | "failed",
   durationMs?: number,
+  detail?: string,
 ) => void;
 
 export class StorageProbeClient {
@@ -349,7 +362,7 @@ export class StorageProbeClient {
       "mv -T -- \"$ready_path\" \"$active_path\"",
       "[ -f \"$active_path\" ] && [ ! -L \"$active_path\" ] || exit 72",
       "[ \"$(stat -c '%u:%g:%a' -- \"$active_path\")\" = 0:0:600 ]",
-      "identity_ready=0", "launcher_pid=", "completed=0",
+      "identity_ready=0", "launcher_pid=", "tail_pid=", "tail_streamed=0", "completed=0",
       "pid=", "start=", "pgid=", "sid=",
       "load_identity() {",
       "  identity=$(cat -- \"$pid_path\") || return 2",
@@ -412,6 +425,7 @@ export class StorageProbeClient {
       "  trap - EXIT TERM INT",
       "  set +e",
       "  if [ \"$completed\" -ne 1 ]; then",
+      "    if [ -n \"$tail_pid\" ]; then kill -TERM \"$tail_pid\" 2>/dev/null || true; wait \"$tail_pid\" 2>/dev/null || true; fi",
       "    load_identity >/dev/null 2>&1 || true",
       "    if [ \"$identity_ready\" -eq 1 ]; then terminate_session; fi",
       "    if [ -n \"$launcher_pid\" ]; then kill -TERM \"$launcher_pid\" 2>/dev/null || true; wait \"$launcher_pid\" 2>/dev/null || true; fi",
@@ -430,6 +444,8 @@ export class StorageProbeClient {
       "set +e",
       "setsid --fork --wait \"$@\" >\"$output_path\" 2>\"$error_path\" &",
       "launcher_pid=$!",
+      "tail --pid=\"$launcher_pid\" -n +1 -f -- \"$error_path\" >&2 2>/dev/null &",
+      "tail_pid=$!",
       "while :; do",
       "  load_identity >/dev/null 2>&1",
       "  identity_result=$?",
@@ -443,11 +459,13 @@ export class StorageProbeClient {
       "  sleep 0.05",
       "done",
       "if wait \"$launcher_pid\"; then result=0; else result=$?; fi",
+      "if [ -n \"$tail_pid\" ] && wait \"$tail_pid\" 2>/dev/null; then tail_streamed=1; fi",
+      "tail_pid=",
       "[ \"$identity_ready\" -eq 1 ] && wait_for_session_quiet",
       "publish_status \"$result\" || exit 73",
       "completed=1",
       "cat -- \"$output_path\"",
-      "cat -- \"$error_path\" >&2",
+      "[ \"$tail_streamed\" -eq 1 ] || cat -- \"$error_path\" >&2",
       "exit \"$result\"",
     ].join("\n");
     const command = [
@@ -479,6 +497,118 @@ export class StorageProbeClient {
     }
   }
 
+  private runSshProbe(
+    action: string,
+    sshArgs: string[],
+    timeoutMs: number,
+    maxBufferBytes: number,
+    startedAt: number,
+  ): Promise<string> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn("ssh", sshArgs, {stdio: ["ignore", "pipe", "pipe"]});
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrTail = "";
+      let stderrRemainder = "";
+      let lastPhase = "";
+      let settled = false;
+      let timedOut = false;
+
+      const finish = (err?: Error, out?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutHandle);
+        clearInterval(heartbeatHandle);
+        if (err) rejectPromise(err);
+        else resolvePromise(out ?? "");
+      };
+
+      const timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore races with natural exit.
+        }
+      }, timeoutMs);
+      timeoutHandle.unref?.();
+
+      const heartbeatHandle = setInterval(() => {
+        const detail = lastPhase ? `last phase: ${lastPhase}` : "running";
+        this.onSubstep?.(action, "heartbeat", Date.now() - startedAt, detail);
+      }, HEARTBEAT_INTERVAL_MS);
+      heartbeatHandle.unref?.();
+
+      const handleStderrLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        if (PROGRESS_LINE_PATTERN.test(trimmed)) {
+          const clean = trimmed.startsWith("[probe-phase] ")
+            ? trimmed.slice("[probe-phase] ".length)
+            : trimmed;
+          lastPhase = clean;
+          this.onSubstep?.(action, "progress", Date.now() - startedAt, clean);
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > maxBufferBytes) {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Ignore races.
+          }
+          finish(new Error(`Storage probe ${action} stdout exceeded ${maxBufferBytes} bytes`));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        stderrTail = (stderrTail + text).slice(-MAX_STDERR_TAIL_BYTES);
+        const combined = stderrRemainder + text;
+        const lines = combined.split(/\r?\n/);
+        stderrRemainder = lines.pop() ?? "";
+        for (const line of lines) handleStderrLine(line);
+      });
+
+      child.on("error", (error) => {
+        finish(error);
+      });
+
+      child.on("close", (code, signal) => {
+        if (stderrRemainder) {
+          handleStderrLine(stderrRemainder);
+          stderrRemainder = "";
+        }
+        if (timedOut) {
+          const timeoutError = Object.assign(
+            new Error(`Storage probe ${action} timed out after ${timeoutMs} ms`),
+            {killed: true, signal: signal ?? "SIGTERM", stderr: stderrTail},
+          );
+          finish(timeoutError);
+          return;
+        }
+        if (code !== 0) {
+          const tail = formatStderrTail(stderrTail);
+          const suffix = tail ? `: ${tail}` : "";
+          const prefix = code === 255
+            ? `Command failed: ssh (${this.target}) running ${action} (exit 255)`
+            : `Storage probe ${action} failed (exit ${code ?? signal ?? "unknown"})`;
+          const exitError = Object.assign(
+            new Error(`${prefix}${suffix}`),
+            {code, signal, stderr: stderrTail},
+          );
+          finish(exitError);
+          return;
+        }
+        finish(undefined, Buffer.concat(stdoutChunks).toString("utf8"));
+      });
+    });
+  }
+
   async runJson<T>(action: string, args: string[] = []): Promise<T> {
     if (!ACTION_PATTERN.test(action)) throw new Error(`Unsafe storage probe action: ${action}`);
     if (args.some(argument => !ARGUMENT_PATTERN.test(argument))) {
@@ -502,24 +632,23 @@ export class StorageProbeClient {
     ].map(shellQuote).join(" ");
     const started = Date.now();
     this.onSubstep?.(action, "started");
+    const timeoutMs = restore
+      ? (this.config.storageRestoreProbeTimeoutMs ?? 7_200_000)
+      : action === "stage-lifecycle-witness"
+        ? Math.max(
+          this.config.storageProbeTimeoutMs,
+          this.config.storageArchiveTimeoutMs + 60_000,
+        )
+      : this.config.storageProbeTimeoutMs;
     let stdout: string;
     try {
-      ({stdout} = await execFileAsync("ssh", [
-        ...this.commonOptions(),
-        this.target,
-        command,
-      ], {
-        timeout: restore
-          ? (this.config.storageRestoreProbeTimeoutMs ?? 7_200_000)
-          : action === "stage-lifecycle-witness"
-            ? Math.max(
-              this.config.storageProbeTimeoutMs,
-              this.config.storageArchiveTimeoutMs + 60_000,
-            )
-          : this.config.storageProbeTimeoutMs,
-        maxBuffer: 32 * 1024 * 1024,
-        encoding: "utf8",
-      }));
+      stdout = await this.runSshProbe(
+        action,
+        [...this.commonOptions(), this.target, command],
+        timeoutMs,
+        32 * 1024 * 1024,
+        started,
+      );
     } catch (error) {
       if (restore) {
         await this.waitForRestoreTermination(

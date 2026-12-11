@@ -667,17 +667,21 @@ test("snapshot metadata-stats aggregates both retained-media/v1/events and retai
       "root=/var/lib/oscar/files/videos/retained-media/v1",
       `root=${JSON.stringify(v1)}`,
     );
-    const actual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+    const actualParts = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
       encoding: "utf8",
-    }).trim();
-    assert.equal(actual, "2|3|0|0|0|0|0|1|0");
+    }).trim().split("|");
+    assert.equal(actualParts.length, 10);
+    assert.equal(actualParts.slice(0, 9).join("|"), "2|3|0|0|0|0|0|1|0");
+    assert.ok(Number(actualParts[9]) > 0, `expected fused retainedMediaBytes > 0, got ${actualParts[9]}`);
 
     // Also verify v2-only deployments (no v1/events directory yet) succeed cleanly under set -eu
     rmSync(resolve(v1, "events"), {recursive: true, force: true});
-    const v2OnlyActual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+    const v2OnlyParts = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
       encoding: "utf8",
-    }).trim();
-    assert.equal(v2OnlyActual, "1|2|0|0|0|0|0|1|0");
+    }).trim().split("|");
+    assert.equal(v2OnlyParts.length, 10);
+    assert.equal(v2OnlyParts.slice(0, 9).join("|"), "1|2|0|0|0|0|0|1|0");
+    assert.ok(Number(v2OnlyParts[9]) > 0 && Number(v2OnlyParts[9]) < Number(actualParts[9]));
   } finally {
     rmSync(tempRoot, {recursive: true, force: true});
   }
