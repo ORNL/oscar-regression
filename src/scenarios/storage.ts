@@ -1732,12 +1732,15 @@ export async function storageLifecycle(this: ScenarioRunnerHost): Promise<void> 
         await this.metrics.sample();
         this.reporter.expectRemoteMetricDisruptionPhase(backupDisruptionPhase);
         this.metrics.setPhase(backupDisruptionPhase);
+        const backupCheckArgs = this.config.skipRedundantBackupReverify
+          ? ["--skip-redundant-backup-reverify", ...retainedExpectations]
+          : retainedExpectations;
         let value: Record<string, unknown>;
         try {
           value = await this.browser.withExpectedDisruptionPhase(() =>
             probe.runJson<Record<string, unknown>>(
               "backup-check",
-              retainedExpectations,
+              backupCheckArgs,
             ),
           );
         } finally {

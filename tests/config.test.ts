@@ -1005,3 +1005,51 @@ test("loopback full regression remains refused unless OSCAR_SSH_TARGET=local and
     assert.doesNotThrow(() => assertMutationAllowed(config));
   });
 });
+
+test("skip-redundant-backup-reverify defaults to false, supports CLI/env opt-in, and is refused by release certification profiles", () => {
+  withEnvironment(baseEnvironment, () => {
+    assert.equal(loadConfig(["--profile", "smoke"]).skipRedundantBackupReverify, false);
+    assert.equal(loadConfig(["--profile", "full"]).skipRedundantBackupReverify, false);
+    assert.equal(
+      loadConfig(["--profile", "full", "--skip-redundant-backup-reverify"]).skipRedundantBackupReverify,
+      true,
+    );
+    assert.throws(
+      () => loadConfig(["--profile", "full", "--skip-redundant-backup-reverify", "--skip-redundant-backup-reverify"]),
+      /Duplicate argument --skip-redundant-backup-reverify/,
+    );
+  });
+  withEnvironment({...baseEnvironment, OSCAR_REGRESSION_SKIP_REDUNDANT_BACKUP_REVERIFY: "true"}, () => {
+    assert.equal(loadConfig(["--profile", "full"]).skipRedundantBackupReverify, true);
+    assert.equal(loadConfig(["--profile", "candidate-fast"]).skipRedundantBackupReverify, true);
+  });
+  const releaseEnv = {
+    ...baseEnvironment,
+    OPERATIONAL_VIEW_WORKFLOW: "required",
+    EVENT_UUID_WORKFLOW: "required",
+    ALARM_TRANSFER_CAMERA_WORKFLOW: "required",
+    STORAGE_WORKFLOW: "required",
+    STORAGE_BACKUP_WORKFLOW: "required",
+    OSCAR_BACKUP_MODE: "disabled",
+    OSCAR_SSH_TARGET: "tester@192.0.2.10",
+    OSCAR_RELEASE_DIR: "/opt/oscar-test",
+    OSCAR_STORAGE_TARGET_ACK: "192.0.2.10|tester@192.0.2.10|/opt/oscar-test|DISPOSABLE-STORAGE",
+    OSCAR_BUILD_LABEL: "oscar-4.4.6-candidate-abc123",
+  };
+  withEnvironment(releaseEnv, () => {
+    assert.throws(
+      () => loadConfig(["--profile", "3.9.2-release", "--skip-redundant-backup-reverify"]),
+      /does not permit --skip-redundant-backup-reverify/,
+    );
+    assert.throws(
+      () => loadConfig(["--profile", "3.11.0-release", "--skip-redundant-backup-reverify"]),
+      /does not permit --skip-redundant-backup-reverify/,
+    );
+  });
+  withEnvironment({...releaseEnv, OSCAR_REGRESSION_SKIP_REDUNDANT_BACKUP_REVERIFY: "true"}, () => {
+    assert.throws(
+      () => loadConfig(["--profile", "3.9.2-release"]),
+      /does not permit --skip-redundant-backup-reverify/,
+    );
+  });
+});
