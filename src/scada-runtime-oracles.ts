@@ -67,6 +67,9 @@ export const V440_WINDOWS_ONLY_SCADA_FIELDS = [
   "wslVhdxSparse",
   "dockerBackendRssBytes",
   "vmmemWslBytes",
+  "wslGuestRebootRequired",
+  "wslGuestPendingSecurityUpdates",
+  "wslGuestLastPatchedAt",
 ] as const;
 
 export const V440_SCADA_METRIC_TESTIDS = {
@@ -78,12 +81,16 @@ export const V440_SCADA_METRIC_TESTIDS = {
   wslVhdx: "host-health-metric-wsl-vhdx",
   vmmemWsl: "host-health-metric-vmmem-wsl",
   dockerBackendRss: "host-health-metric-docker-backend-rss",
+  wslGuestMaintenance: "host-health-metric-wsl-guest-maintenance",
+  windowsMaintenanceCard: "windows-host-maintenance-guidance-card",
 } as const;
 
 export const V440_WINDOWS_ONLY_UI_TESTIDS = [
   V440_SCADA_METRIC_TESTIDS.wslVhdx,
   V440_SCADA_METRIC_TESTIDS.vmmemWsl,
   V440_SCADA_METRIC_TESTIDS.dockerBackendRss,
+  V440_SCADA_METRIC_TESTIDS.wslGuestMaintenance,
+  V440_SCADA_METRIC_TESTIDS.windowsMaintenanceCard,
 ] as const;
 
 export const V440_BASEURL_CONSOLE_ERROR_PATTERN =
@@ -609,6 +616,21 @@ export function validateHostHealthScadaPayload(payload: unknown): HostHealthScad
   if (payload.wslVhdxSparse !== undefined && payload.wslVhdxSparse !== null) {
     if (typeof payload.wslVhdxSparse !== "boolean") {
       violations.push(`wslVhdxSparse must be a boolean, got ${String(payload.wslVhdxSparse)}`);
+    }
+  }
+  if (payload.wslGuestRebootRequired !== undefined && payload.wslGuestRebootRequired !== null) {
+    if (typeof payload.wslGuestRebootRequired !== "boolean") {
+      violations.push(`wslGuestRebootRequired must be a boolean, got ${String(payload.wslGuestRebootRequired)}`);
+    }
+  }
+  if (payload.wslGuestPendingSecurityUpdates !== undefined && payload.wslGuestPendingSecurityUpdates !== null) {
+    if (!isNonNegativeInteger(payload.wslGuestPendingSecurityUpdates)) {
+      violations.push(`wslGuestPendingSecurityUpdates must be a non-negative integer, got ${String(payload.wslGuestPendingSecurityUpdates)}`);
+    }
+  }
+  if (payload.wslGuestLastPatchedAt !== undefined && payload.wslGuestLastPatchedAt !== null) {
+    if (!isIsoTimestamp(payload.wslGuestLastPatchedAt)) {
+      violations.push(`wslGuestLastPatchedAt must be an ISO-8601 timestamp, got ${String(payload.wslGuestLastPatchedAt)}`);
     }
   }
 

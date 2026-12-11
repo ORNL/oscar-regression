@@ -919,3 +919,66 @@ test("#271 assessWindowsGelatoRuntime validates wslVhdxExt4UsedBytes and wslVhdx
   assert.equal(badExt4.passed, false);
   assert.ok(badExt4.failures.some((f) => f.includes("wslVhdxExt4UsedBytes")));
 });
+
+test("#274 validateHostHealthScadaPayload & assessScadaHostHealthUi enforce WSL guest maintenance hygiene", () => {
+  const winValid = validateHostHealthScadaPayload({
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "Windows",
+    containerRuntime: "windows-wsl-native",
+    wslVhdxBytes: 24 * 1024 ** 3,
+    wslVhdxSparse: false,
+    wslGuestRebootRequired: true,
+    wslGuestPendingSecurityUpdates: 3,
+    wslGuestLastPatchedAt: "2026-12-01T12:00:00Z",
+  });
+  assert.equal(winValid.valid, true, winValid.violations.join(" | "));
+
+  const winInvalid = validateHostHealthScadaPayload({
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "Windows",
+    containerRuntime: "windows-wsl-native",
+    wslGuestRebootRequired: "yes",
+    wslGuestPendingSecurityUpdates: -2,
+    wslGuestLastPatchedAt: "not-a-timestamp",
+  });
+  assert.equal(winInvalid.valid, false);
+  assert.ok(winInvalid.violations.some((v) => v.includes("wslGuestRebootRequired")));
+  assert.ok(winInvalid.violations.some((v) => v.includes("wslGuestPendingSecurityUpdates")));
+  assert.ok(winInvalid.violations.some((v) => v.includes("wslGuestLastPatchedAt")));
+
+  const linuxLeak = validateHostHealthScadaPayload({
+    configured: true,
+    available: true,
+    stale: false,
+    osFamily: "Linux",
+    containerRuntime: "linux-dockerd",
+    wslGuestRebootRequired: false,
+  });
+  assert.equal(linuxLeak.valid, false);
+  assert.ok(linuxLeak.violations.some((v) => v.includes("wslGuestRebootRequired")));
+
+  const linuxCardLeak = assessScadaHostHealthUi({
+    httpStatus: 200,
+    apiPayload: {
+      configured: true,
+      available: true,
+      stale: false,
+      osFamily: "Linux",
+      containerRuntime: "linux-dockerd",
+    },
+    renderedMetricTestIds: [
+      V440_SCADA_METRIC_TESTIDS.runtime,
+      V440_SCADA_METRIC_TESTIDS.windowsMaintenanceCard,
+    ],
+    visibleHealthPageText: "Host Infrastructure",
+    consoleErrors: [],
+    pageErrors: [],
+    expectLinuxNoWindowsVhdxClutter: true,
+  });
+  assert.equal(linuxCardLeak.passed, false);
+  assert.ok(linuxCardLeak.failures.some((f) => f.includes("windows-host-maintenance-guidance-card")));
+});

@@ -92,7 +92,7 @@ export async function runGelato44DiagnosticsChecks(
       }
       await sleep(500);
       const renderedMetricTestIds = await page
-        .locator('[data-testid^="host-health-metric-"]')
+        .locator('[data-testid^="host-health-metric-"], [data-testid="windows-host-maintenance-guidance-card"]')
         .evaluateAll((els) =>
           els
             .map((el) => el.getAttribute("data-testid") ?? "")
