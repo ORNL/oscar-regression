@@ -248,6 +248,8 @@ export class RegressionScenariosBase {
 
   backupPreflightCompleted = false;
 
+  storageHealthMediaMetadataVerified = false;
+
   lastRecognizedOcrContainer: string | undefined;
 
   stopRequested: () => boolean = () => false;
@@ -348,10 +350,16 @@ export class RegressionScenariosBase {
 
 
   createStorageProbe(): StorageProbeClient {
-    return new StorageProbeClient(this.config, this.reporter.runId, (action, state, durationMs) => {
-      this.reporter.setSubstep(this.activeScenario, action, state, durationMs);
+    return new StorageProbeClient(this.config, this.reporter.runId, (action, state, durationMs, detail) => {
+      this.reporter.setSubstep(this.activeScenario, action, state, durationMs, detail);
       if (state === "started") {
         process.stdout.write(`[substep] ${this.activeScenario} / ${action} started\n`);
+      } else if (state === "progress") {
+        const secs = typeof durationMs === "number" ? ` (+${(durationMs / 1_000).toFixed(0)}s)` : "";
+        process.stdout.write(`[phase] ${this.activeScenario} / ${action}${secs}: ${detail ?? ""}\n`);
+      } else if (state === "heartbeat") {
+        const mins = typeof durationMs === "number" ? `${(durationMs / 60_000).toFixed(1)}m` : "";
+        process.stdout.write(`[still-running] ${this.activeScenario} / ${action} (${mins} elapsed; ${detail ?? "running"})\n`);
       } else {
         const secs = typeof durationMs === "number" ? ` (${(durationMs / 1_000).toFixed(1)}s)` : "";
         process.stdout.write(`[substep] ${this.activeScenario} / ${action} ${state}${secs}\n`);

@@ -72,6 +72,20 @@ verify_backup_core_authentication "$1" "$2" stub-image
     assert.throws(() => execFileSync("bash", ["-c", script, "backup-test", root, keyFile], {
       stdio: ["ignore", "pipe", "pipe"],
     }), "independent inventory verification must reject unlisted payloads despite a successful stub verifier");
+
+    // Deferring one huge member (e.g. oscar-state.tar.gz) still verifies HMAC, confinement,
+    // regular non-symlink status, manifest coverage, and rejects missing deferred members.
+    rmSync(join(root, "unlisted.bin"));
+    const deferScript = script.replace(
+      'verify_backup_core_authentication "$1" "$2" stub-image',
+      'verify_backup_core_authentication "$1" "$2" stub-image "$3"',
+    );
+    assert.equal(execFileSync("bash", ["-c", deferScript, "backup-test", root, keyFile, "payload.bin"], {
+      encoding: "utf8",
+    }), "verified");
+    assert.throws(() => execFileSync("bash", ["-c", deferScript, "backup-test", root, keyFile, "missing.tar.gz"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    }), "defer_member absent from SHA256SUMS must fail closed");
   } finally {
     rmSync(root, {recursive: true, force: true});
     rmSync(keyFile, {force: true});

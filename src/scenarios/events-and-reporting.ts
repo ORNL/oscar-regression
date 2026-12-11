@@ -380,8 +380,11 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         paused: element.paused,
         currentTime: element.currentTime,
       }));
-      await page.waitForTimeout(2_000);
-      const laterTime = await video.evaluate((element: HTMLVideoElement) => element.currentTime);
+      const laterTime = await poll(
+        () => video.evaluate((element: HTMLVideoElement) => element.currentTime),
+        (t) => t > state.currentTime,
+        {timeoutMs: 3_000, intervalMs: 200, description: `${this.config.testLaneLabel} video currentTime advance`},
+      ).catch(() => video.evaluate((element: HTMLVideoElement) => element.currentTime));
       const advanced = laterTime > state.currentTime;
       const passed = assessLiveVideoStartupAndAdvance({
         readyState: state.readyState,
@@ -606,8 +609,11 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
             height: el.videoHeight,
             currentTime: el.currentTime,
           }));
-          await page.waitForTimeout(2_000);
-          const later = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
+          const later = await poll(
+            () => video.evaluate((el: HTMLVideoElement) => el.currentTime),
+            (t) => t > start.currentTime,
+            {timeoutMs: 3_000, intervalMs: 200, description: `${multiLane.name} Camera ${index} currentTime advance`},
+          ).catch(() => video.evaluate((el: HTMLVideoElement) => el.currentTime));
           feeds.push({
             index,
             m3u8Url,
@@ -701,8 +707,11 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
               paused: el.paused,
               currentTime: el.currentTime,
             }));
-            await page.waitForTimeout(1_500);
-            const later = await video.evaluate((el: HTMLVideoElement) => el.currentTime);
+            const later = await poll(
+              () => video.evaluate((el: HTMLVideoElement) => el.currentTime),
+              (t) => t > state.currentTime,
+              {timeoutMs: 2_500, intervalMs: 200, description: `${laneName} video currentTime advance`},
+            ).catch(() => video.evaluate((el: HTMLVideoElement) => el.currentTime));
             const advanced = later > state.currentTime;
             videoOk = assessLiveVideoStartupAndAdvance(
               {

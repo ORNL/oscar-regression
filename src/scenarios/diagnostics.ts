@@ -1089,7 +1089,7 @@ export async function subsystemDiagnostics(this: ScenarioRunnerHost): Promise<vo
             await freshPage.close().catch(() => undefined);
           }
         },
-        {attachTelemetry: true},
+        {attachTelemetry: true, reuseCookieSession: true},
       );
     });
 

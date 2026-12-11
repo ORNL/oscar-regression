@@ -543,3 +543,71 @@ esac
     rmSync(directory, {recursive: true, force: true});
   }
 });
+
+test("StorageProbeClient streams [probe-phase] and [backup] progress live and surfaces concise stderr root cause on failure", {
+  skip: process.platform === "win32",
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "oscar-probe-visibility-"));
+  const oldPath = process.env.PATH;
+  try {
+    const scp = join(directory, "scp");
+    const ssh = join(directory, "ssh");
+    writeFileSync(scp, "#!/bin/sh\nexit 0\n", {mode: 0o700});
+    writeFileSync(ssh, `#!/bin/sh
+case "$*" in
+  *oscar-storage-binding*) printf '/opt/oscar-test\\n' ;;
+  *mktemp\\ -d*) printf '/tmp/oscar-storage-regression.VIS12345\\n' ;;
+  *snapshot*)
+    printf '[probe-phase] snapshot: walking oscar-state filesystem\\n' >&2
+    printf '[backup 1/6] Verifying archive catalog and object checksums...\\n' >&2
+    printf '{"ok":true}\\n'
+    ;;
+  *journal-restart*)
+    printf 'unrelated noise\\n' >&2
+    printf 'ERROR: Post-restart segment verification inside container failed.\\n' >&2
+    exit 2
+    ;;
+  *) exit 0 ;;
+esac
+`, {mode: 0o700});
+    chmodSync(scp, 0o700);
+    chmodSync(ssh, 0o700);
+    process.env.PATH = `${directory}:${oldPath ?? ""}`;
+
+    const events: Array<{action: string; state: string; detail?: string}> = [];
+    const client = new StorageProbeClient({
+      targetHost: "viewer.test.invalid",
+      oscarSshTarget: "tester@test.invalid",
+      oscarReleaseDirectory: "/opt/oscar-test",
+      storageTargetAcknowledgement:
+        "viewer.test.invalid|tester@test.invalid|/opt/oscar-test|DISPOSABLE-STORAGE",
+      storageProbeTimeoutMs: 10_000,
+    } as SuiteConfig, "run_visibility_test", (action, state, _durationMs, detail) => {
+      events.push({action, state, ...(detail ? {detail} : {})});
+    });
+
+    assert.deepEqual(await client.runJson("snapshot"), {ok: true});
+    const progressDetails = events
+      .filter(e => e.action === "snapshot" && e.state === "progress")
+      .map(e => e.detail);
+    assert.deepEqual(progressDetails, [
+      "snapshot: walking oscar-state filesystem",
+      "[backup 1/6] Verifying archive catalog and object checksums...",
+    ]);
+
+    await assert.rejects(
+      client.runJson("journal-restart", ["urn:osh:system:lane:lane-50"]),
+      (error: Error) => {
+        assert.match(error.message, /Storage probe journal-restart failed \(exit 2\)/);
+        assert.match(error.message, /Post-restart segment verification inside container failed/);
+        assert.doesNotMatch(error.message, /Command failed: ssh/);
+        return true;
+      },
+    );
+    await client.cleanup();
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    rmSync(directory, {recursive: true, force: true});
+  }
+});

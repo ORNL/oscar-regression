@@ -1365,6 +1365,29 @@ export function mediaMetadataHealthIsSafe(
     value.retainedJpegFiles >= value.retainedManifestFiles;
 }
 
+/**
+ * Validates checkpoint + binary index metadata returned by `media-metadata-health --indexes-only`
+ * (which skips the 5M-inode events/ tree walk during post-restart stabilization polling).
+ */
+export function mediaMetadataIndexesAreSafe(
+  value: MediaMetadataHealthProbe,
+  requirePopulated: boolean,
+): boolean {
+  const structurallySafe = value.partialArtifacts === 0 && value.unsafeEntries === 0 &&
+    value.indexFormatFailures === 0 && value.legacyProcessedMarkerFiles === 0 &&
+    value.legacyDeletionTombstones === 0 &&
+    value.totalEntries === value.regularFiles + value.directories &&
+    (!value.checkpointPresent ||
+      (value.checkpointValid && value.checkpointSchemaVersion === 2)) &&
+    (value.processedIndexFiles === 0 ||
+      (value.checkpointPresent && value.checkpointValid && value.checkpointSchemaVersion === 2));
+  if (!structurallySafe) return false;
+  if (!requirePopulated) return true;
+  return value.rootPresent && value.checkpointPresent && value.checkpointValid &&
+    value.checkpointSchemaVersion === 2 && value.processedIndexFiles > 0 &&
+    value.processedIndexBytes >= 52;
+}
+
 export function storagePlatformHasExactReleaseIdentity(
   value: StoragePlatformProbe,
   release: string,

@@ -922,8 +922,12 @@ test("storage snapshot emits activeHolds exactly once", () => {
   assert.equal(block.match(/'activeHolds'/g)?.length, 1);
   assert.equal(
     block.match(/awk '\{print \\\$1\+0\}'/g)?.length,
-    3,
-    "snapshot byte probes must escape awk's positional field from the outer set -u shell",
+    2,
+    "snapshot byte probes (journal_bytes + daily_bytes) must escape awk's positional field from the outer set -u shell; retainedMediaBytes is fused into metadata_stats",
+  );
+  assert.ok(
+    block.includes("--db-only"),
+    "snapshot must support --db-only for PostgreSQL-only lifecycle counter checkpoints",
   );
   assert.ok(
     !block.includes("awk '{print \\\\$1+0}'"),
@@ -1456,8 +1460,8 @@ test("snapshot metadata-stats single-pass walk matches exact 3-pass find counts 
   assert.ok(contentEnd >= 0, "missing metadata-stats embedded shell terminator");
   const embedded = probe.slice(contentStart, contentEnd);
 
-  assert.match(embedded, /find "\$root\/events" -xdev -type f -printf "%f\\0"/,
-    "snapshot metadata-stats must use a single NUL-delimited GNU find pass over events/");
+  assert.match(embedded, /find "\$root" -xdev -printf "%y\\t%s\\t%P\\0"/,
+    "snapshot metadata-stats must fuse retainedMediaBytes and metadata counters into a single NUL-delimited GNU find pass");
 
   const tempRoot = mkdtempSync(resolve(tmpdir(), "oscar-snap-meta-"));
   try {
@@ -1487,20 +1491,24 @@ test("snapshot metadata-stats single-pass walk matches exact 3-pass find counts 
       "root=/var/lib/oscar/files/videos/retained-media/v1",
       `root=${JSON.stringify(v1)}`,
     );
-    const actual = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
+    const actualParts = execFileSync("sh", ["-eu", "-c", rewritten, "metadata-stats"], {
       encoding: "utf8",
-    }).trim();
-    assert.equal(actual, "2|3|1|5|1|7|1|1|19");
+    }).trim().split("|");
+    assert.equal(actualParts.length, 10);
+    assert.equal(actualParts.slice(0, 9).join("|"), "2|3|1|5|1|7|1|1|19");
+    assert.ok(Number(actualParts[9]) > 0, `expected fused retainedMediaBytes > 0, got ${actualParts[9]}`);
 
-    // Empty events directory must return 0|0|0 cleanly under set -eu
+    // Empty events directory must return 0 counts cleanly under set -eu
     const emptyV1 = resolve(tempRoot, "empty-v1");
     mkdirSync(resolve(emptyV1, "events"), {recursive: true});
-    const emptyActual = execFileSync("sh", [
+    const emptyParts = execFileSync("sh", [
       "-eu", "-c",
       embedded.replace("root=/var/lib/oscar/files/videos/retained-media/v1", `root=${JSON.stringify(emptyV1)}`),
       "metadata-stats",
-    ], {encoding: "utf8"}).trim();
-    assert.equal(emptyActual, "0|0|0|0|0|0|0|0|0");
+    ], {encoding: "utf8"}).trim().split("|");
+    assert.equal(emptyParts.length, 10);
+    assert.equal(emptyParts.slice(0, 9).join("|"), "0|0|0|0|0|0|0|0|0");
+    assert.ok(Number(emptyParts[9]) >= 0);
   } finally {
     rmSync(tempRoot, {recursive: true, force: true});
   }
@@ -1533,7 +1541,7 @@ test("backup-check accelerates single-pass listing and combined extraction with 
 
   // Extract the exact listing + fused single-pass extraction snippets from backup-check
   const listStart = block.indexOf("    state_listing=$backup_work/state-listing.txt");
-  const listEnd = block.indexOf("    member_count=", listStart);
+  const listEnd = block.indexOf("    if ! $python_stream_inspected; then", listStart);
   assert.ok(listStart >= 0 && listEnd > listStart, "missing single-pass listing snippet");
   const listSnippet = block.slice(listStart, listEnd);
 
@@ -1798,7 +1806,152 @@ test("media-metadata-health streams GNU find into perl -0 -e without STDIN theft
     assert.equal(perlJson.legacyDeletionTombstones, 1);
     assert.equal(perlJson.partialArtifacts, 2);
     assert.equal(perlJson.unsafeEntries, 2);
+
+    // 6. --indexes-only skips v1/events and v2/events while still auditing checkpoint & index directories
+    const indexesOnlyJson = JSON.parse(
+      execFileSync("sh", ["-eu", "-c", rewrittenFull, "media-metadata-health", "false", "false", "null", "true"], {
+        encoding: "utf8",
+      }).trim(),
+    ) as Record<string, unknown>;
+    assert.equal(indexesOnlyJson.rootPresent, true);
+    assert.equal(indexesOnlyJson.retainedManifestFiles, 0);
+    assert.equal(indexesOnlyJson.retainedJpegFiles, 0);
+    assert.equal(indexesOnlyJson.legacyProcessedMarkerFiles, 1);
   } finally {
     rmSync(tempRoot, {recursive: true, force: true});
   }
+});
+
+test("backup-check python3 single-pass inspector verifies compressed SHA-256, rejects tampering/traversal/symlinks, and selectively extracts witnesses", () => {
+  const block = probe.slice(probe.indexOf("  backup-check)"), probe.indexOf("  restore-drill)"));
+  const listStart = block.indexOf("    state_listing=$backup_work/state-listing.txt");
+  const listEnd = block.indexOf("    if ! $python_stream_inspected; then", listStart);
+  assert.ok(listStart >= 0 && listEnd > listStart, "missing python3 single-pass listing snippet");
+  const listSnippet = block.slice(listStart, listEnd);
+
+  const work = mkdtempSync(resolve(tmpdir(), "oscar-backup-py-"));
+  try {
+    const srcDir = resolve(work, "src");
+    mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1"), {recursive: true});
+    mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/retention-processed-index"), {recursive: true});
+    mkdirSync(resolve(srcDir, "files/videos/retained-media/v1/deletion-index/aa"), {recursive: true});
+    mkdirSync(resolve(srcDir, "files/.dailyfile-journal/segments/lane-1/2026-12-10"), {recursive: true});
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/.metadata-reclamation-checkpoint.json"), "{\"schemaVersion\":2}\n");
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/retention-processed-index/0000000000000000001-00.idx"), "IDX1");
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/deletion-index/aa/aabb.idx"), "DEL1");
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "{\"ok\":true}\n");
+    writeFileSync(resolve(srcDir, "files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg"), "JPEG1");
+    writeFileSync(resolve(srcDir, "files/.dailyfile-journal/segments/lane-1/2026-12-10/000001.seg"), "SEGDATA");
+    writeFileSync(resolve(srcDir, "unrelated-heavy.bin"), "DO_NOT_EXTRACT");
+
+    const rootDir = resolve(work, "backup-root");
+    mkdirSync(rootDir, {recursive: true});
+    const archivePath = resolve(rootDir, "oscar-state.tar.gz");
+    execFileSync("tar", ["-C", srcDir, "-czf", archivePath, "."]);
+    const actualSha = execFileSync("sha256sum", [archivePath], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
+
+    const runInspector = (label: string, expectedSha: string, customArchive?: string) => {
+      const backupWork = resolve(work, `work-${label}`);
+      mkdirSync(backupWork, {recursive: true});
+      const targetRoot = customArchive ? resolve(work, `root-${label}`) : rootDir;
+      if (customArchive) {
+        mkdirSync(targetRoot, {recursive: true});
+        execFileSync("cp", [customArchive, resolve(targetRoot, "oscar-state.tar.gz")]);
+      }
+      const expectedInventory = resolve(backupWork, "expected-retained-members.txt");
+      writeFileSync(
+        expectedInventory,
+        "M|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json|sha|12\n" +
+        "J|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg|sha|5\n",
+      );
+      const script = [
+        "set -Eeuo pipefail",
+        'fail() { echo "FAIL: $*" >&2; exit 1; }',
+        `root=${JSON.stringify(targetRoot)}`,
+        `backup_work=${JSON.stringify(backupWork)}`,
+        `expected_inventory=${JSON.stringify(expectedInventory)}`,
+        "journal_confirmed_count=1",
+        `oscar_state_sha=${JSON.stringify(expectedSha)}`,
+        listSnippet,
+        'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" "$python_stream_inspected" "$state_sha_verified" "$member_count" "$duck_scratch_excluded" "$retained_prefix" "$checkpoint_included" "$processed_indexes" "$deletion_indexes" "$retained_manifests" "$retained_jpegs"',
+      ].join("\n");
+      const out = execFileSync("bash", ["-c", script], {encoding: "utf8"}).trim();
+      return {out, backupWork};
+    };
+
+    const ok = runInspector("ok", actualSha);
+    const fields = ok.out.split("|");
+    assert.equal(fields[0], "true", "expected python3 single-pass path");
+    assert.equal(fields[1], "true", "expected compressed SHA-256 verified");
+    assert.equal(fields[3], "true", "duck_scratch_excluded");
+    assert.equal(fields[4], "true", "retained_prefix");
+    assert.equal(fields[5], "true", "checkpoint_included");
+    assert.equal(fields[6], "1", "processed_indexes");
+    assert.equal(fields[7], "1", "deletion_indexes");
+    assert.equal(fields[8], "1", "retained_manifests");
+    assert.equal(fields[9], "1", "retained_jpegs");
+    assert.equal(
+      readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "utf8"),
+      "{\"ok\":true}\n",
+    );
+    assert.equal(
+      readFileSync(resolve(ok.backupWork, "state-combined-extracted/files/.dailyfile-journal/segments/lane-1/2026-12-10/000001.seg"), "utf8"),
+      "SEGDATA",
+    );
+    assert.equal(existsSync(resolve(ok.backupWork, "state-combined-extracted/unrelated-heavy.bin")), false);
+
+    // Tampered compressed SHA-256 must fail closed
+    assert.throws(
+      () => runInspector("bad-sha", "0".repeat(64)),
+      /Independent OSCAR state archive checksum verification failed/,
+    );
+
+    // Symlink inside journal segment tree must fail closed
+    const badSymArchive = resolve(work, "bad-sym.tar.gz");
+    execFileSync("python3", ["-c", `
+import io, tarfile, sys
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("./files/.dailyfile-journal/segments/evil-link")
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = "/etc/passwd"
+    tf.addfile(ti)
+`, badSymArchive]);
+    const badSymSha = execFileSync("sha256sum", [badSymArchive], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
+    assert.throws(
+      () => runInspector("bad-sym", badSymSha, badSymArchive),
+      /non-regular\/non-directory member/,
+    );
+
+    // Path traversal member must fail closed
+    const badTravArchive = resolve(work, "bad-trav.tar.gz");
+    execFileSync("python3", ["-c", `
+import io, tarfile, sys
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("../escape.txt")
+    ti.size = 1
+    tf.addfile(ti, io.BytesIO(b"x"))
+`, badTravArchive]);
+    const badTravSha = execFileSync("sha256sum", [badTravArchive], {encoding: "utf8"}).trim().split(/\s+/)[0]!;
+    assert.throws(
+      () => runInspector("bad-trav", badTravSha, badTravArchive),
+      /absolute or traversal member/,
+    );
+  } finally {
+    rmSync(work, {recursive: true, force: true});
+  }
+});
+
+test("compaction-health uses set-based stream_set_flags join instead of per-generation LATERAL UNION", () => {
+  const start = probe.indexOf("  compaction-health)");
+  const end = probe.indexOf("  foundation-40-health)", start);
+  assert.ok(start > 0 && end > start, "missing compaction-health block");
+  const block = probe.slice(start, end);
+  assert.ok(block.includes("stream_set_flags AS ("), "expected pre-aggregated stream_set_flags CTE");
+  assert.ok(block.includes("bad_stream_set_generations AS ("), "expected bad_stream_set_generations filter CTE");
+  assert.ok(block.includes("bad_schema_pairs AS ("), "expected set-based bad_schema_pairs CTE");
+  assert.doesNotMatch(
+    block,
+    /FROM oscar_archive_generation g\s+JOIN LATERAL/,
+    "compaction-health must not run per-generation LATERAL UNION over 175k+ archive generations",
+  );
 });

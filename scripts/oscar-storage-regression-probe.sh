@@ -17,6 +17,7 @@ umask 077
 # requires an exact per-run token.
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+probe_phase() { printf '[probe-phase] %s\n' "$*" >&2; }
 [[ ${1:-} == --release-dir ]] || fail 'Expected --release-dir.'
 release_dir=${2:-}; shift 2
 canonical_release=$(realpath -e -- "$release_dir" 2>/dev/null || true)
@@ -534,6 +535,12 @@ scratch_inventory_json() {
   printf ']'
 }
 media_metadata_health_json() {
+  local mode=${1:-} indexes_only=false
+  case $mode in
+    '') indexes_only=false ;;
+    --indexes-only) indexes_only=true ;;
+    *) fail "Unknown media-metadata-health option: $mode" ;;
+  esac
   local checkpoint=/var/lib/oscar/files/videos/retained-media/v1/.metadata-reclamation-checkpoint.json
   local checkpoint_present=false checkpoint_valid=false checkpoint_schema=null checkpoint_encoded='' checkpoint_result=''
   checkpoint_encoded=$(compose exec -T oscar sh -eu -c '
@@ -569,7 +576,7 @@ media_metadata_health_json() {
     [[ $checkpoint_valid_text == true ]] && checkpoint_valid=true
   fi
   compose exec -T oscar sh -eu -c '
-    checkpoint_present=$1; checkpoint_valid=$2; checkpoint_schema=$3
+    checkpoint_present=$1; checkpoint_valid=$2; checkpoint_schema=$3; indexes_only=${4:-false}
     root=/var/lib/oscar/files/videos/retained-media/v1
     if [ ! -e "$root" ] && [ ! -L "$root" ]; then
       printf "{\"rootPresent\":false,\"checkpointPresent\":false,\"checkpointValid\":false,\"checkpointSchemaVersion\":null,\"totalEntries\":0,\"regularFiles\":0,\"directories\":0,\"processedIndexFiles\":0,\"processedIndexBytes\":0,\"deletionIndexFiles\":0,\"deletionIndexBytes\":0,\"retainedManifestFiles\":0,\"retainedJpegFiles\":0,\"legacyProcessedMarkerFiles\":0,\"legacyDeletionTombstones\":0,\"partialArtifacts\":0,\"unsafeEntries\":0,\"indexFormatFailures\":0}\n"
@@ -585,7 +592,15 @@ media_metadata_health_json() {
       find_status=$inventory_file.status
       inventory=$( (
         v2_events_root="${root%/*}/v2/events"
-        if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+        if [ "${indexes_only:-false}" = "true" ]; then
+          if [ -L "$root/events" ] || [ -L "$v2_events_root" ]; then
+            echo 20 >"$find_status"
+          elif find "$root" -xdev -mindepth 1 \( -path "$root/events" -o -path "$root/events/*" \) -prune -o -printf "%y\t%P\0"; then
+            echo 0 >"$find_status"
+          else
+            echo "$?" >"$find_status"
+          fi
+        elif [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
           if find "$root" -xdev -mindepth 1 -printf "%y\t%P\0" && find "$v2_events_root" -xdev -mindepth 1 -printf "%y\tevents/%P\0"; then
             echo 0 >"$find_status"
           else
@@ -632,7 +647,11 @@ media_metadata_health_json() {
     else
       newline=$(printf "\nx"); newline=${newline%x}; tab=$(printf "\t")
       v2_events_root="${root%/*}/v2/events"
-      if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+      if [ "${indexes_only:-false}" = "true" ]; then
+        [ ! -L "$root/events" ] && [ ! -L "$v2_events_root" ] || exit 20
+        find "$root" -xdev -mindepth 1 \( -path "$root/events" -o -path "$root/events/*" \) -prune -o \( -name "*$newline*" -o -name "*$tab*" \) \
+          -print -quit >"$inventory_file"
+      elif [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
         find "$root" "$v2_events_root" -xdev -mindepth 1 \( -name "*$newline*" -o -name "*$tab*" \) \
           -print -quit >"$inventory_file"
       else
@@ -640,9 +659,13 @@ media_metadata_health_json() {
           -print -quit >"$inventory_file"
       fi
       [ ! -s "$inventory_file" ] || exit 21
-      find "$root" -xdev -mindepth 1 -printf "%y\t%P\n" >"$inventory_file"
-      if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
-        find "$v2_events_root" -xdev -mindepth 1 -printf "%y\tevents/%P\n" >>"$inventory_file"
+      if [ "${indexes_only:-false}" = "true" ]; then
+        find "$root" -xdev -mindepth 1 \( -path "$root/events" -o -path "$root/events/*" \) -prune -o -printf "%y\t%P\n" >"$inventory_file"
+      else
+        find "$root" -xdev -mindepth 1 -printf "%y\t%P\n" >"$inventory_file"
+        if [ -d "$v2_events_root" ] && [ ! -L "$v2_events_root" ]; then
+          find "$v2_events_root" -xdev -mindepth 1 -printf "%y\tevents/%P\n" >>"$inventory_file"
+        fi
       fi
       inventory=$(awk -F "\t" "
         BEGIN { total=0; regular=0; directories=0; manifests=0; jpegs=0;
@@ -834,7 +857,7 @@ EOF
       "$directories" "$processed_files" "$processed_bytes" \
       "$deletion_files" "$deletion_bytes" "${manifests:-0}" "${jpegs:-0}" "${legacy_processed:-0}" \
       "${legacy_deleted:-0}" "${partials:-0}" "${unsafe:-0}" "$format_failures"
-  ' media-metadata-health "$checkpoint_present" "$checkpoint_valid" "$checkpoint_schema"
+  ' media-metadata-health "$checkpoint_present" "$checkpoint_valid" "$checkpoint_schema" "$indexes_only"
 }
 retention_runtime_health_json() {
   local checkpoint=/var/lib/oscar/files/videos/retained-media/v1/.retention-scan-checkpoint.json
@@ -925,8 +948,8 @@ calculate_backup_manifest_hmac() {
 }
 verify_backup_core_authentication() (
   set -Eeuo pipefail
-  local root=$1 key_file=$2 image=$3 root_real expected actual line digest relative candidate resolved
-  local work manifest_paths actual_paths count=0
+  local root=$1 key_file=$2 image=$3 defer_member=${4:-} root_real expected actual line digest relative candidate resolved
+  local work manifest_paths actual_paths count=0 deferred_seen=false
   [[ -d $root && ! -L $root && -f $root/SHA256SUMS && ! -L $root/SHA256SUMS &&
      -s $root/SHA256SUMS && -f $root/SHA256SUMS.hmac && ! -L $root/SHA256SUMS.hmac &&
      -s $root/SHA256SUMS.hmac && -f $key_file && ! -L $key_file && -n $image ]] || {
@@ -961,12 +984,19 @@ verify_backup_core_authentication() (
     resolved=$(realpath -e -- "$candidate")
     [[ $resolved == "$root_real"/* ]] || {
       printf 'Authenticated backup object escapes its root.\n' >&2; return 1; }
-    [[ $(sha256_file "$candidate") == "$digest" ]] || {
-      printf 'Authenticated backup object checksum mismatch.\n' >&2; return 1; }
+    if [[ -n $defer_member && $relative == "$defer_member" ]]; then
+      deferred_seen=true
+    else
+      [[ $(sha256_file "$candidate") == "$digest" ]] || {
+        printf 'Authenticated backup object checksum mismatch.\n' >&2; return 1; }
+    fi
     printf '%s\n' "$relative" >>"$manifest_paths"
   done <"$root/SHA256SUMS"
   [[ $count -gt 0 && -z $(LC_ALL=C sort "$manifest_paths" | uniq -d) ]] || {
     printf 'Authenticated checksum manifest is empty or has duplicate paths.\n' >&2; return 1; }
+  if [[ -n $defer_member && $deferred_seen != true ]]; then
+    printf 'Deferred backup object is absent from authenticated manifest.\n' >&2; return 1
+  fi
   while IFS= read -r -d '' candidate; do
     [[ ! -L $candidate && ( -f $candidate || -d $candidate ) ]] || {
       printf 'Backup tree contains a link or special entry.\n' >&2; return 1; }
@@ -2860,7 +2890,11 @@ case $action in
     ;;
 
   media-metadata-health)
-    media_metadata_health_json
+    if (($# > 1)); then
+      fail 'media-metadata-health accepts at most one option (--indexes-only).'
+    fi
+    probe_phase "media-metadata-health: auditing media indexes and events (${1:-full})"
+    media_metadata_health_json "${1:-}"
     ;;
 
   retention-runtime-health)
@@ -2929,81 +2963,124 @@ COMMANDS
     ;;
 
   snapshot)
-    archive_dir=$(absolute_path "$(env_value OSCAR_ARCHIVE_DIR ../oscar-storage/archive)")
-    backup_dir=$(absolute_path "$(env_value OSCAR_BACKUP_DIR ../oscar-storage/backups)")
-    journal_bytes=$(compose exec -T oscar sh -c "du -sb /var/lib/oscar/files/.dailyfile-journal 2>/dev/null | awk '{print \$1+0}'" || echo 0)
-    daily_bytes=$(compose exec -T oscar sh -c "du -sb /var/lib/oscar/files/dailyfiles 2>/dev/null | awk '{print \$1+0}'" || echo 0)
-    media_bytes=$(compose exec -T oscar sh -c "du -sb /var/lib/oscar/files/videos/retained-media 2>/dev/null | awk '{print \$1+0}'" || echo 0)
-    metadata_stats=$(compose exec -T oscar sh -eu -c '
+    snapshot_db_only=false
+    if (($# == 1)) && [[ ${1:-} == --db-only ]]; then
+      snapshot_db_only=true
+    elif (($# > 0)); then
+      fail "Unknown snapshot option: $*"
+    fi
+    if $snapshot_db_only; then
+      journal_bytes=NULL
+      daily_bytes=NULL
+      media_bytes=NULL
+      media_manifests=NULL
+      media_jpegs=NULL
+      processed_indexes=NULL
+      processed_index_bytes=NULL
+      deletion_indexes=NULL
+      deletion_index_bytes=NULL
+      legacy_markers=NULL
+      legacy_tombstones=NULL
+      metadata_checkpoint_bytes=NULL
+      archive_bytes=NULL
+      backup_bytes=NULL
+    else
+      probe_phase "snapshot: walking oscar-state filesystem"
+      archive_dir=$(absolute_path "$(env_value OSCAR_ARCHIVE_DIR ../oscar-storage/archive)")
+      backup_dir=$(absolute_path "$(env_value OSCAR_BACKUP_DIR ../oscar-storage/backups)")
+      journal_bytes=$(compose exec -T oscar sh -c "du -sb /var/lib/oscar/files/.dailyfile-journal 2>/dev/null | awk '{print \$1+0}'" || echo 0)
+      daily_bytes=$(compose exec -T oscar sh -c "du -sb /var/lib/oscar/files/dailyfiles 2>/dev/null | awk '{print \$1+0}'" || echo 0)
+      metadata_stats=$(compose exec -T oscar sh -eu -c '
       root=/var/lib/oscar/files/videos/retained-media/v1
       count() { path=$1; shift; find "$path" "$@" 2>/dev/null | wc -l | tr -d "[:space:]"; }
       bytes() { path=$1; shift; find "$path" "$@" -printf "%s\n" 2>/dev/null | awk "{sum+=\$1} END {print sum+0}"; }
-      manifests=0; jpegs=0; legacy_deleted=0
-      v2_events="${root%/*}/v2/events"
-      if { [ -d "$root/events" ] && [ ! -L "$root/events" ]; } || { [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; }; then
-        if command -v perl >/dev/null 2>&1; then
-          # Single NUL-delimited GNU find pass across retained-media/v1/events and v2/events (100% file inspection,
-          # zero leaf lstat calls via getdents64 d_type) replacing 3 redundant full directory walks.
-          ev_stats=$({
-            if [ -d "$root/events" ] && [ ! -L "$root/events" ]; then
-              find "$root/events" -xdev -type f -printf "%f\0" 2>/dev/null || true
-            fi
-            if [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; then
-              find "$v2_events" -xdev -type f -printf "%f\0" 2>/dev/null || true
-            fi
-          } | perl -0 -e "
-            use strict; use warnings;
-            my (\$m, \$j, \$d) = (0, 0, 0);
-            while (<STDIN>) {
-              chomp;
-              if (\$_ eq q(manifest.json)) { \$m++; }
-              elsif (/^frame-0[1-5]\\.jpg\\z/) { \$j++; }
-              elsif (\$_ eq q(.deleted.json)) { \$d++; }
-            }
-            printf qq(%d|%d|%d\n), \$m, \$j, \$d;
-          ")
-          IFS="|" read -r manifests jpegs legacy_deleted <<EOF
-$ev_stats
-EOF
-        else
-          m1=0; j1=0; d1=0; m2=0; j2=0; d2=0
-          if [ -d "$root/events" ] && [ ! -L "$root/events" ]; then
-            m1=$(count "$root/events" -type f -name manifest.json)
-            j1=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
-            d1=$(count "$root/events" -type f -name .deleted.json)
-          fi
-          if [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; then
-            m2=$(count "$v2_events" -type f -name manifest.json)
-            j2=$(count "$v2_events" -type f -name "frame-0[1-5].jpg")
-            d2=$(count "$v2_events" -type f -name .deleted.json)
-          fi
-          manifests=$((m1 + m2))
-          jpegs=$((j1 + j2))
-          legacy_deleted=$((d1 + d2))
+      manifests=0; jpegs=0; processed=0; processed_bytes=0; deleted=0; deleted_bytes=0
+      legacy_processed=0; legacy_deleted=0; checkpoint=0; media_bytes=0
+      media_parent="${root%/*}"
+      v2_root="$media_parent/v2"
+      if command -v perl >/dev/null 2>&1; then
+        # Single NUL-delimited GNU find -> perl pass across retained-media v1 + v2 computing
+        # total retainedMediaBytes alongside all manifest/JPEG/index/legacy/checkpoint counters,
+        # eliminating the redundant 5M-inode du -sb and 6 follow-up find passes.
+        parent_bytes=0
+        if [ -d "$media_parent" ] && [ ! -L "$media_parent" ]; then
+          parent_bytes=$(stat -c %s -- "$media_parent" 2>/dev/null || printf 0)
         fi
+        stats=$({
+          if [ -d "$root" ] && [ ! -L "$root" ]; then
+            find "$root" -xdev -printf "%y\t%s\t%P\0" 2>/dev/null || true
+          fi
+          if [ -d "$v2_root" ] && [ ! -L "$v2_root" ]; then
+            find "$v2_root" -xdev -printf "%y\t%s\tv2/%P\0" 2>/dev/null || true
+          fi
+        } | perl -0 -e "
+          use strict; use warnings;
+          my \$parent_bytes = shift(@ARGV) + 0;
+          my (\$m, \$j, \$p, \$pb, \$del, \$delb, \$lp, \$ld, \$cp, \$mb) = (0, 0, 0, 0, 0, 0, 0, 0, 0, \$parent_bytes);
+          while (my \$rec = <STDIN>) {
+            chomp \$rec;
+            my \$t1 = index(\$rec, qq(\t));
+            next if \$t1 < 0;
+            my \$t2 = index(\$rec, qq(\t), \$t1 + 1);
+            next if \$t2 < 0;
+            my \$type = substr(\$rec, 0, \$t1);
+            my \$sz = substr(\$rec, \$t1 + 1, \$t2 - \$t1 - 1) + 0;
+            my \$rel = substr(\$rec, \$t2 + 1);
+            \$mb += \$sz;
+            next unless \$type eq q(f);
+            if (\$rel =~ /^(?:v2\/)?events\/(?:.+\/)?manifest\.json\z/) { \$m++; }
+            elsif (\$rel =~ /^(?:v2\/)?events\/(?:.+\/)?frame-0[1-5]\.jpg\z/) { \$j++; }
+            elsif (\$rel =~ /^(?:v2\/)?events\/(?:.+\/)?\.deleted\.json\z/) { \$ld++; }
+            elsif (\$rel =~ /^retention-processed-index\/[^\/]+\.idx\z/) { \$p++; \$pb += \$sz; }
+            elsif (\$rel =~ /^deletion-index\/[^\/]+\/[^\/]+\.idx\z/) { \$del++; \$delb += \$sz; }
+            elsif (\$rel =~ /^retention-processed\/(?:.+\/)?[^\/]+\.json\z/) { \$lp++; }
+            elsif (\$rel eq q(.metadata-reclamation-checkpoint.json)) { \$cp = \$sz; }
+          }
+          printf qq(%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n), \$m, \$j, \$p, \$pb, \$del, \$delb, \$lp, \$ld, \$cp, \$mb;
+        " "$parent_bytes")
+        IFS="|" read -r manifests jpegs processed processed_bytes deleted deleted_bytes legacy_processed legacy_deleted checkpoint media_bytes <<EOF
+$stats
+EOF
+      else
+        m1=0; j1=0; d1=0; m2=0; j2=0; d2=0
+        if [ -d "$root/events" ] && [ ! -L "$root/events" ]; then
+          m1=$(count "$root/events" -type f -name manifest.json)
+          j1=$(count "$root/events" -type f -name "frame-0[1-5].jpg")
+          d1=$(count "$root/events" -type f -name .deleted.json)
+        fi
+        v2_events="$v2_root/events"
+        if [ -d "$v2_events" ] && [ ! -L "$v2_events" ]; then
+          m2=$(count "$v2_events" -type f -name manifest.json)
+          j2=$(count "$v2_events" -type f -name "frame-0[1-5].jpg")
+          d2=$(count "$v2_events" -type f -name .deleted.json)
+        fi
+        manifests=$((m1 + m2))
+        jpegs=$((j1 + j2))
+        legacy_deleted=$((d1 + d2))
+        processed=$(count "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
+        processed_bytes=$(bytes "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
+        deleted=$(count "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
+        deleted_bytes=$(bytes "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
+        legacy_processed=$(count "$root/retention-processed" -type f -name "*.json")
+        checkpoint_path="$root/.metadata-reclamation-checkpoint.json"
+        if [ -f "$checkpoint_path" ] && [ ! -L "$checkpoint_path" ]; then
+          checkpoint=$(stat -c %s -- "$checkpoint_path")
+        fi
+        media_bytes=$(du -sb "$media_parent" 2>/dev/null | awk "{print \$1+0}")
       fi
-      processed=$(count "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
-      processed_bytes=$(bytes "$root/retention-processed-index" -mindepth 1 -maxdepth 1 -type f -name "*.idx")
-      deleted=$(count "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
-      deleted_bytes=$(bytes "$root/deletion-index" -mindepth 2 -maxdepth 2 -type f -name "*.idx")
-      legacy_processed=$(count "$root/retention-processed" -type f -name "*.json")
-      checkpoint=0
-      checkpoint_path="$root/.metadata-reclamation-checkpoint.json"
-      if [ -f "$checkpoint_path" ] && [ ! -L "$checkpoint_path" ]; then
-        checkpoint=$(stat -c %s -- "$checkpoint_path")
-      fi
-      printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$manifests" "$jpegs" "$processed" \
-        "$processed_bytes" "$deleted" "$deleted_bytes" "$legacy_processed" "$legacy_deleted" "$checkpoint"
+      printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$manifests" "$jpegs" "$processed" \
+        "$processed_bytes" "$deleted" "$deleted_bytes" "$legacy_processed" "$legacy_deleted" "$checkpoint" "${media_bytes:-0}"
     ' metadata-stats)
-    IFS='|' read -r media_manifests media_jpegs processed_indexes processed_index_bytes \
-      deletion_indexes deletion_index_bytes legacy_markers legacy_tombstones metadata_checkpoint_bytes \
-      <<<"$metadata_stats"
-    for value in "$media_manifests" "$media_jpegs" "$processed_indexes" "$processed_index_bytes" \
-      "$deletion_indexes" "$deletion_index_bytes" "$legacy_markers" "$legacy_tombstones" \
-      "$metadata_checkpoint_bytes"; do
-      [[ $value =~ ^[0-9]+$ ]] || fail 'Media metadata inventory returned a nonnumeric field.'
-    done
-    archive_bytes=$(directory_bytes "$archive_dir"); backup_bytes=$(directory_bytes "$backup_dir")
+      IFS='|' read -r media_manifests media_jpegs processed_indexes processed_index_bytes \
+        deletion_indexes deletion_index_bytes legacy_markers legacy_tombstones metadata_checkpoint_bytes media_bytes \
+        <<<"$metadata_stats"
+      for value in "$media_manifests" "$media_jpegs" "$processed_indexes" "$processed_index_bytes" \
+        "$deletion_indexes" "$deletion_index_bytes" "$legacy_markers" "$legacy_tombstones" \
+        "$metadata_checkpoint_bytes" "$media_bytes"; do
+        [[ $value =~ ^[0-9]+$ ]] || fail 'Media metadata inventory returned a nonnumeric field.'
+      done
+      archive_bytes=$(directory_bytes "$archive_dir"); backup_bytes=$(directory_bytes "$backup_dir")
+    fi
     json_query "WITH db AS (
       SELECT pg_database_size(current_database()) database_size,
         coalesce(pg_total_relation_size('obs'::regclass),0) obs_total,
@@ -4002,10 +4079,12 @@ EOF
       fail 'Pre-restart DuckDB scratch inventory exceeds its bound.'
     restart_started=$(date --iso-8601=seconds)
     restart_log=$restart_work/supported-restart.log
+    probe_phase "journal-restart: running oscar.sh restart ($segments_before segments captured)"
     if ! sudo bash oscar.sh restart >"$restart_log" 2>&1; then
       emit_command_diagnostics 'Supported OSCAR restart' "$restart_log"
       fail 'The supported whole-deployment restart failed.'
     fi
+    probe_phase "journal-restart: waiting for oscar container healthy"
     deadline=$((SECONDS+180)); healthy=false
     while ((SECONDS < deadline)); do
       state=$(compose ps --format json oscar 2>/dev/null | grep -o '"Health":"[^"]*"' | head -n1 || true)
@@ -4036,60 +4115,157 @@ EOF
     [[ $segments_verified == "$segments_before" ]] ||
       fail 'Restart verification did not inspect every captured journal segment.'
     lane_root="/var/lib/oscar/files/.dailyfile-journal/segments/$directory_id"
+    probe_phase "journal-restart: verifying $segments_before journal segments post-restart"
     verify_counts=$(compose exec -T oscar sh -eu -c '
       root=$1
-      preserved=0; failures=0; checked=0
-      while IFS="|" read -r relative expected_bytes expected_sha; do
-        [ -n "$relative" ] || continue
-        checked=$((checked+1))
-        ok=false
-        case $relative in
-          *.seg)
-            candidate="$root/$relative"
-            if [ -f "$candidate" ] && [ ! -L "$candidate" ] &&
-               [ "$(stat -c %s -- "$candidate")" = "$expected_bytes" ] &&
-               [ "$(sha256sum -- "$candidate" | awk "{print \$1}")" = "$expected_sha" ]; then
-              ok=true
+      tmp_dir=$(mktemp -d /tmp/journal-restart-verify.XXXXXXXX)
+      trap '\''rm -rf -- "$tmp_dir"'\'' EXIT
+      cat >"$tmp_dir/before.tsv"
+      if command -v perl >/dev/null 2>&1 && command -v xargs >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+        # Use perl-base only (no Digest::SHA dependency) for O(1)-fork lstat screening
+        # plus one batched xargs -0 sha256sum over all sealed .seg files.
+        perl -e '\''
+          use strict;
+          use warnings;
+          my ($root, $before_path, $seg_paths, $open_tsv) = @ARGV;
+          open my $in, "<", $before_path or die $!;
+          open my $sp, ">:raw", $seg_paths or die $!;
+          open my $ot, ">", $open_tsv or die $!;
+          while (my $line = <$in>) {
+            chomp $line;
+            next unless length($line);
+            my ($relative, $expected_bytes, $expected_sha) = split /\|/, $line, 3;
+            next unless defined $relative && length($relative);
+            if ($relative =~ /\.seg\z/) {
+              my $cand = "$root/$relative";
+              my @st = lstat($cand);
+              if (@st && !-l _ && -f _ && $st[7] == $expected_bytes) {
+                print {$sp} $relative, "\0";
+              }
+            } elsif ($relative =~ /\.open\z/) {
+              print {$ot} "$relative|$expected_bytes|$expected_sha\n";
+            }
+          }
+          close $in; close $sp; close $ot;
+        '\'' "$root" "$tmp_dir/before.tsv" "$tmp_dir/seg.paths" "$tmp_dir/open.tsv"
+        : >"$tmp_dir/seg.sha"
+        if [ -s "$tmp_dir/seg.paths" ]; then
+          (cd "$root" && xargs -0 -r sha256sum --) <"$tmp_dir/seg.paths" >"$tmp_dir/seg.sha" 2>/dev/null || true
+        fi
+        open_checked=0; open_preserved=0; open_failures=0
+        while IFS="|" read -r relative expected_bytes expected_sha; do
+          [ -n "$relative" ] || continue
+          open_checked=$((open_checked+1))
+          ok=false
+          sealed="${relative%.open}.seg"
+          matches=0; candidate=
+          for rel in "$relative" "$sealed"; do
+            path="$root/$rel"
+            if [ -e "$path" ] || [ -L "$path" ]; then
+              if [ -f "$path" ] && [ ! -L "$path" ]; then
+                matches=$((matches+1)); candidate=$path
+              else
+                matches=99
+              fi
             fi
-            ;;
-          *.open)
-            sealed="${relative%.open}.seg"
-            matches=0; candidate=
-            for rel in "$relative" "$sealed"; do
-              path="$root/$rel"
-              if [ -e "$path" ] || [ -L "$path" ]; then
-                if [ -f "$path" ] && [ ! -L "$path" ]; then
-                  matches=$((matches+1)); candidate=$path
-                else
-                  matches=99
+          done
+          if [ "$matches" -eq 1 ]; then
+            size=$(stat -c %s -- "$candidate" 2>/dev/null || printf 0)
+            if [ "$size" -ge "$expected_bytes" ]; then
+              prefix_sha=$(head -c "$expected_bytes" -- "$candidate" | sha256sum | awk "{print \$1}")
+              [ "$prefix_sha" = "$expected_sha" ] && ok=true
+            fi
+          fi
+          if [ "$ok" = true ]; then open_preserved=$((open_preserved+1)); else open_failures=$((open_failures+1)); fi
+        done <"$tmp_dir/open.tsv"
+        perl -e '\''
+          use strict;
+          use warnings;
+          my ($before_path, $seg_sha_path, $oc, $op, $of) = @ARGV;
+          my %actual;
+          if (open my $sh, "<", $seg_sha_path) {
+            while (my $line = <$sh>) {
+              chomp $line;
+              if ($line =~ /^([0-9a-f]{64}) [ *](.+)\z/) {
+                $actual{$2} = $1;
+              }
+            }
+            close $sh;
+          }
+          my ($checked, $preserved, $failures) = ($oc + 0, $op + 0, $of + 0);
+          open my $in, "<", $before_path or die $!;
+          while (my $line = <$in>) {
+            chomp $line;
+            next unless length($line);
+            my ($relative, $expected_bytes, $expected_sha) = split /\|/, $line, 3;
+            next unless defined $relative && length($relative);
+            next if $relative =~ /\.open\z/;
+            $checked++;
+            if ($relative =~ /\.seg\z/ && defined($actual{$relative}) && $actual{$relative} eq $expected_sha) {
+              $preserved++;
+            } else {
+              $failures++;
+            }
+          }
+          close $in;
+          printf "%d|%d|%d\n", $checked, $preserved, $failures;
+        '\'' "$tmp_dir/before.tsv" "$tmp_dir/seg.sha" "$open_checked" "$open_preserved" "$open_failures"
+      else
+        preserved=0; failures=0; checked=0
+        while IFS="|" read -r relative expected_bytes expected_sha; do
+          [ -n "$relative" ] || continue
+          checked=$((checked+1))
+          ok=false
+          case $relative in
+            *.seg)
+              candidate="$root/$relative"
+              if [ -f "$candidate" ] && [ ! -L "$candidate" ] &&
+                 [ "$(stat -c %s -- "$candidate")" = "$expected_bytes" ] &&
+                 [ "$(sha256sum -- "$candidate" | awk "{print \$1}")" = "$expected_sha" ]; then
+                ok=true
+              fi
+              ;;
+            *.open)
+              sealed="${relative%.open}.seg"
+              matches=0; candidate=
+              for rel in "$relative" "$sealed"; do
+                path="$root/$rel"
+                if [ -e "$path" ] || [ -L "$path" ]; then
+                  if [ -f "$path" ] && [ ! -L "$path" ]; then
+                    matches=$((matches+1)); candidate=$path
+                  else
+                    matches=99
+                  fi
+                fi
+              done
+              if [ "$matches" -eq 1 ]; then
+                size=$(stat -c %s -- "$candidate" 2>/dev/null || printf 0)
+                if [ "$size" -ge "$expected_bytes" ]; then
+                  prefix_sha=$(head -c "$expected_bytes" -- "$candidate" | sha256sum | awk "{print \$1}")
+                  [ "$prefix_sha" = "$expected_sha" ] && ok=true
                 fi
               fi
-            done
-            if [ "$matches" -eq 1 ]; then
-              size=$(stat -c %s -- "$candidate" 2>/dev/null || printf 0)
-              if [ "$size" -ge "$expected_bytes" ]; then
-                prefix_sha=$(head -c "$expected_bytes" -- "$candidate" | sha256sum | awk "{print \$1}")
-                [ "$prefix_sha" = "$expected_sha" ] && ok=true
-              fi
-            fi
-            ;;
-        esac
-        if [ "$ok" = true ]; then preserved=$((preserved+1)); else failures=$((failures+1)); fi
-      done
-      printf "%s|%s|%s\n" "$checked" "$preserved" "$failures"
+              ;;
+          esac
+          if [ "$ok" = true ]; then preserved=$((preserved+1)); else failures=$((failures+1)); fi
+        done <"$tmp_dir/before.tsv"
+        printf "%s|%s|%s\n" "$checked" "$preserved" "$failures"
+      fi
     ' journal-restart-verify "$lane_root" <"$before_inventory") ||
       fail 'Post-restart segment verification inside container failed.'
+    probe_phase "journal-restart: checking pre-restart partials and service logs"
     IFS='|' read -r container_checked segments_preserved segment_failures <<<"$verify_counts"
     [[ $container_checked == "$segments_before" ]] ||
       fail 'Container restart verification did not inspect every captured journal segment.'
     # Hidden camera partials created after the restart are legitimate active recordings on a
     # live multi-lane site.  Count only pre-restart partials that survived the supported restart,
     # plus every temporary publication artifact (which is never a live camera output).
-    # Evaluate filename globs before -type f / -newermt so getdents64 skips lstat on millions
-    # of retained-media JPEGs and manifests (single pass instead of two full-tree walks).
+    # Prune immutable retained-media/v{1,2}/events trees here because full media-metadata-health
+    # exhaustively audits those 5M+ files for zero partials/unsafe entries immediately afterward.
     partial=$(compose exec -T oscar sh -eu -c '
       root=/var/lib/oscar/files; cutoff=$1
       find "$root" \
+        \( -path "$root/videos/retained-media/v1/events" -o -path "$root/videos/retained-media/v2/events" \) -prune -o \
         \( \( \( -name "*.partial" -o -name "*.partial.*" -o -name "*.partial-*" \) ! -newermt "$cutoff" \) \
            -o -name "*.tmp" -o -name "*.tmp.*" -o -name "*.tmp-*" \) \
         -type f -print 2>/dev/null | wc -l
@@ -5021,9 +5197,12 @@ EOF
     expected_member_count=$(wc -l <"$expected_inventory" | tr -d '[:space:]')
     [[ $expected_member_count == $((expected_sets * 6 + 1 + processed_expected + deletion_expected)) ]] ||
       fail 'Retained backup expectation inventory has an inconsistent exact member count.'
+    bc_t0=$SECONDS
+    probe_phase "backup-check: running oscar.sh backup"
     output=$(sudo bash oscar.sh backup)
     backup=$(printf '%s' "$output" | sed -n 's#^Backup created: .*/##p' | tail -n1)
     [[ $backup =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$ ]] || fail 'Backup command did not return a backup ID.'
+    probe_phase "backup-check: oscar.sh backup completed ($((SECONDS - bc_t0))s, id=$backup)"
     journal_confirmed_count=$(printf '%s\n' "$output" | sed -n \
       "s#^Confirmed \([0-9][0-9]*\) daily-file lane/day publication(s) from verified backup $backup\$#\1#p")
     [[ $journal_confirmed_count =~ ^[0-9]+$ && $journal_confirmed_count -le 100000 ]] ||
@@ -5057,7 +5236,7 @@ EOF
         head -n 3 /current | openssl dgst -sha256 -hmac "$key" -binary | openssl base64 -A
       ' | tr -d '\r\n')
     [[ $current_actual == "$current_expected" ]] || fail 'CURRENT HMAC authentication failed.'
-    [[ $(verify_backup_core_authentication "$root" "$backup_key_file" "$app_image") == verified ]] ||
+    [[ $(verify_backup_core_authentication "$root" "$backup_key_file" "$app_image" oscar-state.tar.gz) == verified ]] ||
       fail 'Independent backup HMAC/checksum/inventory verification failed.'
     hmac=$(tr -d '\r\n' <"$root/SHA256SUMS.hmac")
     [[ $hmac =~ ^[A-Za-z0-9+/]{43}=$ ]] || fail 'Backup HMAC marker is malformed.'
@@ -5151,10 +5330,13 @@ EOF
     [[ $sidecar_actual == "$sidecar_expected" ]] ||
       fail 'Journal-confirmation audit sidecar HMAC is invalid.'
     backup_verify_log=$backup_work/backup-verify.log
-    if ! sudo bash oscar.sh backup-verify "$backup" >"$backup_verify_log" 2>&1; then
+    bc_t1=$SECONDS
+    probe_phase "backup-check: running oscar.sh backup-verify $backup"
+    if ! sudo bash oscar.sh backup-verify "$backup" >"$backup_verify_log" 2> >(tee -a "$backup_verify_log" >&2); then
       emit_command_diagnostics 'OSCAR backup verification' "$backup_verify_log"
       fail 'Supported backup verification rejected the newly created backup.'
     fi
+    probe_phase "backup-check: oscar.sh backup-verify completed ($((SECONDS - bc_t1))s)"
     catalog_inventory=$backup_work/catalog-generation-ids.txt
     psql_admin --quiet --tuples-only --no-align --command "
       SELECT id::text FROM oscar_archive_generation
@@ -5167,8 +5349,14 @@ EOF
     [[ $epoch == 1 && $catalog_generation_receipt == "$generation_count|$generation_sha|$generation_bytes" ]] ||
       fail 'VERIFIED catalog epoch does not exactly match the authenticated backup-time archive-generation receipt.'
     backup_reference="oscar-backup:$backup/oscar-state.tar.gz#sha256=$oscar_state_sha"
+    bc_t2=$SECONDS
+    probe_phase "backup-check: inspecting oscar-state.tar.gz stream + compressed SHA-256"
     state_listing=$backup_work/state-listing.txt
     state_types=$backup_work/state-types.txt
+    retained_listing=$backup_work/retained-listing.txt
+    retained_types=$backup_work/retained-types.txt
+    journal_listing=$backup_work/journal-segments-listing.txt
+    state_summary=$backup_work/state-summary.txt
     combined_extract_dir=$backup_work/state-combined-extracted
     mkdir -p "$combined_extract_dir"
     single_pass_patterns=$backup_work/single-pass-extract-patterns.txt
@@ -5181,7 +5369,240 @@ EOF
     fi
     extract_rc_file=$backup_work/state-extract.rc
     extract_pid=''
-    if command -v mkfifo >/dev/null 2>&1 && (command -v pigz >/dev/null 2>&1 || command -v gzip >/dev/null 2>&1) && command -v tee >/dev/null 2>&1; then
+    python_stream_inspected=false
+    state_sha_verified=false
+    if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1 && (command -v pigz >/dev/null 2>&1 || command -v gzip >/dev/null 2>&1) && command -v tee >/dev/null 2>&1; then
+      # Fused single-pass compressed SHA-256 + streaming tar inspection + selective witness extraction:
+      # reads oscar-state.tar.gz ONCE off disk, hashes compressed bytes before decompression, validates
+      # member safety/counts/regexes in <15 MiB RAM with zero 500 MiB /tmp listing files, and safely
+      # extracts only journal segments + exact retained-media witness files using O_NOFOLLOW.
+      inspect_script=$backup_work/inspect-state-tar.py
+      cat >"$inspect_script" <<'OSCAR_PY_STATE_INSPECT'
+import os, re, sys, tarfile
+
+expected_inv_path = sys.argv[1]
+journal_confirmed = int(sys.argv[2])
+extract_root = os.path.realpath(sys.argv[3])
+journal_list_path = sys.argv[4]
+retained_list_path = sys.argv[5]
+retained_types_path = sys.argv[6]
+summary_path = sys.argv[7]
+
+want_retained = set()
+if os.path.isfile(expected_inv_path):
+    with open(expected_inv_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split("|")
+            if len(parts) >= 2 and parts[1]:
+                want_retained.add(parts[1])
+
+re_processed = re.compile(r"^files/videos/retained-media/v1/retention-processed-index/[0-9]{19}-(0[0-9]|1[01])\.idx$")
+re_deletion = re.compile(r"^files/videos/retained-media/v1/deletion-index/[0-9a-f]{2}/[0-9a-f]{4}\.idx$")
+re_manifest = re.compile(r"^files/videos/retained-media/v[12]/events/.+/manifest\.json$")
+re_jpeg = re.compile(r"^files/videos/retained-media/v[12]/events/.+/frame-0[1-5]\.jpg$")
+
+def member_type_char(m):
+    if m.isreg():
+        return "-"
+    if m.isdir():
+        return "d"
+    if m.issym():
+        return "l"
+    if m.islnk():
+        return "h"
+    if m.isfifo():
+        return "p"
+    if m.ischr():
+        return "c"
+    if m.isblk():
+        return "b"
+    return "?"
+
+def safe_extract_regular(tf_obj, member, norm_rel):
+    segs = norm_rel.split("/")
+    if not segs or any(s in ("", ".", "..") for s in segs):
+        sys.exit(21)
+    cur = extract_root
+    for seg in segs[:-1]:
+        nxt = os.path.join(cur, seg)
+        if os.path.islink(nxt):
+            sys.exit(22)
+        if not os.path.exists(nxt):
+            os.mkdir(nxt, 0o700)
+        elif not os.path.isdir(nxt):
+            sys.exit(22)
+        cur = nxt
+    dest = os.path.join(cur, segs[-1])
+    if os.path.lexists(dest):
+        # Preserve first copy; duplicate membership is recorded and rejected by caller.
+        return
+    resolved_parent = os.path.realpath(cur)
+    if resolved_parent != extract_root and not resolved_parent.startswith(extract_root + os.sep):
+        sys.exit(21)
+    src = tf_obj.extractfile(member)
+    if src is None:
+        sys.exit(22)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+    finally:
+        src.close()
+
+member_count = 0
+duck_scratch_excluded = True
+retained_prefix = False
+checkpoint_included = False
+processed_indexes = 0
+deletion_indexes = 0
+retained_manifests = 0
+retained_jpegs = 0
+
+with open(journal_list_path, "w", encoding="utf-8") as j_out, \
+     open(retained_list_path, "w", encoding="utf-8") as r_list, \
+     open(retained_types_path, "w", encoding="utf-8") as r_types:
+    try:
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
+            for m in tf:
+                member_count += 1
+                if member_count > 15000000:
+                    sys.exit(20)
+                raw = m.name
+                if not raw or raw.startswith("/") or "\n" in raw or "\r" in raw or "\x00" in raw:
+                    sys.exit(21)
+                if ".." in raw.split("/"):
+                    sys.exit(21)
+                norm = raw[2:] if raw.startswith("./") else raw
+                norm_stripped = norm.rstrip("/")
+
+                if norm_stripped == "duckdb-tmp" or norm_stripped.startswith("duckdb-tmp/"):
+                    duck_scratch_excluded = False
+                if norm_stripped == "files/videos/retained-media/v1" or norm_stripped.startswith("files/videos/retained-media/v1/"):
+                    retained_prefix = True
+                if norm_stripped == "files/videos/retained-media/v1/.metadata-reclamation-checkpoint.json":
+                    checkpoint_included = True
+                elif norm_stripped.startswith("files/videos/retained-media/v1/retention-processed-index/"):
+                    if re_processed.match(norm_stripped):
+                        processed_indexes += 1
+                elif norm_stripped.startswith("files/videos/retained-media/v1/deletion-index/"):
+                    if re_deletion.match(norm_stripped):
+                        deletion_indexes += 1
+                elif norm_stripped.startswith("files/videos/retained-media/v"):
+                    if norm_stripped.endswith("/manifest.json") and re_manifest.match(norm_stripped):
+                        retained_manifests += 1
+                    elif norm_stripped.endswith(".jpg") and re_jpeg.match(norm_stripped):
+                        retained_jpegs += 1
+
+                extracted_now = False
+                if journal_confirmed > 0 and (
+                    norm_stripped == "files/.dailyfile-journal/segments"
+                    or norm_stripped.startswith("files/.dailyfile-journal/segments/")
+                ):
+                    if not (m.isreg() or m.isdir()):
+                        sys.exit(22)
+                    if norm_stripped.startswith("files/.dailyfile-journal/segments/"):
+                        j_out.write(raw + "\n")
+                    if m.isreg():
+                        safe_extract_regular(tf, m, norm_stripped)
+                        extracted_now = True
+
+                if norm_stripped in want_retained:
+                    r_list.write(raw + "\n")
+                    r_types.write(member_type_char(m) + "\n")
+                    if m.isreg() and not extracted_now:
+                        safe_extract_regular(tf, m, norm_stripped)
+
+                tf.members.clear()
+    except tarfile.TarError:
+        sys.exit(23)
+
+while True:
+    rem = sys.stdin.buffer.read(65536)
+    if not rem:
+        break
+    if any(rem):
+        sys.exit(24)
+
+with open(summary_path, "w", encoding="utf-8") as s_out:
+    s_out.write(
+        f"{member_count}|{'true' if duck_scratch_excluded else 'false'}|"
+        f"{'true' if retained_prefix else 'false'}|{'true' if checkpoint_included else 'false'}|"
+        f"{processed_indexes}|{deletion_indexes}|{retained_manifests}|{retained_jpegs}\n"
+    )
+OSCAR_PY_STATE_INSPECT
+      chmod 600 "$inspect_script"
+      state_sha_fifo=$backup_work/state-sha.fifo
+      state_sha_file=$backup_work/state-sha.txt
+      gz_rc_file=$backup_work/state-gz.rc
+      py_rc_file=$backup_work/state-py.rc
+      mkfifo "$state_sha_fifo"
+      (
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum <"$state_sha_fifo" | awk '{print $1}' >"$state_sha_file"
+        else
+          shasum --algorithm 256 <"$state_sha_fifo" | awk '{print $1}' >"$state_sha_file"
+        fi
+      ) &
+      sha_pid=$!
+      set +e
+      (
+        set +e
+        if command -v pigz >/dev/null 2>&1; then
+          tee "$state_sha_fifo" <"$root/oscar-state.tar.gz" | pigz -dc
+        else
+          tee "$state_sha_fifo" <"$root/oscar-state.tar.gz" | gzip -dc
+        fi
+        ps=("${PIPESTATUS[@]}")
+        if [[ ${ps[0]:-1} -eq 0 && ${ps[1]:-1} -eq 0 ]]; then
+          echo 0 >"$gz_rc_file"
+        else
+          echo 1 >"$gz_rc_file"
+        fi
+      ) | python3 "$inspect_script" "$expected_inventory" "$journal_confirmed_count" \
+          "$combined_extract_dir" "$journal_listing" "$retained_listing" "$retained_types" "$state_summary"
+      py_rc=$?
+      echo "$py_rc" >"$py_rc_file"
+      wait "$sha_pid" || true
+      set -e
+      rm -f -- "$state_sha_fifo" "$inspect_script"
+      py_rc=$(cat "$py_rc_file" 2>/dev/null || echo 1)
+      gz_rc=$(cat "$gz_rc_file" 2>/dev/null || echo 1)
+      if [[ $py_rc == 20 ]]; then
+        rm -rf -- "$combined_extract_dir"
+        fail 'OSCAR state backup member inventory exceeds its 15,000,000-entry safety bound.'
+      elif [[ $py_rc == 21 ]]; then
+        rm -rf -- "$combined_extract_dir"
+        fail 'OSCAR state backup contains an absolute or traversal member.'
+      elif [[ $py_rc == 22 ]]; then
+        rm -rf -- "$combined_extract_dir"
+        fail 'OSCAR state backup daily-journal segment tree contains a non-regular/non-directory member.'
+      elif [[ $py_rc != 0 || $gz_rc != 0 ]]; then
+        rm -rf -- "$combined_extract_dir"
+        fail 'Single-pass OSCAR state backup inspection failed.'
+      fi
+      actual_state_sha=$(tr -d '[:space:]' <"$state_sha_file" 2>/dev/null || true)
+      if [[ -n ${oscar_state_sha:-} ]]; then
+        [[ $actual_state_sha == "$oscar_state_sha" ]] || {
+          rm -rf -- "$combined_extract_dir"
+          fail 'Independent OSCAR state archive checksum verification failed.'
+        }
+        state_sha_verified=true
+      fi
+      [[ -z $(find "$combined_extract_dir" -type l -print -quit 2>/dev/null) ]] || {
+        rm -rf -- "$combined_extract_dir"
+        fail 'OSCAR state backup extraction produced a symbolic link.'
+      }
+      IFS='|' read -r member_count duck_scratch_excluded retained_prefix checkpoint_included \
+        processed_indexes deletion_indexes retained_manifests retained_jpegs <"$state_summary"
+      python_stream_inspected=true
+    elif command -v mkfifo >/dev/null 2>&1 && (command -v pigz >/dev/null 2>&1 || command -v gzip >/dev/null 2>&1) && command -v tee >/dev/null 2>&1; then
       # Single decompression pass (preferring pigz -dc when available, falling back to gzip -dc)
       # captures canonical member names, leading type flags, AND selective daily-journal +
       # expected retained-media extraction concurrently so backup-check never re-decompresses
@@ -5249,10 +5670,25 @@ EOF
         rm -rf -- "$combined_extract_dir"
         fail 'Single-pass OSCAR state backup listing failed.'
       }
+      if [[ -n ${oscar_state_sha:-} ]]; then
+        [[ $(sha256_file "$root/oscar-state.tar.gz") == "$oscar_state_sha" ]] || {
+          rm -rf -- "$combined_extract_dir"
+          fail 'Independent OSCAR state archive checksum verification failed.'
+        }
+        state_sha_verified=true
+      fi
     else
+      if [[ -n ${oscar_state_sha:-} ]]; then
+        [[ $(sha256_file "$root/oscar-state.tar.gz") == "$oscar_state_sha" ]] || {
+          rm -rf -- "$combined_extract_dir"
+          fail 'Independent OSCAR state archive checksum verification failed.'
+        }
+        state_sha_verified=true
+      fi
       tar -tzf "$root/oscar-state.tar.gz" >"$state_listing"
       state_types=''
     fi
+    if ! $python_stream_inspected; then
     member_count=$(wc -l <"$state_listing" | tr -d '[:space:]')
     [[ $member_count =~ ^[0-9]+$ && $member_count -le 15000000 ]] || {
       rm -rf -- "$combined_extract_dir"
@@ -5268,7 +5704,6 @@ EOF
     combined_raw_list=$backup_work/combined-extract-raw.txt
     : >"$combined_raw_list"
     journal_tar_prefix=''
-    journal_listing=$backup_work/journal-segments-listing.txt
     if ((journal_confirmed_count > 0)); then
       grep -E '^([.]/)?files/[.]dailyfile-journal/segments/' "$state_listing" >"$journal_listing" || true
       if grep -Fq './files/.dailyfile-journal/segments/' "$journal_listing"; then
@@ -5305,8 +5740,11 @@ EOF
         if (normalized in want) print $0
       }
     ' "$expected_inventory" "$state_listing" >>"$combined_raw_list"
+    fi
     single_pass_extracted=false
-    if [[ -n $extract_pid && $(cat "$extract_rc_file" 2>/dev/null) == 0 ]]; then
+    if $python_stream_inspected; then
+      single_pass_extracted=true
+    elif [[ -n $extract_pid && $(cat "$extract_rc_file" 2>/dev/null) == 0 ]]; then
       if [[ -z $(find "$combined_extract_dir" -type l -print -quit 2>/dev/null) ]]; then
         single_pass_complete=true
         while IFS= read -r raw_member; do
@@ -5322,7 +5760,7 @@ EOF
         fi
       fi
     fi
-    if [[ -s $combined_raw_list ]] && ! $single_pass_extracted; then
+    if ! $python_stream_inspected && [[ -s $combined_raw_list ]] && ! $single_pass_extracted; then
       rm -rf -- "$combined_extract_dir"
       mkdir -p "$combined_extract_dir"
       if command -v pigz >/dev/null 2>&1; then
@@ -5332,6 +5770,10 @@ EOF
       fi
     fi
     journal_extract_dir=$combined_extract_dir
+    [[ $state_sha_verified == true ]] || {
+      rm -rf -- "$combined_extract_dir"
+      fail 'Independent OSCAR state archive checksum was not verified.'
+    }
     receipt_count=0; invalid_receipts=0; receipt_segments_verified=0
     receipt_root=files/.dailyfile-journal/backup-confirmations
     confirmation_set_member="$receipt_root/.sets/$backup.json"
@@ -5500,22 +5942,29 @@ SQL
         ' empty-journal-confirmation "$confirmation_set_member" ||
         fail 'Zero-candidate daily-journal confirmation unexpectedly published a set marker.'
     fi
-    duck_scratch_excluded=true
-    grep -Eq '^([.]/)?duckdb-tmp(/|$)' "$state_listing" && duck_scratch_excluded=false
-    retained_prefix=false
-    grep -Eq '^([.]/)?files/videos/retained-media/v1(/|$)' "$state_listing" && retained_prefix=true
-    checkpoint_included=false
-    grep -Eq '^([.]/)?files/videos/retained-media/v1/[.]metadata-reclamation-checkpoint[.]json$' "$state_listing" && checkpoint_included=true
-    processed_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/retention-processed-index/[0-9]{19}-(0[0-9]|1[01])[.]idx$' "$state_listing" || true)
-    deletion_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/deletion-index/[0-9a-f]{2}/[0-9a-f]{4}[.]idx$' "$state_listing" || true)
-    retained_manifests=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/manifest[.]json$' "$state_listing" || true)
-    retained_jpegs=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/frame-0[1-5][.]jpg$' "$state_listing" || true)
-    exact_retained_members=$(verify_retained_backup_members \
-      "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work" \
-      "$state_listing" "$state_types" "$combined_extract_dir")
+    if $python_stream_inspected; then
+      exact_retained_members=$(verify_retained_backup_members \
+        "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work" \
+        "$retained_listing" "$retained_types" "$combined_extract_dir")
+    else
+      duck_scratch_excluded=true
+      grep -Eq '^([.]/)?duckdb-tmp(/|$)' "$state_listing" && duck_scratch_excluded=false
+      retained_prefix=false
+      grep -Eq '^([.]/)?files/videos/retained-media/v1(/|$)' "$state_listing" && retained_prefix=true
+      checkpoint_included=false
+      grep -Eq '^([.]/)?files/videos/retained-media/v1/[.]metadata-reclamation-checkpoint[.]json$' "$state_listing" && checkpoint_included=true
+      processed_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/retention-processed-index/[0-9]{19}-(0[0-9]|1[01])[.]idx$' "$state_listing" || true)
+      deletion_indexes=$(grep -Ec '^([.]/)?files/videos/retained-media/v1/deletion-index/[0-9a-f]{2}/[0-9a-f]{4}[.]idx$' "$state_listing" || true)
+      retained_manifests=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/manifest[.]json$' "$state_listing" || true)
+      retained_jpegs=$(grep -Ec '^([.]/)?files/videos/retained-media/v[12]/events/.+/frame-0[1-5][.]jpg$' "$state_listing" || true)
+      exact_retained_members=$(verify_retained_backup_members \
+        "$root/oscar-state.tar.gz" "$expected_inventory" "$backup_work" \
+        "$state_listing" "$state_types" "$combined_extract_dir")
+    fi
     [[ $exact_retained_members == "$expected_member_count" &&
        $processed_indexes == "$processed_expected" && $deletion_indexes == "$deletion_expected" ]] ||
       fail 'Backup did not preserve the complete exact retained-media expectation inventory.'
+    probe_phase "backup-check: state tar inspection & retained witness verification completed ($((SECONDS - bc_t2))s)"
     atomic_state_machine_exact=false
     if grep -Fq 'recover_single_backup_state "$image"' oscar-storage.sh &&
        grep -Fq 'publish_export_directory "$work" "$final"' oscar-storage.sh &&
@@ -5741,17 +6190,11 @@ SQL
   compaction-health)
     has_stream_set=$(scalar "SELECT (to_regclass(current_schema()||'.oscar_archive_stream_set') IS NOT NULL)::int;")
     if [[ $has_stream_set == 1 ]]; then
-      separation_sql="separation AS (
-        SELECT count(*) count
-        FROM oscar_archive_generation g
-        JOIN LATERAL (
-          SELECT s.datastream_id FROM oscar_archive_schema s WHERE s.generation_id=g.id
-          UNION
-          SELECT unnest(ss.datastream_ids) AS datastream_id
-          FROM oscar_archive_stream_set ss
-          WHERE g.telemetry_stream_set_id IS NOT NULL AND ss.id=g.telemetry_stream_set_id
-        ) resolved ON true
-        JOIN obs_datastreams d ON d.id=resolved.datastream_id
+      separation_sql="bad_schema_pairs AS (
+        SELECT g.id AS generation_id, s.datastream_id
+        FROM oscar_archive_schema s
+        JOIN oscar_archive_generation g ON g.id=s.generation_id
+        JOIN obs_datastreams d ON d.id=s.datastream_id
         WHERE g.state IN ('ACTIVE','SEALED')
           AND (
             (g.profile='RAW_EVENTS'
@@ -5763,6 +6206,49 @@ SQL
             (g.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS')
               AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names))
           )
+      ),
+      stream_set_flags AS (
+        SELECT ss.id AS stream_set_id,
+          bool_or(coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM event_names)) AS has_non_event,
+          bool_or(coalesce(d.data->>'outputName','') IN (SELECT name FROM event_names)) AS has_event,
+          bool_or(coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names)) AS has_non_legacy_event
+        FROM oscar_archive_stream_set ss
+        CROSS JOIN LATERAL unnest(ss.datastream_ids) AS u(datastream_id)
+        JOIN obs_datastreams d ON d.id=u.datastream_id
+        GROUP BY ss.id
+      ),
+      bad_stream_set_generations AS (
+        SELECT g.id AS generation_id, g.profile, g.telemetry_stream_set_id
+        FROM oscar_archive_generation g
+        JOIN stream_set_flags ssf ON ssf.stream_set_id=g.telemetry_stream_set_id
+        WHERE g.state IN ('ACTIVE','SEALED')
+          AND g.telemetry_stream_set_id IS NOT NULL
+          AND (
+            (g.profile='RAW_EVENTS' AND ssf.has_non_event)
+            OR (g.profile IN ('RAW_TELEMETRY','DAILY_TELEMETRY') AND ssf.has_event)
+            OR (g.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS') AND ssf.has_non_legacy_event)
+          )
+      ),
+      bad_stream_set_pairs AS (
+        SELECT bg.generation_id, u.datastream_id
+        FROM bad_stream_set_generations bg
+        JOIN oscar_archive_stream_set ss ON ss.id=bg.telemetry_stream_set_id
+        CROSS JOIN LATERAL unnest(ss.datastream_ids) AS u(datastream_id)
+        JOIN obs_datastreams d ON d.id=u.datastream_id
+        WHERE (bg.profile='RAW_EVENTS'
+                AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM event_names))
+           OR (bg.profile IN ('RAW_TELEMETRY','DAILY_TELEMETRY')
+                AND coalesce(d.data->>'outputName','') IN (SELECT name FROM event_names))
+           OR (bg.profile IN ('DAILY_EVENTS','MONTHLY_EVENTS')
+                AND coalesce(d.data->>'outputName','') NOT IN (SELECT name FROM legacy_event_names))
+      ),
+      separation AS (
+        SELECT count(*) count
+        FROM (
+          SELECT generation_id, datastream_id FROM bad_schema_pairs
+          UNION
+          SELECT generation_id, datastream_id FROM bad_stream_set_pairs
+        ) violations
       ),"
     else
       separation_sql="separation AS (
@@ -6075,9 +6561,37 @@ SQL
         v2_symlinks=1
       elif [ -d "$v2_root" ]; then
         v2_present=true
-        v2_symlinks=$(find "$v2_root" -xdev -type l 2>/dev/null | wc -l | tr -d "[:space:]")
-        if [ -d "$v2_root/events" ] && [ ! -L "$v2_root/events" ]; then
-          v2_wrapper_violations=$(find "$v2_root/events" -xdev -mindepth 3 -maxdepth 6 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+        if command -v perl >/dev/null 2>&1; then
+          v2_scan=$(find "$v2_root" -xdev -mindepth 1 -printf "%y\t%P\0" 2>/dev/null | perl -0 -e '\''
+            use strict; use warnings;
+            my ($links, $wrappers) = (0, 0);
+            while (my $rec = <STDIN>) {
+              chomp $rec;
+              my $t = index($rec, "\t");
+              next if $t < 0;
+              my $type = substr($rec, 0, $t);
+              my $rel = substr($rec, $t + 1);
+              if ($type eq "l") { $links++; }
+              elsif ($type eq "d" && $rel =~ m{^events/}) {
+                my @parts = split /\//, $rel;
+                # Relative to events/, depth is scalar(@parts) - 1; check mindepth 3 .. maxdepth 6
+                my $depth = scalar(@parts) - 1;
+                my $base = $parts[-1];
+                if ($depth >= 3 && $depth <= 6 && ($base eq "lanes" || $base eq "cameras")) {
+                  $wrappers++;
+                }
+              }
+            }
+            printf "%d|%d\n", $links, $wrappers;
+          '\'')
+          IFS="|" read -r v2_symlinks v2_wrapper_violations <<EOF
+$v2_scan
+EOF
+        else
+          v2_symlinks=$(find "$v2_root" -xdev -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+          if [ -d "$v2_root/events" ] && [ ! -L "$v2_root/events" ]; then
+            v2_wrapper_violations=$(find "$v2_root/events" -xdev -mindepth 3 -maxdepth 6 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+          fi
         fi
       fi
       bad_queue_shards=0

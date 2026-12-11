@@ -1,5 +1,5 @@
 import {join} from "node:path";
-import {chromium, type Browser, type BrowserContext, type Page} from "playwright";
+import {chromium, type Browser, type BrowserContext, type Cookie, type Page} from "playwright";
 import type {SuiteConfig} from "./types.js";
 import {RunReporter} from "./reporter.js";
 import {safeName} from "./util.js";
@@ -180,6 +180,7 @@ export class BrowserHarness {
   private readonly expectedHttpStatuses = new Map<number, number>();
   private disruptionPhaseDepth = 0;
   private alarmTransferCameraFixtureValue: AlarmTransferCameraFixture | undefined;
+  private primarySessionCookies: Cookie[] = [];
 
   constructor(private readonly config: SuiteConfig, private readonly reporter: RunReporter) {}
 
@@ -443,6 +444,7 @@ export class BrowserHarness {
       if (session.username !== this.config.oscarUsername) {
         throw new Error(`OSCAR session belongs to ${session.username ?? "an unknown user"}`);
       }
+      this.primarySessionCookies = await this.oscarContext.cookies().catch(() => []);
     } finally {
       await page.close();
     }
@@ -618,15 +620,24 @@ export class BrowserHarness {
       attachTelemetry?: boolean;
       colorScheme?: "light" | "dark" | "no-preference";
       viewport?: {width: number; height: number};
+      reuseCookieSession?: boolean;
     },
   ): Promise<T> {
     if (!this.browser) throw new Error("Browser harness is not started");
+    const canReusePrimaryCookies =
+      options?.reuseCookieSession === true &&
+      username === this.config.oscarUsername &&
+      password === this.config.oscarPassword &&
+      this.primarySessionCookies.length > 0;
     const context = await this.browser.newContext({
       ignoreHTTPSErrors: true,
       httpCredentials: {username, password},
       viewport: options?.viewport ?? {width: 1600, height: 1000},
       locale: "en-US",
       ...(options?.colorScheme ? {colorScheme: options.colorScheme} : {}),
+      // Reuse only verified primary session cookies while leaving origins: [] so
+      // localStorage/IndexedDB stay 100% pristine for isolated UI scenarios.
+      ...(canReusePrimaryCookies ? {storageState: {cookies: this.primarySessionCookies, origins: []}} : {}),
     });
     context.setDefaultTimeout(this.config.uiTimeoutMs);
     context.setDefaultNavigationTimeout(this.config.uiTimeoutMs);
@@ -634,20 +645,40 @@ export class BrowserHarness {
       this.attachContext(context, "viewer");
     }
     try {
-      const loginPage = await context.newPage();
-      try {
-        await loginPage.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
-        const usernameField = loginPage.getByLabel("Username");
-        if (await usernameField.isVisible().catch(() => false)) {
-          await usernameField.fill(username);
-          await loginPage.getByLabel("Password").fill(password);
-          await Promise.all([
-            loginPage.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
-            loginPage.getByRole("button", {name: "Sign in", exact: true}).click(),
-          ]);
+      let authenticated = false;
+      if (canReusePrimaryCookies) {
+        const res = await context.request.get(`${this.config.oscarBaseUrl}/session`).catch(() => null);
+        if (res) {
+          try {
+            if (res.ok()) {
+              const session = (await res.json().catch(() => null)) as {username?: string} | null;
+              authenticated = session?.username === username;
+            }
+          } finally {
+            await res.dispose().catch(() => undefined);
+          }
         }
-      } finally {
-        await loginPage.close();
+      }
+      if (!authenticated) {
+        const loginPage = await context.newPage();
+        try {
+          await loginPage.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
+          const usernameField = loginPage.getByLabel("Username");
+          if (await usernameField.isVisible().catch(() => false)) {
+            await usernameField.fill(username);
+            await loginPage.getByLabel("Password").fill(password);
+            await Promise.all([
+              loginPage.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
+              loginPage.getByRole("button", {name: "Sign in", exact: true}).click(),
+            ]);
+          }
+        } finally {
+          await loginPage.close();
+        }
+        if (username === this.config.oscarUsername && password === this.config.oscarPassword) {
+          const refreshedCookies = await context.cookies().catch(() => []);
+          if (refreshedCookies.length > 0) this.primarySessionCookies = refreshedCookies;
+        }
       }
       return await operation(context);
     } finally {
