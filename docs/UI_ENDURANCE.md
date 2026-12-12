@@ -82,3 +82,27 @@ Each run writes private (`0700`/`0600`) crash-safe artifacts under `results/ui-e
 - `adjudications.csv` — per-cycle operator workflow results & ConSys verification
 - `cycles.jsonl` — structured cycle log
 - `errors.csv` and `evidence/*.png` — console/network diagnostics and failure screenshots
+
+## Multi-Station Full-Workflow Scoped UI Endurance Swarm (`ui-endurance-swarm`)
+
+To simulate an entire multi-station large port/border control room concurrently clearing alarms against the same OSCAR server — with real per-station Chromium browsers, real WebSocket/HLS/HTTP2 concurrency, real end-to-end operator adjudication workflows, and zero alarms slipping through the cracks — use `scripts/run-ui-endurance-swarm.sh` (`npm run test:ui-endurance-swarm`):
+
+```bash
+# Default 6-station full-site topology on a canonical 50-lane deployment:
+#   5 disjoint gate operator stations (east-gate, west-gate, north-gate, south-gate, pedestrian; 10 lanes each)
+#   + 1 unscoped 50-lane Command Center wallboard & rotating isolation verifier
+./scripts/run-ui-endurance-swarm.sh \
+  --preset six-station \
+  --continuous \
+  --interval-ms 15000 \
+  --busy-interval-ms 2000 \
+  --stagger-ms 3000 \
+  --include-reserved-lane
+```
+
+Each station runs as a **completely separate OS process and headless Chromium instance** with its own cookies, TLS sockets, Service Worker registration, and output directory under `results/ui-endurance-swarm/<run-id>/stations/<station-id>/`.
+
+- **Strict Scoped Isolation (`--pin-view` + `--skip-unscoped-wallboard`):** Each operator station pins 100% of its workflows (`pwa-notification-detail`, `scoped-quickview-inline`, `event-log-filter-detail`, `bounded-bulk-adjudication`) to its assigned operational view so sibling stations never collide on the same lanes.
+- **Adaptive Real-Operator Queue Draining (`--busy-interval-ms`):** Whenever unadjudicated alarms remain in a station's pinned view, the station advances to the next alarm after `--busy-interval-ms` (default `2000ms`) instead of waiting for the idle `--interval-ms` (`15000ms`), draining queues continuously in real time while still resting cleanly when idle or yielding to `/run/lock/oscar-regression-suite/suite.lock`.
+- **Optional Per-Station Credentials:** Pass `--stations east-gate:op1:PASS_OP1,west-gate:op2:PASS_OP2,...,wallboard` to authenticate each station with a distinct OSCAR operator account (passwords are read strictly from environment variables, never CLI arguments).
+- **Live Aggregated Swarm Reports:** The supervisor atomically refreshes `results/ui-endurance-swarm/<run-id>/swarm-summary.{json,md}` every 10 seconds with per-station pass/fail/skip counts, alarms cleared/hr, `p50`/`p95`/`max` end-to-end adjudication latency, JS heap, errors, restarts, and site-wide queue backlog verdict (`CLEAR`, `ACTIVE_DRAINING`, or `ELEVATED_BACKLOG`).

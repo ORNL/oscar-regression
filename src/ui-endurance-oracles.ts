@@ -177,13 +177,65 @@ export interface UiEnduranceCliOptions {
   readonly maxCycles?: number;
   readonly durationSeconds?: number;
   readonly cycleIntervalMs: number;
+  readonly busyIntervalMs?: number;
   readonly scopedHoldCycles: number;
   readonly operatorRecycleCycles: number;
   readonly wallboardSettleMs: number;
   readonly readOnlyWallboard: boolean;
   readonly includeReservedLane: boolean;
+  readonly skipUnscopedWallboard: boolean;
+  readonly pinView?: string;
+  readonly stationId?: string;
+  readonly outputDir?: string;
+  readonly username?: string;
+  readonly passwordEnv?: string;
   readonly spectraDir?: string;
   readonly adjudicateLanes?: ReadonlySet<string>;
+}
+
+export interface DurationLatencySummary {
+  readonly count: number;
+  readonly avgMs: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly maxMs: number;
+}
+
+export function computeDurationPercentiles(durationsMs: readonly number[]): DurationLatencySummary {
+  const valid = durationsMs
+    .filter((value) => Number.isFinite(value) && value >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) {
+    return {count: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0};
+  }
+  const sum = valid.reduce((acc, value) => acc + value, 0);
+  const percentile = (p: number): number => {
+    const idx = Math.min(valid.length - 1, Math.max(0, Math.ceil((p / 100) * valid.length) - 1));
+    return Math.round(valid[idx]!);
+  };
+  return {
+    count: valid.length,
+    avgMs: Math.round(sum / valid.length),
+    p50Ms: percentile(50),
+    p95Ms: percentile(95),
+    maxMs: Math.round(valid[valid.length - 1]!),
+  };
+}
+
+export function resolveAdaptiveCycleSleepMs(params: {
+  readonly remainingUnadjudicated: number;
+  readonly yieldedToSuiteLock: boolean;
+  readonly idleIntervalMs: number;
+  readonly busyIntervalMs?: number | undefined;
+}): number {
+  if (
+    params.busyIntervalMs !== undefined &&
+    !params.yieldedToSuiteLock &&
+    params.remainingUnadjudicated > 0
+  ) {
+    return Math.min(params.idleIntervalMs, params.busyIntervalMs);
+  }
+  return params.idleIntervalMs;
 }
 
 export interface ObservationDisambiguators {
@@ -787,32 +839,41 @@ export function buildCycleExecutionPlan(params: {
   readonly operatorViews?: readonly string[] | undefined;
   readonly scopedHoldCycles: number;
   readonly operatorRecycleCycles?: number | undefined;
+  readonly pinView?: string | undefined;
+  readonly stationId?: string | undefined;
 }): CycleExecutionPlan {
   if (!Number.isSafeInteger(params.cycleIndex) || params.cycleIndex < 0) {
     throw new Error("cycleIndex must be a non-negative safe integer");
   }
   const holdCycles = Math.max(1, params.scopedHoldCycles);
   const recycleCycles = Math.max(1, params.operatorRecycleCycles ?? DEFAULT_OPERATOR_RECYCLE_CYCLES);
-  const views = params.configuredViews && params.configuredViews.length > 0
-    ? params.configuredViews
-    : REQUIRED_OPERATIONAL_VIEW_KEYS;
-  const opViews = params.operatorViews && params.operatorViews.length > 0
-    ? params.operatorViews
-    : views;
+  const pinnedView = params.pinView?.trim() || undefined;
+  const views = pinnedView
+    ? [pinnedView]
+    : params.configuredViews && params.configuredViews.length > 0
+      ? params.configuredViews
+      : REQUIRED_OPERATIONAL_VIEW_KEYS;
+  const opViews = pinnedView
+    ? [pinnedView]
+    : params.operatorViews && params.operatorViews.length > 0
+      ? params.operatorViews
+      : views;
 
   const workflow = UI_ENDURANCE_WORKFLOWS[params.cycleIndex % UI_ENDURANCE_WORKFLOWS.length]!;
   const viewEpoch = Math.floor(params.cycleIndex / holdCycles);
-  const scopedWatcherViewKey = views[viewEpoch % views.length]!;
-  const rotateScopedWatcher = params.cycleIndex === 0 || params.cycleIndex % holdCycles === 0;
+  const scopedWatcherViewKey = pinnedView ?? views[viewEpoch % views.length]!;
+  const rotateScopedWatcher = pinnedView
+    ? params.cycleIndex === 0
+    : params.cycleIndex === 0 || params.cycleIndex % holdCycles === 0;
   const recycleOperatorTab = params.cycleIndex > 0 && params.cycleIndex % recycleCycles === 0;
 
-  // Alternate operator workflows across scoped and unscoped surfaces so every
-  // adjudication workflow is exercised under operational-view scoping and unscoped mode.
-  // When `operatorViews` is narrowed (for example via OSCAR_UI_ENDURANCE_ADJUDICATE_LANES),
-  // operator workflows rotate only through active views while `scopedWatcherViewKey` still
-  // validates wallboard isolation across all configured views.
+  // Alternate operator workflows across scoped and unscoped surfaces unless pinned to a
+  // single operational view (multi-station mode keeps each operator station strictly inside
+  // its assigned gate view so sibling stations never contend on the same lanes).
   let operatorViewKey: string | null = null;
-  if (workflow === "scoped-quickview-inline") {
+  if (pinnedView) {
+    operatorViewKey = pinnedView;
+  } else if (workflow === "scoped-quickview-inline") {
     operatorViewKey = opViews[params.cycleIndex % opViews.length]!;
   } else if (workflow === "pwa-notification-detail") {
     operatorViewKey = params.cycleIndex % 8 >= 4
@@ -841,7 +902,8 @@ export function buildCycleExecutionPlan(params: {
   const vehicleId = "";
   const normalizedVehicleId = "";
   const scopeLabel = operatorViewKey ? `view=${operatorViewKey}` : "view=unscoped";
-  const notes = `OSCAR automated UI endurance (${workflow}, ${scopeLabel}, run=${safeTag}, cycle=${seq})`;
+  const stationLabel = params.stationId?.trim() ? `, station=${params.stationId.trim()}` : "";
+  const notes = `OSCAR automated UI endurance (${workflow}, ${scopeLabel}${stationLabel}, run=${safeTag}, cycle=${seq})`;
 
   return {
     cycleIndex: params.cycleIndex,
@@ -870,13 +932,24 @@ export function parseUiEnduranceCliArgs(
     "--max-cycles",
     "--duration-seconds",
     "--interval-ms",
+    "--busy-interval-ms",
     "--scoped-hold-cycles",
     "--operator-recycle-cycles",
     "--wallboard-settle-ms",
     "--spectra-dir",
     "--adjudicate-lanes",
+    "--pin-view",
+    "--station-id",
+    "--output-dir",
+    "--username",
+    "--password-env",
   ]);
-  const switchFlags = new Set(["--continuous", "--read-only-wallboard", "--include-reserved-lane"]);
+  const switchFlags = new Set([
+    "--continuous",
+    "--read-only-wallboard",
+    "--include-reserved-lane",
+    "--skip-unscoped-wallboard",
+  ]);
 
   for (let index = 0; index < args.length; index++) {
     const token = args[index] ?? "";
@@ -925,6 +998,14 @@ export function parseUiEnduranceCliArgs(
     2_000,
     3_600_000,
   ) ?? 20_000;
+  const busyIntervalMs = parsePositiveInt(
+    values.get("--busy-interval-ms") ??
+      env.OSCAR_UI_ENDURANCE_BUSY_INTERVAL_MS ??
+      env.UI_ENDURANCE_BUSY_INTERVAL_MS,
+    "busyIntervalMs",
+    500,
+    3_600_000,
+  );
   const continuous = booleanFlags.has("--continuous") ||
     ["1", "true", "yes", "on"].includes((env.UI_ENDURANCE_CONTINUOUS ?? "").trim().toLowerCase());
   const readOnlyWallboard = booleanFlags.has("--read-only-wallboard") ||
@@ -932,6 +1013,12 @@ export function parseUiEnduranceCliArgs(
   const includeReservedLane = booleanFlags.has("--include-reserved-lane") ||
     ["1", "true", "yes", "on"].includes(
       (env.OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE ?? env.UI_ENDURANCE_INCLUDE_RESERVED_LANE ?? "")
+        .trim()
+        .toLowerCase(),
+    );
+  const skipUnscopedWallboard = booleanFlags.has("--skip-unscoped-wallboard") ||
+    ["1", "true", "yes", "on"].includes(
+      (env.OSCAR_UI_ENDURANCE_SKIP_UNSCOPED_WALLBOARD ?? env.UI_ENDURANCE_SKIP_UNSCOPED_WALLBOARD ?? "")
         .trim()
         .toLowerCase(),
     );
@@ -963,16 +1050,63 @@ export function parseUiEnduranceCliArgs(
       env.OSCAR_UI_ENDURANCE_ADJUDICATE_LANES ??
       env.UI_ENDURANCE_ADJUDICATE_LANES,
   );
+  const pinView = (
+    values.get("--pin-view") ??
+    env.OSCAR_UI_ENDURANCE_PIN_VIEW ??
+    env.UI_ENDURANCE_PIN_VIEW ??
+    ""
+  ).trim();
+  if (pinView && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(pinView)) {
+    throw new Error(`Invalid pinView "${pinView}"; expected lowercase operational view slug`);
+  }
+  const stationId = (
+    values.get("--station-id") ??
+    env.OSCAR_UI_ENDURANCE_STATION_ID ??
+    env.UI_ENDURANCE_STATION_ID ??
+    ""
+  ).trim();
+  if (stationId && !/^[A-Za-z0-9._-]{1,48}$/.test(stationId)) {
+    throw new Error(`Invalid stationId "${stationId}"; expected 1-48 [A-Za-z0-9._-] characters`);
+  }
+  const outputDir = (
+    values.get("--output-dir") ??
+    env.OSCAR_UI_ENDURANCE_OUTPUT_DIR ??
+    env.UI_ENDURANCE_OUTPUT_DIR ??
+    ""
+  ).trim();
+  const username = (
+    values.get("--username") ??
+    env.OSCAR_UI_ENDURANCE_USERNAME ??
+    ""
+  ).trim();
+  const passwordEnv = (
+    values.get("--password-env") ??
+    env.OSCAR_UI_ENDURANCE_PASSWORD_ENV ??
+    ""
+  ).trim();
+  if (passwordEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(passwordEnv)) {
+    throw new Error(`Invalid passwordEnv "${passwordEnv}"; expected environment variable name`);
+  }
+  if (skipUnscopedWallboard && !pinView) {
+    throw new Error("--skip-unscoped-wallboard requires --pin-view <viewKey>");
+  }
 
   return {
     ...(effectiveMaxCycles === undefined ? {} : {maxCycles: effectiveMaxCycles}),
     ...(durationSeconds === undefined ? {} : {durationSeconds}),
     cycleIntervalMs,
+    ...(busyIntervalMs === undefined ? {} : {busyIntervalMs}),
     scopedHoldCycles,
     operatorRecycleCycles,
     wallboardSettleMs,
     readOnlyWallboard,
     includeReservedLane,
+    skipUnscopedWallboard,
+    ...(pinView ? {pinView} : {}),
+    ...(stationId ? {stationId} : {}),
+    ...(outputDir ? {outputDir} : {}),
+    ...(username ? {username} : {}),
+    ...(passwordEnv ? {passwordEnv} : {}),
     ...(rawSpectraDir ? {spectraDir: rawSpectraDir} : {}),
     ...(adjudicateLanes ? {adjudicateLanes} : {}),
   };
@@ -1348,6 +1482,7 @@ const TRANSIENT_ROW_SELECTION_PATTERNS = [
   /element is not stable/i,
   /MuiDataGrid-overlay/i,
   /intercepts pointer events/i,
+  /Clicking the checkbox did not change its state/i,
   /Timeout \d+ms exceeded[\s\S]*\.MuiDataGrid-row\[data-id=/i,
 ] as const;
 
