@@ -1728,13 +1728,22 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
                 let neutronPlotPixels = 0;
                 if (context && canvas.width > 0 && canvas.height > 0) {
                   const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-                  // Chart.js renders its title and legend above the plotting area. Restrict
-                  // color evidence to the central/lower chart region so a legend swatch
-                  // cannot make an empty dataset appear rendered.
-                  const firstPlotRow = Math.floor(canvas.height * 0.30);
-                  const lastPlotRow = Math.ceil(canvas.height * 0.90);
-                  const firstPlotColumn = Math.floor(canvas.width * 0.05);
-                  const lastPlotColumn = Math.ceil(canvas.width * 0.95);
+                  // Chart.js renders its title and legend above the plotting area. Prefer exact
+                  // chartArea backing-pixel bounds published by AlarmTransferCharts.tsx when present
+                  // (so single-point peaks near the top gridline are never cropped), falling back to
+                  // the safe sub-legend region on older releases.
+                  const dsTop = Number(canvas.dataset.plotTop);
+                  const dsBottom = Number(canvas.dataset.plotBottom);
+                  const dsLeft = Number(canvas.dataset.plotLeft);
+                  const dsRight = Number(canvas.dataset.plotRight);
+                  const hasPlotDataset = Number.isFinite(dsTop) && Number.isFinite(dsBottom) &&
+                    Number.isFinite(dsLeft) && Number.isFinite(dsRight) &&
+                    dsTop > 0 && dsBottom > dsTop && dsRight > dsLeft &&
+                    dsBottom <= canvas.height && dsRight <= canvas.width;
+                  const firstPlotRow = hasPlotDataset ? Math.floor(dsTop) : Math.floor(canvas.height * 0.21);
+                  const lastPlotRow = hasPlotDataset ? Math.ceil(dsBottom) : Math.ceil(canvas.height * 0.90);
+                  const firstPlotColumn = hasPlotDataset ? Math.floor(dsLeft) : Math.floor(canvas.width * 0.05);
+                  const lastPlotColumn = hasPlotDataset ? Math.ceil(dsRight) : Math.ceil(canvas.width * 0.95);
                   for (let y = firstPlotRow; y < lastPlotRow; y++) {
                     for (let x = firstPlotColumn; x < lastPlotColumn; x++) {
                       const index = (y * canvas.width + x) * 4;
@@ -2790,15 +2799,39 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
     };
 
     const checkTargetRow = async (obsId: string): Promise<void> => {
-      await poll(
-        async () => (await countGridLoadingIndicators()) === 0,
-        Boolean,
-        {timeoutMs: 10_000, intervalMs: 150, description: "Dashboard Alarm Table loading clear before checkbox selection"},
-      );
-      const row = locateTargetRow(obsId);
-      const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
-      await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
-      await checkbox.check({timeout: 10_000});
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        await poll(
+          async () => (await countGridLoadingIndicators()) === 0,
+          Boolean,
+          {timeoutMs: 10_000, intervalMs: 150, description: "Dashboard Alarm Table loading clear before checkbox selection"},
+        );
+        const row = locateTargetRow(obsId);
+        const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
+        await checkbox.waitFor({state: "visible", timeout: 10_000});
+        await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
+        if (await checkbox.isChecked().catch(() => false)) {
+          return;
+        }
+        try {
+          await checkbox.click({timeout: 5_000});
+          const settled = await poll(
+            () => checkbox.isChecked().catch(() => false),
+            Boolean,
+            {timeoutMs: 2_500, intervalMs: 100, description: `checkbox checked for ${obsId} (attempt ${attempt})`},
+          ).then(() => true, () => false);
+          if (settled) {
+            return;
+          }
+          lastError = new Error(`Checkbox for ${obsId} did not remain checked after click (attempt ${attempt})`);
+        } catch (err) {
+          lastError = err;
+        }
+        await sleep(250);
+      }
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(`Failed to select bulk target row ${obsId}: ${String(lastError)}`);
     };
 
     page.on("request", onRequest);
