@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 import test from "node:test";
@@ -722,8 +722,89 @@ test("buildLinuxGelato44ReadOnlyProbeScript emits valid read-only bash covering 
   assert.ok(script.includes("client_body_buffer_size"));
   assert.doesNotMatch(script, /docker\.sock/);
   assert.doesNotMatch(script, /CREATE\s+INDEX|ALTER\s+TABLE|DROP\s+TABLE|DELETE\s+FROM/i);
+  assert.doesNotMatch(script, /find\s+"\$v2_root"\s+-xdev\s+-type\s+l/, "must not run unbounded full-tree find on retained-media/v2");
   // Syntax-check with local bash -n
   execFileSync("bash", ["-n"], {input: script, encoding: "utf8"});
+});
+
+test("scada-storage-health bounded retained-media/v2 check avoids full-tree walks and detects symlinks and legacy wrappers", () => {
+  const extractMediaV2Shell = (source: string, label: string): string => {
+    const marker = "media_v2_stats=$(docker exec \"$oscar_cid\" sh -eu -c '\n";
+    const start = source.indexOf(marker);
+    assert.ok(start >= 0, `missing media_v2_stats shell block in ${label}`);
+    const bodyStart = start + marker.length;
+    const end = source.indexOf("\n    ')\n", bodyStart);
+    const altEnd = source.indexOf("\n')\n", bodyStart);
+    const closeIdx = end >= 0 && (altEnd < 0 || end < altEnd) ? end : altEnd;
+    assert.ok(closeIdx > bodyStart, `missing media_v2_stats closing quote in ${label}`);
+    return source.slice(bodyStart, closeIdx);
+  };
+
+  const probeScript = readFileSync(resolve("scripts/oscar-storage-regression-probe.sh"), "utf8");
+  const scadaStart = probeScript.indexOf("  scada-storage-health)");
+  const scadaEnd = probeScript.indexOf("  backup-preflight)", scadaStart);
+  const probeBlock = probeScript.slice(scadaStart, scadaEnd);
+  assert.doesNotMatch(probeBlock, /find\s+"\$v2_root"\s+-xdev\s+-mindepth\s+1\s+-printf/, "probe must not walk all Year-10 v2 files");
+  assert.doesNotMatch(probeBlock, /find\s+"\$v2_root"\s+-xdev\s+-type\s+l/, "probe must not run unbounded full-tree find on v2");
+
+  const blocks = [
+    {label: "buildLinuxGelato44ReadOnlyProbeScript", body: extractMediaV2Shell(buildLinuxGelato44ReadOnlyProbeScript(), "ts")},
+    {label: "oscar-storage-regression-probe.sh", body: extractMediaV2Shell(probeBlock, "probe.sh")},
+  ];
+
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "oscar-v440-bounded-v2-"));
+  try {
+    const mediaRoot = resolve(tempRoot, "retained-media");
+    const v1 = resolve(mediaRoot, "v1");
+    const v2 = resolve(mediaRoot, "v2");
+    mkdirSync(resolve(v1, "catalog-queue/items/0a"), {recursive: true});
+    mkdirSync(resolve(v1, "pressure-queue/items/ff"), {recursive: true});
+    for (const ym of ["2016/12", "2021/06", "2026/11", "2026/12"]) {
+      const count = ym === "2026/12" ? 80 : 3;
+      for (let i = 0; i < count; i++) {
+        const dir = resolve(v2, "events", ym, `ev-${String(i).padStart(4, "0")}`, "lane-01", "cam-01");
+        mkdirSync(dir, {recursive: true});
+        writeFileSync(resolve(dir, "frame-03.jpg"), "jpeg");
+      }
+    }
+
+    const runSnippet = (body: string): string => {
+      const rewritten = body
+        .replace("/var/lib/oscar/files/videos/retained-media/v2", v2)
+        .replaceAll("/var/lib/oscar/files/videos/retained-media/v1", v1);
+      return execFileSync("sh", ["-eu", "-c", rewritten], {encoding: "utf8"}).trim();
+    };
+
+    // 1. Clean multi-year tree passes with 0 symlinks, 0 wrappers, 0 bad queue shards
+    for (const {label, body} of blocks) {
+      assert.equal(runSnippet(body), "true|0|0|0", `${label} clean tree mismatch`);
+    }
+
+    // 2. Fresh event symlink + legacy lanes/cameras wrapper in active month are both caught
+    const badEvent = resolve(v2, "events/2026/12/ev-zzzz-bad/lanes/lane-01/cameras/cam-01");
+    mkdirSync(badEvent, {recursive: true});
+    writeFileSync(resolve(badEvent, "frame-01.jpg"), "jpeg");
+    symlinkSync(resolve(badEvent, "frame-01.jpg"), resolve(badEvent, "frame-link.jpg"));
+    for (const {label, body} of blocks) {
+      const [present, links, wrappers, badQ] = runSnippet(body).split("|");
+      assert.equal(present, "true", label);
+      assert.ok(Number(links) >= 1, `${label} should detect symlink inside active event`);
+      assert.ok(Number(wrappers) >= 2, `${label} should detect legacy lanes/ and cameras/ wrappers`);
+      assert.equal(badQ, "0", label);
+    }
+
+    // 3. Top-level symlink under retained-media/v2 is caught even after removing badEvent
+    rmSync(resolve(v2, "events/2026/12/ev-zzzz-bad"), {recursive: true, force: true});
+    symlinkSync(v1, resolve(v2, "escape-link"));
+    for (const {label, body} of blocks) {
+      const [present, links, wrappers] = runSnippet(body).split("|");
+      assert.equal(present, "true", label);
+      assert.ok(Number(links) >= 1, `${label} should detect top-level symlink`);
+      assert.equal(wrappers, "0", label);
+    }
+  } finally {
+    rmSync(tempRoot, {recursive: true, force: true});
+  }
 });
 
 test("#257 Windows Gelato runtime probe command, parser, and assessor enforce wsl-native hardening and S4U tasks", () => {
