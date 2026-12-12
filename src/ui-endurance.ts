@@ -35,6 +35,7 @@ import {
   buildCycleExecutionPlan,
   buildEventRowCssSelector,
   collectConSysPaginatedItems,
+  computeDurationPercentiles,
   deriveAlarmStatusFromResult,
   discoverTlsSpkiHashes,
   extractAdjudicationCommandOccupancyObsId,
@@ -50,6 +51,7 @@ import {
   normalizeEnduranceVehicleId,
   parseEventTimestampMs,
   parseUiEnduranceCliArgs,
+  resolveAdaptiveCycleSleepMs,
   resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
   selectAdjudicationCandidates,
@@ -470,12 +472,20 @@ class UiEnduranceRunner {
   private totalWallboardSamples = 0;
   private failedWallboardSamples = 0;
   private unscopedMountPreservedAll = true;
+  private scopedMountPreservedAll = true;
   private firstUnscopedHeapMb: number | undefined;
   private latestUnscopedHeapMb = 0;
+  private firstScopedHeapMb: number | undefined;
+  private latestScopedHeapMb = 0;
+  private latestUnscopedTotalRowCount = 0;
+  private latestScopedTotalRowCount = 0;
+  private maxInScopeTotalRowCount = 0;
   private readonly scopedViewsVerified = new Set<string>();
   private passedAdjudicationCycles = 0;
   private failedAdjudicationCycles = 0;
   private skippedAdjudicationCycles = 0;
+  private adjudicatedAlarmsTotal = 0;
+  private readonly recentPassedDurationsMs: number[] = [];
   private readonly workflowsVerified = new Set<string>();
   private readonly spectroscopicCatalog: SpectroscopicCatalog;
   private spectroscopicUploadSequence = 0;
@@ -494,10 +504,14 @@ class UiEnduranceRunner {
     this.spectroscopicCatalog = discoverSpectroscopicCatalog(options.spectraDir);
     const stamp = this.startedAtIso.replace(/[-:.]/g, "").slice(0, 15) + "Z";
     const suffix = randomBytes(4).toString("hex");
-    this.runId = `${stamp}-${suffix}`;
-    const enduranceRoot = resolve(this.config.resultsRoot, "ui-endurance");
-    mkdirSync(enduranceRoot, {recursive: true, mode: 0o700});
-    this.outputDir = join(enduranceRoot, this.runId);
+    this.runId = options.stationId ? `${stamp}-${options.stationId}-${suffix}` : `${stamp}-${suffix}`;
+    if (options.outputDir) {
+      this.outputDir = resolve(options.outputDir);
+    } else {
+      const enduranceRoot = resolve(this.config.resultsRoot, "ui-endurance");
+      mkdirSync(enduranceRoot, {recursive: true, mode: 0o700});
+      this.outputDir = join(enduranceRoot, this.runId);
+    }
     this.evidenceDir = join(this.outputDir, "evidence");
     mkdirSync(this.outputDir, {recursive: true, mode: 0o700});
     mkdirSync(this.evidenceDir, {recursive: true, mode: 0o700});
@@ -619,7 +633,18 @@ class UiEnduranceRunner {
       if (!sample.mountPreserved) this.unscopedMountPreservedAll = false;
       if (this.firstUnscopedHeapMb === undefined) this.firstUnscopedHeapMb = sample.jsHeapMb;
       this.latestUnscopedHeapMb = sample.jsHeapMb;
+      this.latestUnscopedTotalRowCount = sample.totalRowCount;
+      if (!this.options.pinView) {
+        this.maxInScopeTotalRowCount = Math.max(this.maxInScopeTotalRowCount, sample.totalRowCount);
+      }
     } else {
+      if (!sample.mountPreserved) this.scopedMountPreservedAll = false;
+      if (this.firstScopedHeapMb === undefined) this.firstScopedHeapMb = sample.jsHeapMb;
+      this.latestScopedHeapMb = sample.jsHeapMb;
+      this.latestScopedTotalRowCount = sample.totalRowCount;
+      if (this.options.pinView) {
+        this.maxInScopeTotalRowCount = Math.max(this.maxInScopeTotalRowCount, sample.totalRowCount);
+      }
       this.scopedViewsVerified.add(sample.viewKey);
     }
     appendCsvLine(this.wallboardCsvPath, [
@@ -636,6 +661,11 @@ class UiEnduranceRunner {
   private recordAdjudicationRecord(record: AdjudicationRecord): void {
     if (record.status === "passed") {
       this.passedAdjudicationCycles += 1;
+      this.adjudicatedAlarmsTotal += record.workflow === "bounded-bulk-adjudication" ? MAX_BULK_ADJUDICATION_ROWS : 1;
+      this.recentPassedDurationsMs.push(record.durationMs);
+      if (this.recentPassedDurationsMs.length > 500) {
+        this.recentPassedDurationsMs.splice(0, this.recentPassedDurationsMs.length - 500);
+      }
       this.workflowsVerified.add(record.workflow);
     } else if (record.status === "failed") {
       this.failedAdjudicationCycles += 1;
@@ -1692,7 +1722,8 @@ class UiEnduranceRunner {
     // history / BFCache entries while keeping Tab 1 (`unscopedWallboardPage`) never-reloaded.
     const refreshScopedTab =
       !this.scopedWallboardPage ||
-      (this.scopedRotationCount > 0 &&
+      (!this.options.pinView &&
+        this.scopedRotationCount > 0 &&
         this.scopedRotationCount % REQUIRED_OPERATIONAL_VIEW_KEYS.length === 0);
     if (refreshScopedTab) {
       const oldCdp = this.scopedCdp;
@@ -1738,112 +1769,135 @@ class UiEnduranceRunner {
       },
     );
     this.activeScopedViewKey = viewKey;
+    if (this.options.skipUnscopedWallboard && !this.pwaManifestVerified) {
+      await this.verifyPwaManifestAndServiceWorker(page);
+    }
     this.scopedMountId = await this.stampMountToken(page, "__oscarScopedMountId");
   }
 
   private async sampleWallboards(
     cycleIndex: number,
     newlyArrivedAlarms: readonly AlarmEventSummary[],
-  ): Promise<{unscopedPassed: boolean; scopedPassed: boolean}> {
-    if (!this.unscopedWallboardPage || !this.scopedWallboardPage || !this.wallboardContext) {
+  ): Promise<{unscopedPassed: boolean; scopedPassed: boolean; remainingInScope: number}> {
+    if (!this.scopedWallboardPage || !this.wallboardContext) {
       throw new Error("Wallboard pages are not initialized");
+    }
+    if (!this.options.skipUnscopedWallboard && !this.unscopedWallboardPage) {
+      throw new Error("Unscoped wallboard page is not initialized");
     }
 
     const request = this.wallboardContext.request;
-    const unscopedPage = this.unscopedWallboardPage;
     const scopedPage = this.scopedWallboardPage;
 
-    // 1. Unscoped Wallboard Check (never reloaded across entire run)
-    const unscopedMountNow = await this.readMountToken(unscopedPage, "__oscarUnscopedMountId");
-    const unscopedMountPreserved = unscopedMountNow === this.unscopedMountId;
-    const unscopedCards = await this.readCardLanes(unscopedPage);
-    let unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
-      request,
-      undefined,
-      newlyArrivedAlarms,
-    );
+    let unscopedPassed = true;
+    let unscopedTotalCount = 0;
+    let allNotifications: PwaNotificationSnapshot[] = [];
+    let pwaReady = false;
 
-    let unscopedRows = await this.readRenderedRows(unscopedPage, {
-      includeVirtualizedPageRows: true,
-    });
-    let unscopedPageZero = assessPageZeroAlarmVisibility({
-      currentPageZeroEvents: unscopedTopSnapshot,
-      newlyArrivedEvents: newlyArrivedAlarms,
-      renderedRows: unscopedRows,
-    });
-    if (!unscopedPageZero.passed) {
-      // Allow brief MQTT/ConSys settlement or Page-0 displacement refresh if newer alarms arrived concurrently
-      await poll(
-        async () => {
-          unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
-            request,
-            undefined,
-            newlyArrivedAlarms,
-          );
-          unscopedRows = await this.readRenderedRows(unscopedPage, {
-            includeVirtualizedPageRows: true,
-          });
-          unscopedPageZero = assessPageZeroAlarmVisibility({
-            currentPageZeroEvents: unscopedTopSnapshot,
-            newlyArrivedEvents: newlyArrivedAlarms,
-            renderedRows: unscopedRows,
-          });
-          return unscopedPageZero.passed;
-        },
-        Boolean,
-        {timeoutMs: 8_000, intervalMs: 500, description: "unscoped Page-0 live MQTT row arrival"},
-      ).catch(() => undefined);
-    }
+    if (!this.options.skipUnscopedWallboard) {
+      const unscopedPage = this.unscopedWallboardPage!;
 
-    const unscopedTotalCount = await this.readTotalRowCount(unscopedPage);
-    const allNotifications = await this.readPwaNotifications(unscopedPage);
-    const alarmNotifications = allNotifications.filter((n) => n.tag.startsWith("alarm-notification-"));
-    for (const n of alarmNotifications) this.rememberNotificationTag(n.tag);
-    const unscopedCdpMetrics = await this.readCdpMetrics(this.unscopedCdp);
-
-    const unscopedPwaReady = await unscopedPage.evaluate(async () => {
-      const reg = await navigator.serviceWorker.ready;
-      return reg.active?.state === "activated" && Notification.permission === "granted";
-    });
-
-    const unscopedPassed =
-      unscopedMountPreserved &&
-      unscopedPwaReady &&
-      unscopedCards.length === this.config.expectedLaneCount &&
-      unscopedPageZero.passed;
-
-    if (!unscopedPassed) {
-      const evidence = await this.captureScreenshot(unscopedPage, "wallboard-unscoped-failure");
-      this.recordError(
-        "wallboard-unscoped",
-        `mountPreserved=${unscopedMountPreserved}; cards=${unscopedCards.length}/${this.config.expectedLaneCount}; ${unscopedPageZero.reason}`,
-        "error",
-        evidence,
+      // 1. Unscoped Wallboard Check (never reloaded across entire run)
+      const unscopedMountNow = await this.readMountToken(unscopedPage, "__oscarUnscopedMountId");
+      const unscopedMountPreserved = unscopedMountNow === this.unscopedMountId;
+      const unscopedCards = await this.readCardLanes(unscopedPage);
+      let unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
+        request,
+        undefined,
+        newlyArrivedAlarms,
       );
-    }
 
-    const unscopedSample: WallboardSampleRecord = {
-      timestamp: new Date().toISOString(),
-      cycle: cycleIndex,
-      tab: "unscoped",
-      viewKey: "all",
-      mountPreserved: unscopedMountPreserved,
-      pwaReady: unscopedPwaReady,
-      cardCount: unscopedCards.length,
-      totalRowCount: unscopedTotalCount,
-      visibleRows: unscopedRows.length,
-      notificationsCount: alarmNotifications.length,
-      eligibleNewAlarms: unscopedPageZero.eligibleNewAlarms.length,
-      expectedPageZeroNew: unscopedPageZero.expectedOnPageZero.length,
-      matchedPageZeroNew: unscopedPageZero.matchedInDom.length,
-      scopeIsolated: true,
-      jsHeapMb: unscopedCdpMetrics.jsHeapMb,
-      domNodes: unscopedCdpMetrics.domNodes,
-      eventListeners: unscopedCdpMetrics.eventListeners,
-      passed: unscopedPassed,
-      detail: unscopedPageZero.reason,
-    };
-    this.recordWallboardSample(unscopedSample);
+      let unscopedRows = await this.readRenderedRows(unscopedPage, {
+        includeVirtualizedPageRows: true,
+      });
+      let unscopedPageZero = assessPageZeroAlarmVisibility({
+        currentPageZeroEvents: unscopedTopSnapshot,
+        newlyArrivedEvents: newlyArrivedAlarms,
+        renderedRows: unscopedRows,
+      });
+      if (!unscopedPageZero.passed) {
+        // Allow brief MQTT/ConSys settlement or Page-0 displacement refresh if newer alarms arrived concurrently
+        await poll(
+          async () => {
+            unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
+              request,
+              undefined,
+              newlyArrivedAlarms,
+            );
+            unscopedRows = await this.readRenderedRows(unscopedPage, {
+              includeVirtualizedPageRows: true,
+            });
+            unscopedPageZero = assessPageZeroAlarmVisibility({
+              currentPageZeroEvents: unscopedTopSnapshot,
+              newlyArrivedEvents: newlyArrivedAlarms,
+              renderedRows: unscopedRows,
+            });
+            return unscopedPageZero.passed;
+          },
+          Boolean,
+          {timeoutMs: 8_000, intervalMs: 500, description: "unscoped Page-0 live MQTT row arrival"},
+        ).catch(() => undefined);
+      }
+
+      unscopedTotalCount = await this.readTotalRowCount(unscopedPage);
+      allNotifications = await this.readPwaNotifications(unscopedPage);
+      const alarmNotifications = allNotifications.filter((n) => n.tag.startsWith("alarm-notification-"));
+      for (const n of alarmNotifications) this.rememberNotificationTag(n.tag);
+      const unscopedCdpMetrics = await this.readCdpMetrics(this.unscopedCdp);
+
+      pwaReady = await unscopedPage.evaluate(async () => {
+        const reg = await navigator.serviceWorker.ready;
+        return reg.active?.state === "activated" && Notification.permission === "granted";
+      });
+
+      unscopedPassed =
+        unscopedMountPreserved &&
+        pwaReady &&
+        unscopedCards.length === this.config.expectedLaneCount &&
+        unscopedPageZero.passed;
+
+      if (!unscopedPassed) {
+        const evidence = await this.captureScreenshot(unscopedPage, "wallboard-unscoped-failure");
+        this.recordError(
+          "wallboard-unscoped",
+          `mountPreserved=${unscopedMountPreserved}; cards=${unscopedCards.length}/${this.config.expectedLaneCount}; ${unscopedPageZero.reason}`,
+          "error",
+          evidence,
+        );
+      }
+
+      const unscopedSample: WallboardSampleRecord = {
+        timestamp: new Date().toISOString(),
+        cycle: cycleIndex,
+        tab: "unscoped",
+        viewKey: "all",
+        mountPreserved: unscopedMountPreserved,
+        pwaReady,
+        cardCount: unscopedCards.length,
+        totalRowCount: unscopedTotalCount,
+        visibleRows: unscopedRows.length,
+        notificationsCount: alarmNotifications.length,
+        eligibleNewAlarms: unscopedPageZero.eligibleNewAlarms.length,
+        expectedPageZeroNew: unscopedPageZero.expectedOnPageZero.length,
+        matchedPageZeroNew: unscopedPageZero.matchedInDom.length,
+        scopeIsolated: true,
+        jsHeapMb: unscopedCdpMetrics.jsHeapMb,
+        domNodes: unscopedCdpMetrics.domNodes,
+        eventListeners: unscopedCdpMetrics.eventListeners,
+        passed: unscopedPassed,
+        detail: unscopedPageZero.reason,
+      };
+      this.recordWallboardSample(unscopedSample);
+    } else {
+      allNotifications = await this.readPwaNotifications(scopedPage);
+      for (const n of allNotifications) {
+        if (n.tag.startsWith("alarm-notification-")) this.rememberNotificationTag(n.tag);
+      }
+      pwaReady = await scopedPage.evaluate(async () => {
+        const reg = await navigator.serviceWorker.ready;
+        return reg.active?.state === "activated" && Notification.permission === "granted";
+      });
+    }
 
     // 2. Scoped Operational View Wallboard Check
     const viewKey = this.activeScopedViewKey;
@@ -1891,7 +1945,8 @@ class UiEnduranceRunner {
       ).catch(() => undefined);
     }
 
-    // Filter notifications to those carrying a viewKey matching the scoped tab (since both
+    const alarmNotifications = allNotifications.filter((n) => n.tag.startsWith("alarm-notification-"));
+    // Filter notifications to those carrying a viewKey matching the scoped tab (when both
     // tabs share wallboardContext's origin ServiceWorkerRegistration, unscoped notifications have viewKey===null)
     const scopedNotifications = alarmNotifications.filter((n) => n.viewKey !== null);
     const isolation = oracle
@@ -1916,13 +1971,13 @@ class UiEnduranceRunner {
 
     const scopedTotalCount = await this.readTotalRowCount(scopedPage);
     const scopedCdpMetrics = await this.readCdpMetrics(this.scopedCdp);
-    const scopedPassed = scopedMountPreserved && isolation.passed && scopedPageZero.passed;
+    const scopedPassed = scopedMountPreserved && pwaReady && isolation.passed && scopedPageZero.passed;
 
     if (!scopedPassed) {
       const evidence = await this.captureScreenshot(scopedPage, `wallboard-scoped-${viewKey}-failure`);
       this.recordError(
         `wallboard-scoped-${viewKey}`,
-        `mountPreserved=${scopedMountPreserved}; isolation=${isolation.reason}; ${scopedPageZero.reason}`,
+        `mountPreserved=${scopedMountPreserved}; pwaReady=${pwaReady}; isolation=${isolation.reason}; ${scopedPageZero.reason}`,
         "error",
         evidence,
       );
@@ -1934,7 +1989,7 @@ class UiEnduranceRunner {
       tab: "scoped",
       viewKey,
       mountPreserved: scopedMountPreserved,
-      pwaReady: unscopedPwaReady,
+      pwaReady,
       cardCount: scopedCards.length,
       totalRowCount: scopedTotalCount,
       visibleRows: scopedRows.length,
@@ -1951,7 +2006,8 @@ class UiEnduranceRunner {
     };
     this.recordWallboardSample(scopedSample);
 
-    return {unscopedPassed, scopedPassed};
+    const remainingInScope = this.options.pinView ? scopedTotalCount : unscopedTotalCount;
+    return {unscopedPassed, scopedPassed, remainingInScope};
   }
 
   /**
@@ -2714,6 +2770,7 @@ class UiEnduranceRunner {
 
     let targetNotification: PwaNotificationSnapshot;
     try {
+      const liveNotificationTimeoutMs = this.options.pinView ? 12_000 : 45_000;
       const found = await poll(
         async () => {
           const list = await this.readPwaNotifications(page);
@@ -2730,7 +2787,7 @@ class UiEnduranceRunner {
           ) ?? null;
         },
         (item) => item !== null,
-        {timeoutMs: 45_000, intervalMs: 750, description: "live MQTT PWA alarm notification with resolved eventId"},
+        {timeoutMs: liveNotificationTimeoutMs, intervalMs: 750, description: "live MQTT PWA alarm notification with resolved eventId"},
       );
       if (!found) throw new Error("Live PWA notification was not found");
       targetNotification = found;
@@ -3533,7 +3590,22 @@ class UiEnduranceRunner {
       }
       const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
       await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
-      await checkbox.check({timeout: 10_000});
+      try {
+        await checkbox.check({timeout: 6_000});
+      } catch (checkErr) {
+        if (!/Clicking the checkbox did not change its state/i.test(describeError(checkErr))) {
+          throw checkErr;
+        }
+        await sleep(200);
+        if (!(await checkbox.isChecked().catch(() => false))) {
+          await checkbox.click({force: true, timeout: 5_000});
+          await poll(
+            () => checkbox.isChecked().catch(() => false),
+            Boolean,
+            {timeoutMs: 3_000, intervalMs: 150, description: "DataGrid row checkbox checked after retry"},
+          );
+        }
+      }
     };
 
     const bulkOpenBtn = page.getByRole("button", {name: "Adjudicate 2 selected", exact: true});
@@ -3720,6 +3792,12 @@ class UiEnduranceRunner {
 
     const firstHeap = this.firstUnscopedHeapMb ?? 0;
     const lastHeap = this.latestUnscopedHeapMb;
+    const firstScopedHeap = this.firstScopedHeapMb ?? 0;
+    const lastScopedHeap = this.latestScopedHeapMb;
+    const latencyMs = computeDurationPercentiles(this.recentPassedDurationsMs);
+    const latestInScopeTotal = this.options.pinView
+      ? this.latestScopedTotalRowCount
+      : this.latestUnscopedTotalRowCount;
     const viewsCovered = [...this.scopedViewsVerified];
     const workflowsCovered = [...this.workflowsVerified];
     const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
@@ -3729,6 +3807,10 @@ class UiEnduranceRunner {
 
     const summary = {
       runId: this.runId,
+      ...(this.options.stationId ? {stationId: this.options.stationId} : {}),
+      ...(this.options.pinView ? {pinView: this.options.pinView} : {}),
+      skipUnscopedWallboard: this.options.skipUnscopedWallboard,
+      readOnlyWallboard: this.options.readOnlyWallboard,
       status: finalStatus,
       startedAt: this.startedAtIso,
       updatedAt: new Date().toISOString(),
@@ -3743,15 +3825,27 @@ class UiEnduranceRunner {
         totalSamples: this.totalWallboardSamples,
         failedSamples: failedWallboards,
         unscopedMountPreservedAllCycles: this.unscopedMountPreservedAll,
+        scopedMountPreservedAllCycles: this.scopedMountPreservedAll,
         scopedViewsVerified: viewsCovered,
         unscopedJsHeapFirstMb: firstHeap,
         unscopedJsHeapLatestMb: lastHeap,
         unscopedJsHeapDeltaMb: Math.round((lastHeap - firstHeap) * 100) / 100,
+        scopedJsHeapFirstMb: firstScopedHeap,
+        scopedJsHeapLatestMb: lastScopedHeap,
+        scopedJsHeapDeltaMb: Math.round((lastScopedHeap - firstScopedHeap) * 100) / 100,
+      },
+      queueDepth: {
+        latestInScopeTotal,
+        maxInScopeTotal: this.maxInScopeTotalRowCount,
+        latestUnscopedTotal: this.latestUnscopedTotalRowCount,
+        latestScopedTotal: this.latestScopedTotalRowCount,
       },
       adjudications: {
         passed: passedCycles,
         failed: failedCycles,
         skipped: skippedCycles,
+        alarmsClearedTotal: this.adjudicatedAlarmsTotal,
+        latencyMs,
         workflowsVerified: workflowsCovered,
         includeReservedLane: this.options.includeReservedLane,
         reservedLaneExcluded: effectiveReservedLaneLabel || "none",
@@ -3774,16 +3868,24 @@ class UiEnduranceRunner {
 
     writeAtomicPrivateFile(this.summaryJsonPath, `${JSON.stringify(summary, null, 2)}\n`);
 
+    const stationHeading = this.options.stationId
+      ? ` (${this.options.stationId}${this.options.pinView ? ` · view=${this.options.pinView}` : ""})`
+      : "";
+    const heapSummaryText = this.options.skipUnscopedWallboard
+      ? `scoped pinned mount preserved: \`${summary.wallboards.scopedMountPreservedAllCycles}\`, heap \`${firstScopedHeap} MB -> ${lastScopedHeap} MB\``
+      : `unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\``;
     const mdLines = [
-      `# OSCAR Continuous UI Endurance & Adjudication Report`,
+      `# OSCAR Continuous UI Endurance & Adjudication Report${stationHeading}`,
       ``,
       `- **Run ID:** \`${this.runId}\``,
+      ...(this.options.stationId ? [`- **Station:** \`${this.options.stationId}\` (pinView: \`${this.options.pinView ?? "none"}\`, mode: \`${this.options.readOnlyWallboard ? "read-only-wallboard" : "operator"}\`)`] : []),
       `- **Status:** \`${finalStatus.toUpperCase()}\``,
       `- **Started:** \`${this.startedAtIso}\` (elapsed \`${summary.elapsedSeconds}s\`)`,
       `- **PWA Service Worker (\`/sw.js\` + SPKI TLS Pinning):** \`${this.pwaManifestVerified ? "ACTIVATED" : "NOT_READY"}\` (\`${this.spkiCount}\` SPKI pin(s), \`${this.uniqueNotificationTagCount}\` unique live alarm notification tags)`,
-      `- **Wallboard Samples:** \`${this.totalWallboardSamples - failedWallboards}/${this.totalWallboardSamples} PASS\` (unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\`)`,
+      `- **Wallboard Samples:** \`${this.totalWallboardSamples - failedWallboards}/${this.totalWallboardSamples} PASS\` (${heapSummaryText})`,
+      `- **Queue Depth (In-Scope Unadjudicated):** latest \`${latestInScopeTotal}\`, peak \`${this.maxInScopeTotalRowCount}\``,
       `- **Scoped Views Verified:** \`${viewsCovered.join(", ") || "none"}\``,
-      `- **Adjudication Workflows:** \`${passedCycles} passed\`, \`${failedCycles} failed\`, \`${skippedCycles} skipped\` (workflows: \`${workflowsCovered.join(", ") || "none"}\`; ${laneScopeSummary})`,
+      `- **Adjudication Workflows:** \`${passedCycles} passed\` (\`${this.adjudicatedAlarmsTotal}\` alarms cleared), \`${failedCycles} failed\`, \`${skippedCycles} skipped\` (latency p50=\`${latencyMs.p50Ms}ms\`, p95=\`${latencyMs.p95Ms}ms\`, max=\`${latencyMs.maxMs}ms\`; workflows: \`${workflowsCovered.join(", ") || "none"}\`; ${laneScopeSummary})`,
       `- **Secondary-Inspection Spectra:** \`${this.spectroscopicCatalog.samples.length}\` sample(s) in \`${this.spectroscopicCatalog.directory}\` (\`${this.spectroscopicUploadsCompleted}\` uploaded; spectroscopic secondaries completed: \`${this.spectroscopicSecondariesCompleted}\`; WebID selections: \`${this.webIdIsotopeSelections}\`; OSCAR N42 device selections: \`${this.deviceIsotopeSelections}\`; nuisance/background Code 7: \`${this.nuisanceBackgroundSelections}\`)`,
       `- **Browser/HTTP Errors:** \`${hardErrors}\` error(s), \`${summary.errors.warningCount}\` warning(s)`,
       ``,
@@ -3863,7 +3965,9 @@ class UiEnduranceRunner {
         this.attachPageTelemetry(this.operatorPage, "operator");
       }
 
-      await this.openUnscopedWallboard();
+      if (!this.options.skipUnscopedWallboard) {
+        await this.openUnscopedWallboard();
+      }
       this.lastAlarmPollIso = new Date().toISOString();
 
       const nonEmptyOracleViews = this.config.laneConfigOracle
@@ -3871,16 +3975,30 @@ class UiEnduranceRunner {
             .filter(([, lanes]) => lanes.length > 0)
             .map(([key]) => key)
         : [];
-      const configuredViews = nonEmptyOracleViews.length > 0
-        ? nonEmptyOracleViews
-        : ["east-gate"];
+      const pinnedView = this.options.pinView;
+      if (pinnedView && this.config.laneConfigOracle) {
+        const pinnedLanes = this.config.laneConfigOracle.lanesByView.get(pinnedView) ?? [];
+        if (pinnedLanes.length === 0) {
+          throw new Error(
+            `Pinned operational view "${pinnedView}" has no configured lanes in ${this.config.laneConfigOracle.path}`,
+          );
+        }
+      }
+      const configuredViews = pinnedView
+        ? [pinnedView]
+        : nonEmptyOracleViews.length > 0
+          ? nonEmptyOracleViews
+          : ["east-gate"];
       const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
-      const operatorViews = filterOperatorViewsForAdjudicateLanes({
-        configuredViews,
-        lanesByView: this.config.laneConfigOracle?.lanesByView,
-        adjudicateLanes: this.options.adjudicateLanes,
-        reservedLaneLabel: effectiveReservedLaneLabel,
-      });
+      const operatorViews = pinnedView
+        ? [pinnedView]
+        : filterOperatorViewsForAdjudicateLanes({
+            configuredViews,
+            lanesByView: this.config.laneConfigOracle?.lanesByView,
+            adjudicateLanes: this.options.adjudicateLanes,
+            reservedLaneLabel: effectiveReservedLaneLabel,
+          });
+      const logPrefix = this.options.stationId ? `[ui-endurance:${this.options.stationId}]` : "[ui-endurance]";
 
       for (let cycleIndex = 0; !this.stopRequested; cycleIndex++) {
         if (this.options.maxCycles !== undefined && cycleIndex >= this.options.maxCycles) break;
@@ -3905,6 +4023,8 @@ class UiEnduranceRunner {
           operatorViews,
           scopedHoldCycles: this.options.scopedHoldCycles,
           operatorRecycleCycles: this.options.operatorRecycleCycles,
+          ...(pinnedView ? {pinView: pinnedView} : {}),
+          ...(this.options.stationId ? {stationId: this.options.stationId} : {}),
         });
 
         if (plan.rotateScopedWatcher) {
@@ -4038,11 +4158,23 @@ class UiEnduranceRunner {
         );
 
         this.writeSummary("running");
+        const yieldedToSuiteLock = adjudicationRecord?.evidenceSummary === "yielded-to-suite-lock";
+        const clearedThisCycle = adjudicationRecord?.status === "passed"
+          ? (adjudicationRecord.workflow === "bounded-bulk-adjudication" ? MAX_BULK_ADJUDICATION_ROWS : 1)
+          : 0;
+        const estimatedRemainingAfterCycle = Math.max(0, wallboardOutcome.remainingInScope - clearedThisCycle);
+        const sleepMs = resolveAdaptiveCycleSleepMs({
+          remainingUnadjudicated: estimatedRemainingAfterCycle,
+          yieldedToSuiteLock,
+          idleIntervalMs: this.options.cycleIntervalMs,
+          busyIntervalMs: this.options.busyIntervalMs,
+        });
         console.log(
-          `[ui-endurance] cycle=${cycleIndex + 1} scopedView=${plan.scopedWatcherViewKey} ` +
+          `${logPrefix} cycle=${cycleIndex + 1} scopedView=${plan.scopedWatcherViewKey} ` +
           `wallboards=${wallboardOutcome.unscopedPassed && wallboardOutcome.scopedPassed ? "PASS" : "FAIL"} ` +
+          `queue=${wallboardOutcome.remainingInScope} ` +
           `workflow=${adjudicationRecord ? `${adjudicationRecord.workflow}:${adjudicationRecord.status.toUpperCase()}` : "READ_ONLY"} ` +
-          `out=${this.outputDir}`,
+          `nextSleepMs=${sleepMs} out=${this.outputDir}`,
         );
 
         const moreCyclesRemain =
@@ -4051,7 +4183,7 @@ class UiEnduranceRunner {
           (this.options.durationSeconds === undefined ||
             Date.now() - this.startedEpochMs < this.options.durationSeconds * 1000);
         if (moreCyclesRemain) {
-          await sleep(this.options.cycleIntervalMs);
+          await sleep(sleepMs);
         }
       }
     } catch (fatalError) {
@@ -4080,9 +4212,25 @@ class UiEnduranceRunner {
 }
 
 async function main(): Promise<void> {
-  const config = loadConfig(["--profile", "smoke"]);
+  const baseConfig = loadConfig(["--profile", "smoke"]);
   const options = parseUiEnduranceCliArgs(process.argv.slice(2));
-  const runner = new UiEnduranceRunner(config, options);
+  let effectiveConfig = baseConfig;
+  if (options.username || options.passwordEnv) {
+    let effectivePassword = baseConfig.oscarPassword;
+    if (options.passwordEnv) {
+      const fromEnv = (process.env[options.passwordEnv] ?? "").trim();
+      if (!fromEnv) {
+        throw new Error(`Password environment variable ${options.passwordEnv} is not set or empty`);
+      }
+      effectivePassword = fromEnv;
+    }
+    effectiveConfig = {
+      ...baseConfig,
+      ...(options.username ? {oscarUsername: options.username} : {}),
+      oscarPassword: effectivePassword,
+    };
+  }
+  const runner = new UiEnduranceRunner(effectiveConfig, options);
 
   const onSignal = () => {
     runner.requestStop();

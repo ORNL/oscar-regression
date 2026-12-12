@@ -28,6 +28,7 @@
     "test:3.11.0-release": "tsx src/cli.ts --profile 3.11.0-release",
     "test:restore-drill": "tsx src/cli.ts --profile restore-drill",
     "test:ui-endurance": "tsx src/ui-endurance.ts",
+    "test:ui-endurance-swarm": "tsx src/ui-endurance-swarm.ts",
     "install:browser": "playwright install chromium"
   },
   "dependencies": {
