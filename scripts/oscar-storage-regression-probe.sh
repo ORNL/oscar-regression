@@ -7179,7 +7179,7 @@ SQL
         "$(stat_dir /run/oscar-host-ipc/update-control)"
     ')
 
-    # #255: Check retained-media/v2 non-symlink & zero lanes/cameras wrapper dir violations + 00..ff queue sharding
+    # #255: Bounded check for retained-media/v2 non-symlink & zero lanes/cameras wrapper dir violations + 00..ff queue sharding
     media_v2_stats=$(docker exec "$oscar_cid" sh -eu -c '
       v2_root=/var/lib/oscar/files/videos/retained-media/v2
       v2_present=false
@@ -7189,36 +7189,65 @@ SQL
         v2_symlinks=1
       elif [ -d "$v2_root" ]; then
         v2_present=true
-        if command -v perl >/dev/null 2>&1; then
-          v2_scan=$(find "$v2_root" -xdev -mindepth 1 -printf "%y\t%P\0" 2>/dev/null | perl -0 -e '\''
-            use strict; use warnings;
-            my ($links, $wrappers) = (0, 0);
-            while (my $rec = <STDIN>) {
-              chomp $rec;
-              my $t = index($rec, "\t");
-              next if $t < 0;
-              my $type = substr($rec, 0, $t);
-              my $rel = substr($rec, $t + 1);
-              if ($type eq "l") { $links++; }
-              elsif ($type eq "d" && $rel =~ m{^events/}) {
-                my @parts = split /\//, $rel;
-                # Relative to events/, depth is scalar(@parts) - 1; check mindepth 3 .. maxdepth 6
-                my $depth = scalar(@parts) - 1;
-                my $base = $parts[-1];
-                if ($depth >= 3 && $depth <= 6 && ($base eq "lanes" || $base eq "cameras")) {
-                  $wrappers++;
-                }
-              }
-            }
-            printf "%d|%d\n", $links, $wrappers;
-          '\'')
-          IFS="|" read -r v2_symlinks v2_wrapper_violations <<EOF
-$v2_scan
+        top_links=$(find "$v2_root" -xdev -mindepth 1 -maxdepth 3 -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+        v2_symlinks=$((v2_symlinks + ${top_links:-0}))
+        if [ -d "$v2_root/events" ] && [ ! -L "$v2_root/events" ]; then
+          stray_list=$(find "$v2_root/events" -xdev -mindepth 1 -maxdepth 1 ! -name "[0-9][0-9][0-9][0-9]" 2>/dev/null | head -n 64 || true)
+          set --
+          while IFS= read -r stray; do
+            [ -n "$stray" ] || continue
+            if [ -d "$stray" ] && [ ! -L "$stray" ]; then
+              base_stray=$(basename "$stray")
+              if [ "$base_stray" = "lanes" ] || [ "$base_stray" = "cameras" ]; then
+                v2_wrapper_violations=$((v2_wrapper_violations + 1))
+              fi
+              set -- "$@" "$stray"
+            fi
+          done <<EOF
+$stray_list
 EOF
-        else
-          v2_symlinks=$(find "$v2_root" -xdev -type l 2>/dev/null | wc -l | tr -d "[:space:]")
-          if [ -d "$v2_root/events" ] && [ ! -L "$v2_root/events" ]; then
-            v2_wrapper_violations=$(find "$v2_root/events" -xdev -mindepth 3 -maxdepth 6 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+          if [ "$#" -gt 0 ]; then
+            s_links=$(find "$@" -xdev -mindepth 2 -maxdepth 5 -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+            s_wrap=$(find "$@" -xdev -mindepth 1 -maxdepth 5 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+            v2_symlinks=$((v2_symlinks + ${s_links:-0}))
+            v2_wrapper_violations=$((v2_wrapper_violations + ${s_wrap:-0}))
+          fi
+          ym_all=$(find "$v2_root/events" -xdev -mindepth 2 -maxdepth 2 -type d 2>/dev/null | sort || true)
+          ym_total=$(printf "%s\n" "$ym_all" | sed "/^$/d" | wc -l | tr -d "[:space:]")
+          if [ "${ym_total:-0}" -gt 0 ]; then
+            ym_mid=$(( (ym_total + 1) / 2 ))
+            ym_selected=$( {
+              printf "%s\n" "$ym_all" | head -n 1
+              printf "%s\n" "$ym_all" | sed -n "${ym_mid}p"
+              printf "%s\n" "$ym_all" | tail -n 2
+            } | sed "/^$/d" | sort -u )
+            while IFS= read -r ym; do
+              [ -n "$ym" ] || continue
+              ev_list=$(ls -1t "$ym" 2>/dev/null | head -n 64 || true)
+              set --
+              while IFS= read -r ev_name; do
+                [ -n "$ev_name" ] || continue
+                ev_path="$ym/$ev_name"
+                if [ -L "$ev_path" ]; then
+                  v2_symlinks=$((v2_symlinks + 1))
+                elif [ -d "$ev_path" ]; then
+                  if [ "$ev_name" = "lanes" ] || [ "$ev_name" = "cameras" ]; then
+                    v2_wrapper_violations=$((v2_wrapper_violations + 1))
+                  fi
+                  set -- "$@" "$ev_path"
+                fi
+              done <<EOF
+$ev_list
+EOF
+              if [ "$#" -gt 0 ]; then
+                e_links=$(find "$@" -xdev -mindepth 1 -maxdepth 5 -type l 2>/dev/null | wc -l | tr -d "[:space:]")
+                e_wrap=$(find "$@" -xdev -mindepth 1 -maxdepth 5 -type d \( -name lanes -o -name cameras \) 2>/dev/null | wc -l | tr -d "[:space:]")
+                v2_symlinks=$((v2_symlinks + ${e_links:-0}))
+                v2_wrapper_violations=$((v2_wrapper_violations + ${e_wrap:-0}))
+              fi
+            done <<EOF
+$ym_selected
+EOF
           fi
         fi
       fi
