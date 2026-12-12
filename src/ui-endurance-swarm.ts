@@ -307,12 +307,14 @@ async function main(): Promise<void> {
   const onSignal = () => supervisor.requestStop();
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
   try {
     const exitCode = await supervisor.run();
     process.exitCode = exitCode;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
+    process.off("SIGHUP", onSignal);
   }
 }
 
