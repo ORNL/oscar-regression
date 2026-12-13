@@ -951,7 +951,7 @@ export async function setSensorHubAdminLaneState(
   const exactLaneRe = new RegExp(`^\\s*${escapeRegExp(laneLabel)}\\s*$`, "i");
   const matchingRows = page.locator('[data-testid="admin-modules-table"] tbody tr')
     .filter({
-      has: page.locator("td:first-child").filter({hasText: exactLaneRe}),
+      has: page.locator("td:first-child p, td:first-child .MuiTypography-body2").filter({hasText: exactLaneRe}),
     });
 
   const matchCount = await poll(

@@ -283,7 +283,9 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
       await this.goto(page, "/extensions/?tab=eml");
       if (this.config.emlPluginPath) {
         const expectedFileName = basename(this.config.emlPluginPath);
-        const fileInput = page.locator('input[type="file"]').first();
+        const emlPanel = page.locator('[id$="-panel-eml"], [role="tabpanel"]:not([hidden])').first();
+        await emlPanel.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+        const fileInput = emlPanel.locator('input[type="file"]').first();
         await fileInput.waitFor({state: "attached", timeout: this.config.uiTimeoutMs});
         await fileInput.setInputFiles(this.config.emlPluginPath);
         await poll(

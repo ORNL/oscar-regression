@@ -122,11 +122,63 @@ const FORBIDDEN_SECRET_PATTERNS: ReadonlyArray<{readonly label: string; readonly
 ];
 
 export const VAADIN_FORBIDDEN_JAR_RE = /^(?:vaadin|gwt|atmosphere|sensorhub-webui-).*\.jar$/i;
+export const RETIRED_RUNTIME_FORBIDDEN_JAR_RE =
+  /^(?:vaadin|gwt|atmosphere|sensorhub-webui-|sensorhub-datastore-h2|sensorhub-service-video|sensorhub-process-occupancy|sensorhub-driver-rtpcam|isoparser|mp4parser).*\.jar$/i;
 
 export function findForbiddenVaadinJars(jarNames: readonly string[]): string[] {
   return jarNames
     .map((n) => n.trim())
     .filter((n) => n.length > 0 && VAADIN_FORBIDDEN_JAR_RE.test(n));
+}
+
+export function findForbiddenRetiredRuntimeJars(jarNames: readonly string[]): string[] {
+  return jarNames
+    .map((n) => n.trim())
+    .filter((n) => n.length > 0 && RETIRED_RUNTIME_FORBIDDEN_JAR_RE.test(n));
+}
+
+export interface WslGuestMemoryPostureObservation {
+  readonly minFreeKbytes: number;
+  readonly normalHighOrderBlocks: number;
+  readonly timerEnabled: string;
+}
+
+export function parseNormalZoneHighOrderBlocks(buddyinfoText: string): number {
+  let normalSum: number | null = null;
+  let totalSum = 0;
+  for (const rawLine of buddyinfoText.split(/\r?\n/)) {
+    const cols = rawLine.trim().split(/\s+/);
+    if (cols.length < 15) continue;
+    const hi =
+      (Number.parseInt(cols[11] ?? "0", 10) || 0) +
+      (Number.parseInt(cols[12] ?? "0", 10) || 0) +
+      (Number.parseInt(cols[13] ?? "0", 10) || 0) +
+      (Number.parseInt(cols[14] ?? "0", 10) || 0);
+    totalSum += hi;
+    if (cols[3] === "Normal") {
+      normalSum = (normalSum ?? 0) + hi;
+    }
+  }
+  return normalSum ?? totalSum;
+}
+
+export function assessWslGuestMemoryPosture(obs: WslGuestMemoryPostureObservation): SiteReferenceAssessment {
+  const failures: string[] = [];
+  if (obs.minFreeKbytes < 131072) {
+    failures.push(`vm.min_free_kbytes expected >=131072, got ${obs.minFreeKbytes}`);
+  }
+  if (obs.normalHighOrderBlocks < 16) {
+    failures.push(`Normal-zone order>=7 contiguous blocks expected >=16, got ${obs.normalHighOrderBlocks}`);
+  }
+  const timerState = obs.timerEnabled.trim().toLowerCase();
+  if (timerState !== "enabled") {
+    failures.push(`oscar-wsl-mem-maintenance.timer expected enabled, got "${obs.timerEnabled.trim() || "missing"}"`);
+  }
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary: `minFreeKbytes=${obs.minFreeKbytes}; normalOrder7Plus=${obs.normalHighOrderBlocks}; timer=${obs.timerEnabled.trim() || "missing"}`,
+  };
 }
 
 export function scanPayloadForLeakedSecrets(
