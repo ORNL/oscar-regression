@@ -5,11 +5,15 @@ import {
   assessSiteReferenceDocument,
   assessSiteReferenceHtml,
   assessUnifiedAdminApiContract,
+  assessWslGuestMemoryPosture,
+  findForbiddenRetiredRuntimeJars,
   findForbiddenVaadinJars,
+  parseNormalZoneHighOrderBlocks,
   scanPayloadForLeakedSecrets,
   type SiteReferenceJsonShape,
 } from "../admin-and-site-reference.js";
 import {isLocalSshTarget, sshMuxOptions} from "../ssh-mux.js";
+import {isReleaseAtLeast} from "../storage-oracles.js";
 import {extractDuckDbOpenCounter} from "../subsystem-diagnostics.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
@@ -324,19 +328,33 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
       };
     });
 
-    // 6. Remote container Zero-Vaadin JAR verification (when SSH target is available on Linux/macOS)
+    // 6. Remote container retired runtime JAR verification (Linux, macOS, and Windows wsl-native)
     const isWindowsReleaseDir = Boolean(this.config.oscarReleaseDirectory && /^[A-Za-z]:\\/.test(this.config.oscarReleaseDirectory));
-    if (this.config.oscarSshTarget && this.config.profile !== "windows-acceptance" && !isWindowsReleaseDir) {
+    const checkRetiredRuntimeJars = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 5, 1);
+    if (this.config.oscarSshTarget && this.config.profile !== "windows-acceptance") {
       await this.check({
         scenario: "site-reference",
         category: "zero-vaadin-jars",
-        action: "verify running oscar container contains zero Vaadin 8 / GWT / Atmosphere / sensorhub-webui JARs",
+        action: checkRetiredRuntimeJars
+          ? "verify running oscar container contains zero retired Vaadin / H2 / legacy occupancy / video JARs"
+          : "verify running oscar container contains zero Vaadin 8 / GWT / Atmosphere / sensorhub-webui JARs",
         target: `${this.config.oscarSshTarget}:/opt/oscar/lib`,
-        expected: "0 JARs matching vaadin*, gwt*, atmosphere*, or sensorhub-webui-* inside running oscar container",
+        expected: checkRetiredRuntimeJars
+          ? "0 retired runtime JARs (vaadin*, gwt*, atmosphere*, sensorhub-webui-*, sensorhub-datastore-h2*, sensorhub-service-video*, sensorhub-process-occupancy*, sensorhub-driver-rtpcam*, isoparser*, mp4parser*) inside running oscar container"
+          : "0 JARs matching vaadin*, gwt*, atmosphere*, or sensorhub-webui-* inside running oscar container",
       }, async () => {
         let stdout = "";
         if (isLocalSshTarget(this.config.oscarSshTarget)) {
           ({stdout} = await execFileAsync("docker", ["exec", "oscar-oscar-1", "ls", "-1", "/opt/oscar/lib"], {timeout: 20_000}));
+        } else if (isWindowsReleaseDir) {
+          const psScript = "wsl.exe -d OSCAR-Linux -u root -- docker exec oscar-oscar-1 ls -1 /opt/oscar/lib";
+          const psB64 = Buffer.from(psScript, "utf16le").toString("base64");
+          const sshArgs = [
+            ...sshMuxOptions(this.config.oscarSshTarget ?? "", this.config.sshIdentityFile),
+            this.config.oscarSshTarget!,
+            `powershell -NoProfile -EncodedCommand ${psB64}`,
+          ];
+          ({stdout} = await execFileAsync("ssh", sshArgs, {timeout: 25_000}));
         } else {
           const remoteCmd =
             'if [ "$(uname -s)" = "Darwin" ]; then ' +
@@ -350,11 +368,54 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
           ({stdout} = await execFileAsync("ssh", sshArgs, {timeout: 20_000}));
         }
         const jars = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        const forbidden = findForbiddenVaadinJars(jars);
+        const forbidden = checkRetiredRuntimeJars
+          ? findForbiddenRetiredRuntimeJars(jars)
+          : findForbiddenVaadinJars(jars);
         return {
           passed: jars.length > 50 && forbidden.length === 0,
-          observed: `totalJars=${jars.length}; forbiddenVaadinJars=${forbidden.length}` +
+          observed: `totalJars=${jars.length}; forbiddenJars=${forbidden.length}` +
             (forbidden.length > 0 ? ` (${forbidden.join(", ")})` : ""),
+        };
+      });
+    }
+
+    // 6b. Windows wsl-native guest contiguous-memory & 15-minute in-VM timer posture (v4.5.1+)
+    if (checkRetiredRuntimeJars && isWindowsReleaseDir && this.config.oscarSshTarget && !isLocalSshTarget(this.config.oscarSshTarget)) {
+      await this.check({
+        scenario: "site-reference",
+        category: "wsl-memory-posture",
+        action: "verify Windows OSCAR-Linux Normal-zone contiguous-memory headroom, vm.min_free_kbytes, and in-VM maintenance timer",
+        target: `${this.config.oscarSshTarget}:OSCAR-Linux`,
+        expected: "vm.min_free_kbytes >= 131072, Normal-zone order>=7 blocks >= 16, and oscar-wsl-mem-maintenance.timer enabled",
+      }, async () => {
+        const guestBash = [
+          "echo MIN_FREE=$(sysctl -n vm.min_free_kbytes 2>/dev/null || echo 0)",
+          "echo TIMER=$(systemctl is-enabled oscar-wsl-mem-maintenance.timer 2>/dev/null || echo missing)",
+          "echo ===BUDDY===",
+          "cat /proc/buddyinfo 2>/dev/null || true",
+        ].join("\n");
+        const bashB64 = Buffer.from(guestBash, "utf8").toString("base64");
+        const psScript = `wsl.exe -d OSCAR-Linux -u root -- sh -c "echo ${bashB64} | base64 -d | sh"`;
+        const psB64 = Buffer.from(psScript, "utf16le").toString("base64");
+        const sshArgs = [
+          ...sshMuxOptions(this.config.oscarSshTarget ?? "", this.config.sshIdentityFile),
+          this.config.oscarSshTarget!,
+          `powershell -NoProfile -EncodedCommand ${psB64}`,
+        ];
+        const {stdout} = await execFileAsync("ssh", sshArgs, {timeout: 25_000});
+        const minFreeMatch = stdout.match(/MIN_FREE=(\d+)/);
+        const timerMatch = stdout.match(/TIMER=([^\r\n]+)/);
+        const buddySection = stdout.split("===BUDDY===")[1] ?? "";
+        const assessment = assessWslGuestMemoryPosture({
+          minFreeKbytes: minFreeMatch ? Number.parseInt(minFreeMatch[1] ?? "0", 10) : 0,
+          normalHighOrderBlocks: parseNormalZoneHighOrderBlocks(buddySection),
+          timerEnabled: timerMatch?.[1]?.trim() ?? "missing",
+        });
+        return {
+          passed: assessment.passed,
+          observed: assessment.passed
+            ? assessment.summary
+            : `${assessment.summary}; failures=${assessment.failures.join(" | ")}`,
         };
       });
     }
@@ -805,6 +866,44 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         });
         const h2Status = h2Res.status();
         await h2Res.dispose();
+        let retiredStatusesOk = true;
+        const retiredStatusList: string[] = [];
+        if (checkRetiredRuntimeJars) {
+          for (const retiredCls of [
+            "org.sensorhub.ui.AdminUIModule",
+            "com.botts.impl.process.occupancy.OccupancyProcessModule",
+            "org.sensorhub.impl.service.video.VideoService",
+          ]) {
+            const retRes = await req.post(this.viewerUrl("/sensorhub/oscar/admin/modules"), {
+              headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"},
+              data: {moduleClass: retiredCls, name: "BlockedRetired"},
+            });
+            const st = retRes.status();
+            await retRes.dispose();
+            retiredStatusList.push(`${retiredCls.split(".").pop()}=${st}`);
+            if (st !== 403) retiredStatusesOk = false;
+          }
+          const exportRes = await req.get(this.viewerUrl("/sensorhub/oscar/admin/spreadsheet/export"));
+          const exportOk = exportRes.status() === 200 && (await exportRes.text()).length > 10;
+          await exportRes.dispose();
+          const pngMagicBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+          const mismatchRes = await req.post(
+            this.viewerUrl("/sensorhub/oscar/admin/site-diagram/upload?filename=mismatch.jpg"),
+            {
+              headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/octet-stream"},
+              data: pngMagicBytes,
+            },
+          );
+          const mismatchStatus = mismatchRes.status();
+          await mismatchRes.dispose();
+          if (!exportOk || mismatchStatus !== 400) {
+            failures.push(`v4.5.1 admin input validation failed (exportOk=${exportOk}, mismatchUpload=${mismatchStatus})`);
+          }
+          metrics.push(`v451AdminGuards(retired=${retiredStatusList.join(",")},exportOk=${exportOk},mismatchUpload=${mismatchStatus})`);
+        }
+        if (!retiredStatusesOk) {
+          failures.push(`Retired module create guard failed (${retiredStatusList.join(", ")})`);
+        }
         const oscarMod = (allModsJson.modules ?? []).find((m) => String(m.configClass ?? "").endsWith("OSCARServiceConfig"));
         let oscarStopStatus = 0;
         if (oscarMod) {

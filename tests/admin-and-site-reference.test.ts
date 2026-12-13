@@ -7,7 +7,10 @@ import {
   assessSiteReferenceDocument,
   assessSiteReferenceHtml,
   assessUnifiedAdminApiContract,
+  assessWslGuestMemoryPosture,
+  findForbiddenRetiredRuntimeJars,
   findForbiddenVaadinJars,
+  parseNormalZoneHighOrderBlocks,
   scanPayloadForLeakedSecrets,
   type SiteReferenceJsonShape,
 } from "../src/admin-and-site-reference.js";
@@ -233,4 +236,66 @@ test("Zero legacy Vaadin 8 DOM selectors remain in migrated regression scenario 
   assert.ok(sandboxSrc.includes("sandbox-admin-native-container"), "training-sandbox must check native React split pane");
   assert.ok(sandboxSrc.includes("admin-workspace-sandbox"), "training-sandbox must verify embedded AdminWorkspace");
   assert.ok(sandboxSrc.includes("legacyIframeCount === 0"), "training-sandbox must enforce zero legacy iframes");
+});
+
+test("findForbiddenRetiredRuntimeJars catches retired H2, occupancy, video, rtpcam, and Vaadin JARs", () => {
+  const sample = [
+    "sensorhub-core-2.0.jar",
+    "sensorhub-datastore-postgis-2.0.jar",
+    "sensorhub-datastore-h2-2.0.jar",
+    "sensorhub-service-video-1.3.0.jar",
+    "sensorhub-process-occupancy-1.0.jar",
+    "sensorhub-driver-rtpcam-1.0.jar",
+    "isoparser-1.1.22.jar",
+    "vaadin-server-8.14.jar",
+  ];
+  assert.deepEqual(findForbiddenRetiredRuntimeJars(sample), [
+    "sensorhub-datastore-h2-2.0.jar",
+    "sensorhub-service-video-1.3.0.jar",
+    "sensorhub-process-occupancy-1.0.jar",
+    "sensorhub-driver-rtpcam-1.0.jar",
+    "isoparser-1.1.22.jar",
+    "vaadin-server-8.14.jar",
+  ]);
+  assert.deepEqual(findForbiddenRetiredRuntimeJars(["sensorhub-core-2.0.jar", "sensorhub-datastore-postgis-2.0.jar"]), []);
+});
+
+test("parseNormalZoneHighOrderBlocks inspects Normal zone specifically so DMA32 cannot mask starvation", () => {
+  const starvedBuddy = [
+    "Node 0, zone    DMA32   1079   3930   3038   2025    809    391    186     25      3      0      0 ",
+    "Node 0, zone   Normal   9793   5052   2181    965    461    185     39      1      0      0      0 ",
+  ].join("\n");
+  assert.equal(parseNormalZoneHighOrderBlocks(starvedBuddy), 1);
+  const bad = assessWslGuestMemoryPosture({
+    minFreeKbytes: 65536,
+    normalHighOrderBlocks: parseNormalZoneHighOrderBlocks(starvedBuddy),
+    timerEnabled: "disabled",
+  });
+  assert.equal(bad.passed, false);
+  assert.equal(bad.failures.length, 3);
+
+  const healthyBuddy = [
+    "Node 0, zone    DMA32   6960   5631   4457   3422   2298   1608   1071    725    373    222    116 ",
+    "Node 0, zone   Normal  17531  18022  14108  10908   7665   4764   2851   1599    702    266     88 ",
+  ].join("\n");
+  assert.equal(parseNormalZoneHighOrderBlocks(healthyBuddy), 2655);
+  const good = assessWslGuestMemoryPosture({
+    minFreeKbytes: 131072,
+    normalHighOrderBlocks: parseNormalZoneHighOrderBlocks(healthyBuddy),
+    timerEnabled: "enabled",
+  });
+  assert.equal(good.passed, true);
+});
+
+test("Unified Admin module selector targets module name element and EML upload targets active EML panel", () => {
+  const offlineSrc = readFileSync(resolve("src/offline-lane-adjudication.ts"), "utf8");
+  assert.ok(
+    offlineSrc.includes('td:first-child p, td:first-child .MuiTypography-body2'),
+    "offline-lane-adjudication must match module name element rather than full td containing Subsystems toggle",
+  );
+  const emlSrc = readFileSync(resolve("src/scenarios/eml-and-ocr.ts"), "utf8");
+  assert.ok(
+    emlSrc.includes('[id$="-panel-eml"]'),
+    "eml-and-ocr must target the active EML tabpanel file input rather than page.locator(file).first()",
+  );
 });
