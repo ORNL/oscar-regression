@@ -8,6 +8,7 @@ import {
   isTransientRowSelectionError,
   parseUiEnduranceCliArgs,
   resolveAdaptiveCycleSleepMs,
+  UI_ENDURANCE_INDIVIDUAL_WORKFLOWS,
 } from "../src/ui-endurance-oracles.js";
 import {
   aggregateSwarmSummary,
@@ -139,17 +140,55 @@ test("buildSwarmStationPlan six-station preset partitions all 50 canonical lanes
     operators.map((s) => s.pinView),
     [...DEFAULT_SIX_STATION_OPERATOR_VIEWS],
   );
+  assert.equal(opts.preset, "six-station");
+  assert.equal(opts.individualOnly, true);
+  assert.equal(opts.busyIntervalMs, 500);
+  assert.equal(opts.operatorWallboardSettleMs, 1500);
+  assert.equal(opts.wallboardSettleMs, 5000);
   for (const op of operators) {
     assert.equal(op.expectedLanes.length, 10);
     assert.ok(op.childArgs.includes("--pin-view"));
     assert.ok(op.childArgs.includes("--skip-unscoped-wallboard"));
     assert.ok(op.childArgs.includes("--busy-interval-ms"));
+    assert.ok(op.childArgs.includes("--individual-only"));
     assert.ok(op.childArgs.includes("--include-reserved-lane"));
+    assert.equal(op.childArgs[op.childArgs.indexOf("--wallboard-settle-ms") + 1], "1500");
   }
   const wb = wallboards[0]!;
   assert.equal(wb.expectedLanes.length, 50);
   assert.ok(wb.childArgs.includes("--read-only-wallboard"));
   assert.ok(!wb.childArgs.includes("--skip-unscoped-wallboard"));
+  assert.ok(!wb.childArgs.includes("--individual-only"));
+  assert.equal(wb.childArgs[wb.childArgs.indexOf("--wallboard-settle-ms") + 1], "5000");
+});
+
+test("individual-only endurance mode rotates strictly across individual workflows and excludes bulk bursts", () => {
+  const cliOpts = parseUiEnduranceCliArgs(["--individual-only"], {});
+  assert.equal(cliOpts.individualOnly, true);
+
+  const seen = new Set<string>();
+  for (let cycleIndex = 0; cycleIndex < 24; cycleIndex++) {
+    const plan = buildCycleExecutionPlan({
+      cycleIndex,
+      runTag: "INDIV1",
+      configuredViews: ["east-gate"],
+      scopedHoldCycles: 4,
+      pinView: "east-gate",
+      stationId: "station-1-east-gate",
+      individualOnly: true,
+    });
+    assert.notEqual(plan.workflow, "bounded-bulk-adjudication");
+    assert.ok((UI_ENDURANCE_INDIVIDUAL_WORKFLOWS as readonly string[]).includes(plan.workflow));
+    seen.add(plan.workflow);
+  }
+  assert.equal(seen.size, UI_ENDURANCE_INDIVIDUAL_WORKFLOWS.length);
+
+  const bulkOpts = parseUiEnduranceSwarmCliArgs(["--include-bulk"], {});
+  assert.equal(bulkOpts.individualOnly, false);
+  assert.throws(
+    () => parseUiEnduranceSwarmCliArgs(["--individual-only", "--include-bulk"], {}),
+    /Cannot combine --individual-only and --include-bulk/,
+  );
 });
 
 test("parseStationTokenSpec and custom overlapping stations report overlapping lanes and credentials", () => {

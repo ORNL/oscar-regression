@@ -2425,42 +2425,56 @@ export async function sensorHubAdmin(this: ScenarioRunnerHost): Promise<void> {
   const page = await this.browser.oscarPage();
   try {
     await this.check({
-      scenario: "sensorhub-admin", category: "admin", action: "open SensorHub Admin GUI",
-      target: "/sensorhub/admin", expected: "Admin application loads with sensor/module controls",
+      scenario: "sensorhub-admin",
+      category: "admin",
+      action: "open unified Next.js Admin Console (/admin/)",
+      target: "/admin/",
+      expected: "Unified /admin/ console loads with Lanes & CSV, OSCAR Service, Mobile Detectors, Site Diagram, All Modules, and Site Reference tabs",
     }, async () => {
-      const status = await this.goto(page, "/sensorhub/admin?restartApplication");
-      const readBody = async () => page.locator("body").innerText().catch(() => "");
-      const body = await poll(
-        readBody,
-        (text) => /sensorhub|admin|module|sensor|system/i.test(text) && text.trim().length > 100 && /\bSensors\b/.test(text),
-        {
-          timeoutMs: Math.max(20_000, this.config.uiTimeoutMs),
-          intervalMs: 250,
-          description: "SensorHub Admin Vaadin UI to render module controls",
-        },
-      ).catch(readBody);
-      const hasAdminContent = /sensorhub|admin|module|sensor|system/i.test(body) && body.trim().length > 100;
-      const passed = status >= 200 && status < 400 && hasAdminContent;
+      const status = await this.goto(page, "/admin/");
+      const workspaceVisible = await page.getByTestId("admin-workspace")
+        .waitFor({state: "visible", timeout: Math.max(20_000, this.config.uiTimeoutMs)})
+        .then(() => true, () => false);
+      const tablistVisible = await page.getByTestId("admin-workspace-tablist").isVisible().catch(() => false);
+      const lanesPanelVisible = await page.getByTestId("admin-lanes-panel")
+        .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+        .then(() => true, () => false);
+      const passed = status >= 200 && status < 400 && workspaceVisible && tablistVisible && lanesPanelVisible;
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "sensorhub-admin-load");
-      return {passed, observed: `HTTP ${status}; body characters=${body.length}`, evidence};
+      return {
+        passed,
+        observed: `HTTP ${status}; workspace=${workspaceVisible}; tablist=${tablistVisible}; lanesPanel=${lanesPanelVisible}`,
+        evidence,
+      };
     });
 
     await this.check({
-      scenario: "sensorhub-admin", category: "admin", action: "verify configured sensors are visible",
-      target: "/sensorhub/admin", expected: `Admin UI exposes Sensors and the systems API contains ${this.config.testLaneLabel}`,
+      scenario: "sensorhub-admin",
+      category: "admin",
+      action: "verify configured lanes and sensors are visible in /admin/ and systems API",
+      target: "/admin/",
+      expected: `Unified Admin Console Lanes table and systems API both expose ${this.config.testLaneLabel}`,
     }, async () => {
-      const body = await page.locator("body").innerText();
+      const searchInput = page.getByTestId("admin-lanes-search");
+      await searchInput.fill(this.config.testLaneLabel);
+      const laneRowVisible = await page.locator('[data-testid="admin-lanes-table"] tbody tr')
+        .filter({hasText: this.config.testLaneLabel})
+        .first()
+        .waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+        .then(() => true, () => false);
+      await searchInput.fill("");
+
       const response = await page.context().request.get(
         this.viewerUrl("/sensorhub/api/systems?searchMembers=true&validTime=latest&limit=500"),
       );
       const systems = response.ok() ? JSON.stringify(await response.json()) : "";
-      const sensorRootVisible = /\bSensors\b/.test(body);
+      await response.dispose();
       const knownLanePresent = systems.toLowerCase().includes(this.config.testLaneLabel.toLowerCase());
-      const passed = response.ok() && sensorRootVisible && knownLanePresent;
+      const passed = response.ok() && laneRowVisible && knownLanePresent;
       const evidence = passed ? "" : await this.screenshotOnFailure(page, "sensorhub-admin-no-sensors");
       return {
         passed,
-        observed: `systems HTTP ${response.status()}; Sensors visible=${sensorRootVisible}; known lane present=${knownLanePresent}`,
+        observed: `systems HTTP ${response.status()}; adminLaneRowVisible=${laneRowVisible}; knownLanePresent=${knownLanePresent}`,
         evidence,
       };
     });
@@ -2488,66 +2502,45 @@ export async function sensorHubAdmin(this: ScenarioRunnerHost): Promise<void> {
       };
 
       const beforeSystemCount = await countTopSystems();
-      const sensorsHeader = page.locator(".v-accordion-item-caption").filter({hasText: /\bSensors\b/i}).first();
-      await sensorsHeader.waitFor({timeout: this.config.uiTimeoutMs});
-      if ((await page.locator(".v-accordion-item-open").filter({hasText: /\bSensors\b/i}).count()) === 0) {
-        await sensorsHeader.click();
-        await sleep(250);
-      }
+      await this.goto(page, "/admin/?tab=modules");
+      await page.getByTestId("admin-modules-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
 
-      const firstCell = page.locator(".v-accordion-item-open .v-table-cell-wrapper").first();
-      const rightClickTarget = (await firstCell.count()) > 0
-        ? firstCell
-        : page.locator(".v-accordion-item-open .v-table-body").first();
-      await rightClickTarget.waitFor({timeout: this.config.uiTimeoutMs});
-      await rightClickTarget.click({button: "right"});
+      const addBtn = page.getByTestId("admin-add-module-btn");
+      await addBtn.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      await addBtn.click();
 
-      const addModuleItem = page.locator(".v-contextmenu .gwt-MenuItem")
-        .filter({hasText: /Add New Module/i})
-        .first();
-      await addModuleItem.waitFor({state: "visible", timeout: 10_000});
-      await addModuleItem.click();
-
-      const modal = page.locator(".v-window").filter({hasText: /Select Module Type/i}).first();
-      const windowOpened = await modal.waitFor({state: "visible", timeout: 15_000})
+      const selectInput = page.getByTestId("admin-module-type-select");
+      const windowOpened = await page.getByTestId("admin-module-create-dialog")
+        .waitFor({state: "visible", timeout: 15_000})
         .then(() => true, () => false);
+
       const providerTexts = new Set<string>();
       let windowClosed = !windowOpened;
-
       if (windowOpened) {
         try {
-          const scroller = modal.locator(".v-table-body-wrapper, .v-scrollable").first();
-          const hasScroller = (await scroller.count()) > 0;
-          if (hasScroller) {
-            await scroller.evaluate((el) => { el.scrollTop = 0; }).catch(() => undefined);
-            await sleep(150);
+          // Open MUI top-layer select listbox inside native <dialog>
+          const combobox = selectInput
+            .locator("xpath=ancestor::div[contains(@class,'MuiInputBase-root')][1]//*[@role='combobox']")
+            .first();
+          await combobox.click({timeout: 5_000}).catch(() => undefined);
+          await page.locator('[role="listbox"] [role="option"]').first()
+            .waitFor({state: "visible", timeout: 5_000})
+            .catch(() => undefined);
+          const menuItems = await page.locator('[role="listbox"] [role="option"], option').allInnerTexts().catch(() => []);
+          for (const item of menuItems) {
+            const trimmed = item.trim();
+            if (trimmed) providerTexts.add(trimmed);
           }
-          for (let step = 0; step < 24; step++) {
-            const cells = await modal.locator(".v-table-cell-wrapper").allInnerTexts().catch(() => []);
-            for (const cell of cells) {
-              const trimmed = cell.trim();
-              if (trimmed) providerTexts.add(trimmed);
-            }
-            if ([...providerTexts].some((txt) => /Mobile Detector System|MobileDetectorSystem/i.test(txt))) {
-              break;
-            }
-            if (!hasScroller) break;
-            const advanced = await scroller.evaluate((el) => {
-              const prev = el.scrollTop;
-              el.scrollTop = prev + 160;
-              return el.scrollTop > prev;
-            }).catch(() => false);
-            if (!advanced) break;
-            await sleep(150);
-          }
+          await page.keyboard.press("Escape").catch(() => undefined);
+          await sleep(150);
         } finally {
-          const closeBtn = modal.locator(".v-window-closebox").first();
-          if (await closeBtn.isVisible().catch(() => false)) {
-            await closeBtn.click().catch(() => undefined);
+          const cancelBtn = page.locator("dialog[open] button").filter({hasText: /Cancel|Close/i}).first();
+          if (await cancelBtn.isVisible().catch(() => false)) {
+            await cancelBtn.click().catch(() => undefined);
           } else {
             await page.keyboard.press("Escape").catch(() => undefined);
           }
-          windowClosed = await modal.waitFor({state: "hidden", timeout: 10_000})
+          windowClosed = await page.getByTestId("admin-module-create-dialog").waitFor({state: "hidden", timeout: 10_000})
             .then(() => true, () => false);
         }
       }
@@ -2582,9 +2575,9 @@ export async function sensorHubAdmin(this: ScenarioRunnerHost): Promise<void> {
       await this.check({
         scenario: "sensorhub-admin",
         category: "admin",
-        action: "verify MobileDetectorSystem module provider availability",
-        target: "/sensorhub/admin",
-        expected: "SensorHub Sensors module provider list includes Mobile Detector System without adding a lane to config.json",
+        action: "verify MobileDetectorSystem module provider availability in unified /admin/ Add Module dialog",
+        target: "/admin/?tab=modules",
+        expected: "Unified Admin Console Add Module provider catalog includes Mobile Detector System without adding a module to config.json",
       }, async () => {
         const unchangedSystems = providerProbe.beforeSystemCount >= 0 &&
           providerProbe.beforeSystemCount === providerProbe.afterSystemCount;
@@ -2596,12 +2589,57 @@ export async function sensorHubAdmin(this: ScenarioRunnerHost): Promise<void> {
         return {
           passed,
           observed: `windowOpened=${providerProbe.windowOpened}; foundMobileDetector=${providerProbe.found}; ` +
-            `sampledCells=${providerProbe.sampledProviders}; windowClosed=${providerProbe.windowClosed}; ` +
+            `sampledProviders=${providerProbe.sampledProviders}; windowClosed=${providerProbe.windowClosed}; ` +
             `topSystems=${providerProbe.beforeSystemCount}->${providerProbe.afterSystemCount}`,
           evidence,
         };
       });
     }
+
+    // Verify BasicSecurityRealmConfig read-only lock linking to /users/ and OSCAR Service manual drawer
+    await this.check({
+      scenario: "sensorhub-admin",
+      category: "admin",
+      action: "verify BasicSecurityRealmConfig protection and localized module manual drawer in /admin/",
+      target: "/admin/?tab=modules",
+      expected: "Opening BasicSecurityRealm shows read-only lock pointing to /users/ and OSCAR Service manual drawer renders localized Markdown",
+    }, async () => {
+      await this.goto(page, "/admin/?tab=modules");
+      await page.getByTestId("admin-modules-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      await page.getByTestId("admin-modules-search").fill("BasicSecurityRealm");
+      const secRow = page.locator('[data-testid="admin-modules-table"] tbody tr').first();
+      const hasSecRow = await secRow.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false);
+      let securityLockVisible = false;
+      let usersLinkHref = "";
+      if (hasSecRow) {
+        await secRow.locator('[data-testid^="admin-module-edit-"]').first().click();
+        securityLockVisible = await page.getByTestId("admin-protected-security-alert")
+          .waitFor({state: "visible", timeout: 10_000})
+          .then(() => true, () => false);
+        usersLinkHref = await page.getByTestId("admin-open-users-console-link").getAttribute("href").catch(() => "") ?? "";
+        await page.keyboard.press("Escape").catch(() => undefined);
+      }
+
+      await this.goto(page, "/admin/?tab=service");
+      await page.getByTestId("admin-service-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      let readmeRendered = false;
+      const readmeBtn = page.getByTestId("admin-service-readme-btn");
+      if (await readmeBtn.waitFor({state: "visible", timeout: 10_000}).then(() => true, () => false)) {
+        await readmeBtn.click();
+        readmeRendered = await page.getByTestId("admin-module-readme-content")
+          .waitFor({state: "visible", timeout: 10_000})
+          .then(async () => (await page.getByTestId("admin-module-readme-content").innerText()).trim().length > 80, () => false);
+        await page.keyboard.press("Escape").catch(() => undefined);
+      }
+
+      const passed = securityLockVisible && /^\/users\/?$/.test(usersLinkHref) && readmeRendered;
+      const evidence = passed ? "" : await this.screenshotOnFailure(page, "sensorhub-admin-security-and-readme");
+      return {
+        passed,
+        observed: `securityLockVisible=${securityLockVisible}; usersLinkHref=${usersLinkHref}; readmeRendered=${readmeRendered}`,
+        evidence,
+      };
+    });
   } finally { await page.close(); }
 }
 

@@ -3286,7 +3286,7 @@ async function verifyOfflineLaneAdjudicationAndConSysPoolIsolation(
     resolvedAlarmEventIds: this.resolvedAlarmEventIds,
     openAdminPage: () => this.browser.oscarPage(),
     navigateAdminPage: async (adminPage) => {
-      await this.goto(adminPage as Page, "/sensorhub/admin?restartApplication");
+      await this.goto(adminPage as Page, "/admin/?tab=modules");
     },
     getPreStopClientCount: async () =>
       Math.max(1, (await this.emulator.statusOrNull(this.config.testRpmId))?.connected_clients ?? 1),

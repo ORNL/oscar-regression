@@ -326,6 +326,45 @@ async function main() {
     upsOk, rUps.ms,
     `HTTP ${rUps.res.status}, configured=${upsBody.configured}, status=${upsBody.status}, cache=${upsCache}`);
 
+  // 8f. Wave 4 Zero-Secret 4-Level Site Architecture & Network Reference at Year-10 50-lane scale
+  // Must complete in < 500 ms with 0 DuckDB opens and 0 leaked credentials, and /sensorhub/admin must 302 -> /admin/
+  const rLegacyAdmin = await apiFetch("/sensorhub/admin");
+  const legacyLoc = rLegacyAdmin.res.headers.get("location") || "";
+  record("Retired Vaadin /sensorhub/admin redirects 302 -> /admin/",
+    rLegacyAdmin.res.status === 302 && legacyLoc.endsWith("/admin/"), rLegacyAdmin.ms,
+    `HTTP ${rLegacyAdmin.res.status}, location=${legacyLoc}`);
+
+  const readDuckDbOpens = async () => {
+    const rSt = await apiFetch("/sensorhub/oscar/storage/status");
+    if (!rSt.res.ok) return null;
+    const st = await safeJson(rSt.res);
+    const val = st?.duckDb?.totalSessionOpens ?? st?.duckdb?.totalOpens ?? st?.archive?.duckDbSessionOpens;
+    return typeof val === "number" ? val : null;
+  };
+  const duckBefore = await readDuckDbOpens();
+  const rSiteRef = await apiFetch("/sensorhub/oscar/admin/site-reference?format=json&lang=en");
+  const siteRefRaw = await rSiteRef.res.text();
+  const duckAfter = await readDuckDbOpens();
+  const duckDelta = (duckBefore !== null && duckAfter !== null) ? Math.max(0, duckAfter - duckBefore) : 0;
+  let siteRefDoc = {};
+  try { siteRefDoc = JSON.parse(siteRefRaw); } catch {}
+  const srCounts = siteRefDoc?.level1Overview?.assetCounts || {};
+  const srZeroSecrets = siteRefDoc?.redactionVerification?.verifiedZeroSecrets === true;
+  const srHasPassLeak = PASSWORD.length >= 6 && siteRefRaw.includes(PASSWORD);
+  const srHasUriCreds = /(?:rtsp|http|https|smb):\/\/[^\s"'<>/@]+:[^\s"'<>/@]+@/i.test(siteRefRaw);
+  const srOk = rSiteRef.res.ok &&
+    rSiteRef.ms < 500 &&
+    srZeroSecrets &&
+    !srHasPassLeak &&
+    !srHasUriCreds &&
+    duckDelta === 0 &&
+    Number(srCounts.lanes || 0) >= 50 &&
+    Number(srCounts.rpms || 0) >= 50 &&
+    Number(srCounts.cameras || 0) >= 50;
+  record("Year-10 50-lane Zero-Secret Site Reference (<500ms, 0 DuckDB opens, 0 secret leaks)",
+    srOk, rSiteRef.ms,
+    `HTTP ${rSiteRef.res.status}, lanes=${srCounts.lanes || 0}, rpms=${srCounts.rpms || 0}, cameras=${srCounts.cameras || 0}, zeroSecrets=${srZeroSecrets}, duckDelta=${duckDelta}`);
+
   // 9. Optional 12,000-file Cargo UFF SMBv3 Indexing, Fuzzy ±1 Search & 16-bit Radiograph Streaming
   if (UFF_SMB_HOST && UFF_SMB_PASS) {
     const shareUrl = `smb://${UFF_SMB_HOST}/${UFF_SMB_SHARE}`;

@@ -8,10 +8,14 @@ export const UI_ENDURANCE_PAGE_SIZE = 15;
 export const MAX_BULK_ADJUDICATION_ROWS = 2;
 export const DEFAULT_OPERATOR_RECYCLE_CYCLES = 12;
 
-export const UI_ENDURANCE_WORKFLOWS = [
+export const UI_ENDURANCE_INDIVIDUAL_WORKFLOWS = [
   "pwa-notification-detail",
   "scoped-quickview-inline",
   "event-log-filter-detail",
+] as const;
+
+export const UI_ENDURANCE_WORKFLOWS = [
+  ...UI_ENDURANCE_INDIVIDUAL_WORKFLOWS,
   "bounded-bulk-adjudication",
 ] as const;
 
@@ -184,6 +188,7 @@ export interface UiEnduranceCliOptions {
   readonly readOnlyWallboard: boolean;
   readonly includeReservedLane: boolean;
   readonly skipUnscopedWallboard: boolean;
+  readonly individualOnly: boolean;
   readonly pinView?: string;
   readonly stationId?: string;
   readonly outputDir?: string;
@@ -841,6 +846,7 @@ export function buildCycleExecutionPlan(params: {
   readonly operatorRecycleCycles?: number | undefined;
   readonly pinView?: string | undefined;
   readonly stationId?: string | undefined;
+  readonly individualOnly?: boolean | undefined;
 }): CycleExecutionPlan {
   if (!Number.isSafeInteger(params.cycleIndex) || params.cycleIndex < 0) {
     throw new Error("cycleIndex must be a non-negative safe integer");
@@ -859,7 +865,10 @@ export function buildCycleExecutionPlan(params: {
       ? params.operatorViews
       : views;
 
-  const workflow = UI_ENDURANCE_WORKFLOWS[params.cycleIndex % UI_ENDURANCE_WORKFLOWS.length]!;
+  const workflowPool = params.individualOnly
+    ? UI_ENDURANCE_INDIVIDUAL_WORKFLOWS
+    : UI_ENDURANCE_WORKFLOWS;
+  const workflow = workflowPool[params.cycleIndex % workflowPool.length]!;
   const viewEpoch = Math.floor(params.cycleIndex / holdCycles);
   const scopedWatcherViewKey = pinnedView ?? views[viewEpoch % views.length]!;
   const rotateScopedWatcher = pinnedView
@@ -949,6 +958,7 @@ export function parseUiEnduranceCliArgs(
     "--read-only-wallboard",
     "--include-reserved-lane",
     "--skip-unscoped-wallboard",
+    "--individual-only",
   ]);
 
   for (let index = 0; index < args.length; index++) {
@@ -1019,6 +1029,12 @@ export function parseUiEnduranceCliArgs(
   const skipUnscopedWallboard = booleanFlags.has("--skip-unscoped-wallboard") ||
     ["1", "true", "yes", "on"].includes(
       (env.OSCAR_UI_ENDURANCE_SKIP_UNSCOPED_WALLBOARD ?? env.UI_ENDURANCE_SKIP_UNSCOPED_WALLBOARD ?? "")
+        .trim()
+        .toLowerCase(),
+    );
+  const individualOnly = booleanFlags.has("--individual-only") ||
+    ["1", "true", "yes", "on"].includes(
+      (env.OSCAR_UI_ENDURANCE_INDIVIDUAL_ONLY ?? env.UI_ENDURANCE_INDIVIDUAL_ONLY ?? "")
         .trim()
         .toLowerCase(),
     );
@@ -1102,6 +1118,7 @@ export function parseUiEnduranceCliArgs(
     readOnlyWallboard,
     includeReservedLane,
     skipUnscopedWallboard,
+    individualOnly,
     ...(pinView ? {pinView} : {}),
     ...(stationId ? {stationId} : {}),
     ...(outputDir ? {outputDir} : {}),
