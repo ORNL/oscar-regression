@@ -10,7 +10,7 @@ import {isLocalSshTarget} from "./ssh-mux.js";
 import type {AcademyWorkflowMode, BackupMode, CapabilityMode, Profile, StorageExpectedRelease, SuiteConfig} from "./types.js";
 
 export const ALL_SCENARIOS = [
-  "preflight", "viewer-navigation", "map-national-servers", "sensorhub-admin",
+  "preflight", "viewer-navigation", "map-national-servers", "sensorhub-admin", "site-reference",
   "status-of-health", "dashboard-health", "subsystem-diagnostics", "lane-video", "event-filtering", "operational-views",
   "reporting", "alarm-transfer", "alarm-transfer-camera", "rpm-connection", "rpm-faults", "rpm-alarms",
   "event-uuid", "adjudication", "eml-auto-adjudication", "vehicle-ocr", "cargo-uff", "training-sandbox", "academy-multi-tenant", "lane-webrelay", "multi-node-federation", "extended-occupancy", "adjudication-report",

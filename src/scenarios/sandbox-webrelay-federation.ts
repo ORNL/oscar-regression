@@ -712,11 +712,11 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
       await this.check({
         scenario: "training-sandbox",
         category: "certificate-and-admin-split",
-        action: "verify watermarked PDF Completion Record export quality and Track 3 Split-Pane SensorHub Admin",
+        action: "verify watermarked PDF Completion Record export quality and Track 3 native React Split-Pane Admin Console",
         target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`,
         expected: verifyV439Academy
-          ? "certificate PDF starts with %PDF-, >= 4 KiB, contains TRAINING SANDBOX — NON-OPERATIONAL, omits stale OSCAR 4.0.0 and raw Markdown backticks, and Track 3 opens /sensorhub/admin iframe"
-          : "certificate endpoint returns valid PDF >= 4 KiB with TRAINING SANDBOX — NON-OPERATIONAL watermark and Track 3 opens /sensorhub/admin iframe",
+          ? "certificate PDF starts with %PDF-, >= 4 KiB, contains TRAINING SANDBOX — NON-OPERATIONAL, omits stale OSCAR 4.0.0 and raw Markdown backticks, and Track 3 opens native React Admin Console split-pane (0 legacy iframes)"
+          : "certificate endpoint returns valid PDF >= 4 KiB with TRAINING SANDBOX — NON-OPERATIONAL watermark and Track 3 opens native React Admin Console split-pane",
       }, async () => {
         const certRes = await sbCtx.request.post(`${sandboxBaseUrl}/sensorhub/oscar/sandbox/certificate`, {
           headers: {
@@ -765,7 +765,14 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         await splitBtn.waitFor({state: "visible", timeout: 15_000});
         await splitBtn.click();
         await sbPage.getByTestId("sandbox-split-admin-shell").waitFor({state: "visible", timeout: 15_000});
-        const iframeVisible = await sbPage.getByTestId("sandbox-admin-iframe").isVisible();
+        const nativeContainerVisible = await sbPage.getByTestId("sandbox-admin-native-container")
+          .waitFor({state: "visible", timeout: 15_000})
+          .then(() => true, () => false);
+        const embeddedWorkspaceVisible = await sbPage.getByTestId("admin-workspace-sandbox")
+          .waitFor({state: "visible", timeout: 15_000})
+          .then(() => true, () => false);
+        const legacyIframeCount = await sbPage.locator('[data-testid="sandbox-admin-iframe"], iframe[src*="/sensorhub/admin"]').count();
+        const splitAdminReady = nativeContainerVisible && embeddedWorkspaceVisible && legacyIframeCount === 0;
 
         // In v4.3.9 4-track layout, WebRelay lab (adm-5) may reside in either Admin Core or Optional Specialty.
         let adm5Chip = sbPage.getByTestId("training-lab-chip-adm-5");
@@ -790,11 +797,11 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         );
         const lab35Verified = true;
 
-        const passed = pdfAssessment.passed && iframeVisible && lab35Verified;
+        const passed = pdfAssessment.passed && splitAdminReady && lab35Verified;
         const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-admin-split-failed");
         return {
           passed,
-          observed: `pdf=[${pdfAssessment.summary}]; splitAdminIframe=${iframeVisible}; lab35WebRelayVerified=${lab35Verified}`,
+          observed: `pdf=[${pdfAssessment.summary}]; nativeAdminSplit=${nativeContainerVisible}; embeddedWorkspace=${embeddedWorkspaceVisible}; legacyIframes=${legacyIframeCount}; lab35WebRelayVerified=${lab35Verified}`,
           evidence,
         };
       });

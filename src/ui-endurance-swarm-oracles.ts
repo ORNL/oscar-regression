@@ -35,10 +35,12 @@ export interface UiEnduranceSwarmCliOptions {
   readonly busyIntervalMs: number;
   readonly staggerMs: number;
   readonly wallboardSettleMs: number;
+  readonly operatorWallboardSettleMs: number;
   readonly operatorRecycleCycles: number;
   readonly scopedHoldCycles: number;
   readonly includeReservedLane: boolean;
   readonly includeWallboardStation: boolean;
+  readonly individualOnly: boolean;
   readonly restartOnCrash: boolean;
   readonly spectraDir?: string;
   readonly outputDir?: string;
@@ -199,6 +201,7 @@ export function parseUiEnduranceSwarmCliArgs(
     "--busy-interval-ms",
     "--stagger-ms",
     "--wallboard-settle-ms",
+    "--operator-wallboard-settle-ms",
     "--operator-recycle-cycles",
     "--scoped-hold-cycles",
     "--spectra-dir",
@@ -208,6 +211,8 @@ export function parseUiEnduranceSwarmCliArgs(
     "--continuous",
     "--include-reserved-lane",
     "--no-wallboard-station",
+    "--individual-only",
+    "--include-bulk",
     "--restart-on-crash",
     "--no-restart-on-crash",
   ]);
@@ -296,7 +301,7 @@ export function parseUiEnduranceSwarmCliArgs(
       "busyIntervalMs",
       500,
       3_600_000,
-    ) ?? 2_000;
+    ) ?? 500;
   const staggerMs =
     parsePositiveInt(
       values.get("--stagger-ms") ?? env.OSCAR_UI_ENDURANCE_SWARM_STAGGER_MS,
@@ -304,13 +309,20 @@ export function parseUiEnduranceSwarmCliArgs(
       0,
       60_000,
     ) ?? 3_000;
-  const wallboardSettleMs =
+  const explicitWallboardSettleMs = parsePositiveInt(
+    values.get("--wallboard-settle-ms") ?? env.OSCAR_UI_ENDURANCE_SWARM_WALLBOARD_SETTLE_MS,
+    "wallboardSettleMs",
+    1_000,
+    120_000,
+  );
+  const wallboardSettleMs = explicitWallboardSettleMs ?? 5_000;
+  const operatorWallboardSettleMs =
     parsePositiveInt(
-      values.get("--wallboard-settle-ms") ?? env.OSCAR_UI_ENDURANCE_SWARM_WALLBOARD_SETTLE_MS,
-      "wallboardSettleMs",
+      values.get("--operator-wallboard-settle-ms") ?? env.OSCAR_UI_ENDURANCE_SWARM_OPERATOR_WALLBOARD_SETTLE_MS,
+      "operatorWallboardSettleMs",
       1_000,
       120_000,
-    ) ?? 5_000;
+    ) ?? explicitWallboardSettleMs ?? 1_500;
   const operatorRecycleCycles =
     parsePositiveInt(
       values.get("--operator-recycle-cycles") ?? env.OSCAR_UI_ENDURANCE_SWARM_OPERATOR_RECYCLE_CYCLES,
@@ -332,6 +344,15 @@ export function parseUiEnduranceSwarmCliArgs(
       (env.OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE ?? "").trim().toLowerCase(),
     );
   const includeWallboardStation = !booleanFlags.has("--no-wallboard-station");
+  if (booleanFlags.has("--individual-only") && booleanFlags.has("--include-bulk")) {
+    throw new Error("Cannot combine --individual-only and --include-bulk");
+  }
+  const envIncludeBulk = ["1", "true", "yes", "on"].includes(
+    (env.OSCAR_UI_ENDURANCE_SWARM_INCLUDE_BULK ?? "").trim().toLowerCase(),
+  );
+  const individualOnly = booleanFlags.has("--include-bulk")
+    ? false
+    : booleanFlags.has("--individual-only") || !envIncludeBulk;
   if (booleanFlags.has("--restart-on-crash") && booleanFlags.has("--no-restart-on-crash")) {
     throw new Error("Cannot combine --restart-on-crash and --no-restart-on-crash");
   }
@@ -352,10 +373,12 @@ export function parseUiEnduranceSwarmCliArgs(
     busyIntervalMs,
     staggerMs,
     wallboardSettleMs,
+    operatorWallboardSettleMs,
     operatorRecycleCycles,
     scopedHoldCycles,
     includeReservedLane,
     includeWallboardStation,
+    individualOnly,
     restartOnCrash,
     ...(spectraDir ? {spectraDir} : {}),
     ...(outputDir ? {outputDir} : {}),
@@ -420,7 +443,7 @@ export function buildSwarmStationPlan(
     const childArgs: string[] = [
       "--station-id", baseId,
       "--interval-ms", String(options.cycleIntervalMs),
-      "--wallboard-settle-ms", String(options.wallboardSettleMs),
+      "--wallboard-settle-ms", String(isWallboard ? options.wallboardSettleMs : options.operatorWallboardSettleMs),
       "--operator-recycle-cycles", String(options.operatorRecycleCycles),
       "--scoped-hold-cycles", String(options.scopedHoldCycles),
     ];
@@ -442,6 +465,9 @@ export function buildSwarmStationPlan(
         "--skip-unscoped-wallboard",
         "--busy-interval-ms", String(options.busyIntervalMs),
       );
+      if (options.individualOnly) {
+        childArgs.push("--individual-only");
+      }
     }
 
     stations.push({

@@ -304,6 +304,9 @@ import {
 import {
   operatorJourneyWan as _operatorJourneyWan,
 } from "./operator-journey-wan.js";
+import {
+  siteReferenceScenario as _siteReferenceScenario,
+} from "./admin-and-site-reference.js";
 
 export * from "./helpers.js";
 export * from "./phases.js";
@@ -315,6 +318,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
   async viewerNavigation(): Promise<void> { return _viewerNavigation.call(this); }
   async mapNationalServers(): Promise<void> { return _mapNationalServers.call(this); }
   async sensorHubAdmin(): Promise<void> { return _sensorHubAdmin.call(this); }
+  async siteReference(): Promise<void> { return _siteReferenceScenario.call(this); }
   async statusOfHealthBaseline(): Promise<void> { return _statusOfHealthBaseline.call(this); }
   async dashboardHealthBaseline(): Promise<void> { return _dashboardHealthBaseline.call(this); }
   async subsystemDiagnostics(): Promise<void> { return _subsystemDiagnostics.call(this); }
@@ -417,6 +421,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await this.scenario("viewer-navigation", () => this.viewerNavigation());
     await this.scenario("map-national-servers", () => this.mapNationalServers());
     await this.scenario("sensorhub-admin", () => this.sensorHubAdmin());
+    await this.scenario("site-reference", () => this.siteReference());
     await this.scenario("status-of-health", () => this.statusOfHealthBaseline());
     await this.scenario("dashboard-health", () => this.dashboardHealthBaseline());
     await this.scenario("subsystem-diagnostics", () => this.subsystemDiagnostics());
@@ -461,6 +466,7 @@ export class RegressionScenarios extends RegressionScenariosBase {
     await runIfWindowsSelected("viewer-navigation", () => this.viewerNavigation());
     await runIfWindowsSelected("map-national-servers", () => this.mapNationalServers());
     await runIfWindowsSelected("sensorhub-admin", () => this.sensorHubAdmin());
+    await runIfWindowsSelected("site-reference", () => this.siteReference());
     await runIfWindowsSelected("status-of-health", () => this.statusOfHealthBaseline());
     await runIfWindowsSelected("dashboard-health", () => this.dashboardHealthBaseline());
     await runIfWindowsSelected("subsystem-diagnostics", () => this.subsystemDiagnostics());

@@ -29,8 +29,8 @@ import {
   UNHANDLED_CONTROL_FAST_REJECT_MAX_MS,
   type CommandHttpResponseLike,
   type ConSysRequestContextLike,
-  type VaadinAdminLocatorLike,
-  type VaadinAdminPageLike,
+  type AdminConsoleLocatorLike,
+  type AdminConsolePageLike,
 } from "../src/offline-lane-adjudication.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -243,109 +243,68 @@ test("isSafeSingleLaneConfirmDialog accepts exact single-lane Stop/Start and blo
   assert.equal(isSafeSingleLaneConfirmDialog("Are you sure you want to remove Lane50?", "Lane50", "stop"), false);
 });
 
-interface MockVaadinState {
+interface MockUnifiedAdminState {
   laneState: string;
-  selected: boolean;
-  menuOpen: boolean;
-  confirmOpen: boolean;
-  confirmText: string;
-  notificationVisible: boolean;
-  rightClickMissesRemaining: number;
-  yesClicks: number;
-  noClicks: number;
-  scrollTop: number;
-  targetScrollTop: number;
+  matchingRowCount: number;
+  stopClicks: number;
+  startClicks: number;
+  lastSearch: string;
 }
 
-function createMockVaadinAdminPage(initial: Partial<MockVaadinState> = {}): {
-  page: VaadinAdminPageLike;
-  state: MockVaadinState;
+function createMockUnifiedAdminPage(initial: Partial<MockUnifiedAdminState> = {}): {
+  page: AdminConsolePageLike;
+  state: MockUnifiedAdminState;
 } {
-  const state: MockVaadinState = {
-    laneState: "Started",
-    selected: false,
-    menuOpen: false,
-    confirmOpen: false,
-    confirmText: "",
-    notificationVisible: false,
-    rightClickMissesRemaining: 0,
-    yesClicks: 0,
-    noClicks: 0,
-    scrollTop: 0,
-    targetScrollTop: 0,
+  const state: MockUnifiedAdminState = {
+    laneState: "STARTED",
+    matchingRowCount: 1,
+    stopClicks: 0,
+    startClicks: 0,
+    lastSearch: "",
     ...initial,
   };
 
-  const makeLocator = (selector: string, textFilter?: RegExp): VaadinAdminLocatorLike => {
-    const loc: VaadinAdminLocatorLike = {
+  const makeLocator = (selector: string): AdminConsoleLocatorLike => {
+    const loc: AdminConsoleLocatorLike = {
       locator(childSelector: string) {
         return makeLocator(`${selector} >> ${childSelector}`);
       },
-      filter(opts) {
-        return makeLocator(selector, opts.hasText ?? textFilter);
+      filter() {
+        return loc;
       },
       first() {
         return loc;
       },
       nth(index: number) {
-        return makeLocator(`${selector}[nth=${index}]`, textFilter);
+        return makeLocator(`${selector}[nth=${index}]`);
       },
       async count() {
-        if (selector === ".v-accordion-item-open") return 1;
-        if (selector === ".v-accordion-item-open .v-table-cell-wrapper") {
-          return state.scrollTop >= state.targetScrollTop ? 1 : 0;
-        }
+        if (selector.includes("admin-modules-table")) return state.matchingRowCount;
         return 1;
       },
       async isVisible() {
-        if (selector === ".v-Notification") return state.notificationVisible;
-        if (selector === ".v-label") return state.selected;
-        if (selector === ".v-contextmenu .gwt-MenuItem") return state.menuOpen;
-        if (selector === ".v-window") return state.confirmOpen;
-        if (selector.includes(".v-window") && textFilter?.source.includes("No")) return state.confirmOpen;
-        if (selector.includes(".v-window") && textFilter?.source.includes("Yes")) return state.confirmOpen;
+        if (selector.includes("admin-module-stop-")) return /STARTED/i.test(state.laneState);
+        if (selector.includes("admin-module-start-")) return !/STARTED/i.test(state.laneState);
         return true;
       },
       async innerText() {
-        if (selector.includes("[nth=1]")) return state.laneState;
-        if (selector === ".v-window") return state.confirmText;
+        if (selector.includes("[nth=3]")) return state.laneState;
         return "";
       },
-      async boundingBox() {
-        if (selector === ".v-accordion-item-open .v-table-body") {
-          return {x: 0, y: 100, width: 300, height: 400};
+      async fill(value: string) {
+        if (selector.includes("admin-modules-search")) {
+          state.lastSearch = value;
         }
-        if (selector === ".v-accordion-item-open .v-table-cell-wrapper") {
-          if (state.scrollTop < state.targetScrollTop) return null;
-          return {x: 10, y: 200, width: 180, height: 24};
-        }
-        return {x: 0, y: 0, width: 100, height: 30};
       },
       async click() {
-        if (selector === ".v-Notification") {
-          state.notificationVisible = false;
+        if (selector.includes("admin-module-stop-")) {
+          state.stopClicks += 1;
+          state.laneState = "STOPPED";
           return;
         }
-        if (selector === ".v-contextmenu .gwt-MenuItem") {
-          state.menuOpen = false;
-          state.confirmOpen = true;
-          if (!state.confirmText) {
-            const verb = textFilter?.test("Stop") ? "stop" : "start";
-            state.confirmText = `Are you sure you want to ${verb} Lane50?`;
-          }
-          return;
-        }
-        if (selector.includes(".v-window") && textFilter?.test("Yes")) {
-          state.yesClicks += 1;
-          state.confirmOpen = false;
-          state.laneState = /\bstop\b/i.test(state.confirmText) ? "Stopped" : "Started";
-          state.confirmText = "";
-          return;
-        }
-        if (selector.includes(".v-window") && textFilter?.test("No")) {
-          state.noClicks += 1;
-          state.confirmOpen = false;
-          return;
+        if (selector.includes("admin-module-start-")) {
+          state.startClicks += 1;
+          state.laneState = "STARTED";
         }
       },
       async waitFor(opts) {
@@ -354,101 +313,63 @@ function createMockVaadinAdminPage(initial: Partial<MockVaadinState> = {}): {
         if (want === "visible" && !visible) throw new Error(`locator ${selector} not visible`);
         if (want === "hidden" && visible) throw new Error(`locator ${selector} still visible`);
       },
-      async evaluate<R, Arg = void>(fn: (el: HTMLElement, arg: Arg) => R, arg?: Arg): Promise<R> {
-        const fakeEl = {
-          get scrollTop() {
-            return state.scrollTop;
-          },
-          set scrollTop(v: number) {
-            state.scrollTop = Math.min(Math.max(0, v), Math.max(420, state.targetScrollTop));
-          },
-        } as unknown as HTMLElement;
-        return fn(fakeEl, arg as Arg);
-      },
     };
     return loc;
   };
 
-  const page: VaadinAdminPageLike = {
+  const page: AdminConsolePageLike = {
     locator: (selector) => makeLocator(selector),
-    mouse: {
-      async click(_x, _y, opts) {
-        if (opts?.button === "right") {
-          if (state.rightClickMissesRemaining > 0) {
-            state.rightClickMissesRemaining -= 1;
-            state.menuOpen = false;
-            return;
-          }
-          state.menuOpen = true;
-        } else {
-          state.selected = true;
-        }
-      },
-    },
-    keyboard: {
-      async press() {
-        state.confirmOpen = false;
-      },
-    },
   };
 
   return {page, state};
 }
 
-test("setSensorHubAdminLaneState stops & starts reserved Lane50 cleanly, handles idempotency, retries context menu, and aborts unsafe confirm dialogs", async () => {
-  // 1. Happy path: scroll + dismiss notification + retry right-click + Stop -> Start
-  const happy = createMockVaadinAdminPage({
-    laneState: "Started",
-    notificationVisible: true,
-    rightClickMissesRemaining: 1,
-    targetScrollTop: 420,
-  });
+test("setSensorHubAdminLaneState stops & starts reserved Lane50 cleanly in unified /admin/, handles idempotency, and aborts ambiguous row counts", async () => {
+  // 1. Happy path: search Lane50 -> Stop -> Start
+  const happy = createMockUnifiedAdminPage({laneState: "STARTED"});
   const stopRes = await setSensorHubAdminLaneState(happy.page, {
     laneLabel: "Lane50",
     action: "stop",
     wait: noOpWait,
   });
-  assert.equal(stopRes.previousState, "Started");
-  assert.equal(stopRes.finalState, "Stopped");
+  assert.equal(happy.state.lastSearch, "Lane50");
+  assert.equal(stopRes.previousState, "STARTED");
+  assert.equal(stopRes.finalState, "STOPPED");
   assert.equal(stopRes.transitioned, true);
-  assert.equal(happy.state.yesClicks, 1);
+  assert.equal(happy.state.stopClicks, 1);
 
-  // 2. Idempotent stop when already Stopped
+  // 2. Idempotent stop when already STOPPED
   const alreadyStopped = await setSensorHubAdminLaneState(happy.page, {
     laneLabel: "Lane50",
     action: "stop",
     wait: noOpWait,
   });
   assert.equal(alreadyStopped.transitioned, false);
-  assert.equal(happy.state.yesClicks, 1);
+  assert.equal(happy.state.stopClicks, 1);
 
-  // 3. Restart back to Started
+  // 3. Restart back to STARTED
   const startRes = await setSensorHubAdminLaneState(happy.page, {
     laneLabel: "Lane50",
     action: "start",
     wait: noOpWait,
   });
-  assert.equal(startRes.previousState, "Stopped");
-  assert.equal(startRes.finalState, "Started");
+  assert.equal(startRes.previousState, "STOPPED");
+  assert.equal(startRes.finalState, "STARTED");
   assert.equal(startRes.transitioned, true);
-  assert.equal(happy.state.yesClicks, 2);
+  assert.equal(happy.state.startClicks, 1);
 
-  // 4. Safety guard: abort & click No (never Yes!) when ConfirmDialog names multiple modules or another lane
-  const multiSelect = createMockVaadinAdminPage({
-    laneState: "Started",
-    confirmText: "Are you sure you want to stop 50 modules?",
-  });
+  // 4. Safety guard: abort when multiple rows match (never stop ambiguous modules)
+  const ambiguous = createMockUnifiedAdminPage({laneState: "STARTED", matchingRowCount: 2});
   await assert.rejects(
-    () => setSensorHubAdminLaneState(multiSelect.page, {
+    () => setSensorHubAdminLaneState(ambiguous.page, {
       laneLabel: "Lane50",
       action: "stop",
       wait: noOpWait,
     }),
-    /Aborted SensorHub Admin stop.*50 modules/,
+    /Aborted Unified Admin stop.*expected exactly 1 module row.*found 2/,
   );
-  assert.equal(multiSelect.state.yesClicks, 0);
-  assert.equal(multiSelect.state.noClicks, 1);
-  assert.equal(multiSelect.state.laneState, "Started");
+  assert.equal(ambiguous.state.stopClicks, 0);
+  assert.equal(ambiguous.state.laneState, "STARTED");
 });
 
 // ============================================================================
@@ -702,7 +623,7 @@ test("runOfflineLaneAdjudicationAndPoolIsolation executes all 4 v4.3.0 checks cl
     let adminClosed = false;
     let alarmSeq = 0;
 
-    const mockAdmin = createMockVaadinAdminPage();
+    const mockAdmin = createMockUnifiedAdminPage();
     await runOfflineLaneAdjudicationAndPoolIsolation({
       laneLabel: "Lane50",
       runId: "20261206-run-00001",
@@ -773,7 +694,7 @@ test("runOfflineLaneAdjudicationAndPoolIsolation ALWAYS restarts Lane50 (with re
   let adminClosed = false;
   let onlineWaitCalled = false;
 
-  const mockAdmin = createMockVaadinAdminPage();
+  const mockAdmin = createMockUnifiedAdminPage();
   await assert.rejects(
     () => runOfflineLaneAdjudicationAndPoolIsolation({
       laneLabel: "Lane50",
@@ -807,7 +728,7 @@ test("runOfflineLaneAdjudicationAndPoolIsolation ALWAYS restarts Lane50 (with re
         laneStateCalls.push({action: opts.action, reloaded: Boolean(opts.navigateToAdmin)});
         // Fail first start attempt without reload to verify reload retry in finally
         if (opts.action === "start" && !opts.navigateToAdmin) {
-          throw new Error("stale vaadin session");
+          throw new Error("stale admin page session");
         }
         return {
           laneLabel: opts.laneLabel,

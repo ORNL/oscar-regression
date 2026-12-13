@@ -20,11 +20,6 @@ import {
   selectMultiCameraLaneCandidate,
   type ConcurrencyWorkerMetrics,
 } from "../src/hardening-oracles.js";
-import {
-  clickVaadinSaveAndConfirm,
-  type VaadinLocatorLike,
-  type VaadinPageLike,
-} from "../src/scenarios/eml-and-ocr.js";
 
 const BASE_ENV: Record<string, string> = {
   OSCAR_BASE_URL: "https://192.0.2.10",
@@ -425,155 +420,16 @@ test("Fix 3: selectCandidateOccupancyDatastreamIds restricts oldest-alarm search
 });
 
 // ============================================================================
-// Fix 4a: Vaadin 8 `Save` confirm-dialog click resilience
+// Fix 4a (Wave 4): Unified Next.js `/admin/` & `/extensions/` wiring (zero Vaadin)
 // ============================================================================
 
-function createMockVaadinPage(behavior: {
-  saveVisible: boolean;
-  notificationsBeforeDisappear?: number;
-  confirmAppearsOnSaveClick?: number; // 1-based Save click index that opens Yes dialog (0 = never)
-  confirmAlreadyVisibleOnAttempt?: number; // 1-based attempt where Yes is already visible before clicking Save
-  throwOnSaveClickAttempt?: number;
-}) {
-  let notifRemaining = behavior.notificationsBeforeDisappear ?? 0;
-  let saveClicks = 0;
-  let yesClicks = 0;
-  let notifClicks = 0;
-  let yesWaitCalls = 0;
-  let modalOpen = false;
-
-  const makeLocator = (kind: "notif" | "save" | "yes" | "other"): VaadinLocatorLike => ({
-    filter({hasText}: {hasText: RegExp}): VaadinLocatorLike {
-      if (kind === "other" && hasText.test("Save")) return makeLocator("save");
-      if (kind === "other" && hasText.test("Yes")) return makeLocator("yes");
-      return makeLocator(kind);
-    },
-    first(): VaadinLocatorLike {
-      return makeLocator(kind);
-    },
-    async isVisible(): Promise<boolean> {
-      if (kind === "notif") return notifRemaining > 0;
-      if (kind === "save") return behavior.saveVisible;
-      if (kind === "yes") {
-        if (
-          behavior.confirmAlreadyVisibleOnAttempt !== undefined &&
-          saveClicks + 1 >= behavior.confirmAlreadyVisibleOnAttempt
-        ) {
-          modalOpen = true;
-        }
-        return modalOpen;
-      }
-      return false;
-    },
-    async click(): Promise<void> {
-      if (kind === "notif") {
-        notifClicks++;
-        if (notifRemaining > 0) notifRemaining--;
-        return;
-      }
-      if (kind === "save") {
-        saveClicks++;
-        if (behavior.throwOnSaveClickAttempt === saveClicks) {
-          throw new Error("overlay intercepted pointer events");
-        }
-        if (
-          behavior.confirmAppearsOnSaveClick !== undefined &&
-          behavior.confirmAppearsOnSaveClick > 0 &&
-          saveClicks >= behavior.confirmAppearsOnSaveClick
-        ) {
-          modalOpen = true;
-        }
-        return;
-      }
-      if (kind === "yes") {
-        yesClicks++;
-        modalOpen = false;
-      }
-    },
-    async waitFor(): Promise<void> {
-      if (kind === "yes") {
-        yesWaitCalls++;
-        if (!modalOpen) {
-          throw new Error("Timeout waiting for .v-window .v-button: Yes");
-        }
-      }
-    },
-  });
-
-  const page: VaadinPageLike = {
-    locator(selector: string): VaadinLocatorLike {
-      if (selector === ".v-Notification") return makeLocator("notif");
-      return makeLocator("other");
-    },
-  };
-
-  return {
-    page,
-    stats: () => ({saveClicks, yesClicks, notifClicks, yesWaitCalls}),
-  };
-}
-
-test("Fix 4a: clickVaadinSaveAndConfirm dismisses notifications, retries Save up to 3 attempts, and clicks Yes cleanly", async () => {
-  const noOpWait = async (): Promise<void> => undefined;
-
-  // 1. Happy path on first click
-  const happy = createMockVaadinPage({saveVisible: true, confirmAppearsOnSaveClick: 1});
-  const happyRes = await clickVaadinSaveAndConfirm(happy.page, {wait: noOpWait, confirmTimeoutMs: 50});
-  assert.deepEqual(happyRes, {clicked: true, attempts: 1});
-  assert.equal(happy.stats().saveClicks, 1);
-  assert.equal(happy.stats().yesClicks, 1);
-
-  // 2. Notification overlay present + first Save click swallowed -> succeeds on attempt 2
-  const retry2 = createMockVaadinPage({
-    saveVisible: true,
-    notificationsBeforeDisappear: 2,
-    confirmAppearsOnSaveClick: 2,
-  });
-  const retry2Res = await clickVaadinSaveAndConfirm(retry2.page, {wait: noOpWait, confirmTimeoutMs: 50});
-  assert.deepEqual(retry2Res, {clicked: true, attempts: 2});
-  assert.equal(retry2.stats().notifClicks, 2);
-  assert.equal(retry2.stats().saveClicks, 2);
-  assert.equal(retry2.stats().yesClicks, 1);
-
-  // 3. First Save click throws pointer interception error, third attempt succeeds
-  const retry3 = createMockVaadinPage({
-    saveVisible: true,
-    throwOnSaveClickAttempt: 1,
-    confirmAppearsOnSaveClick: 3,
-  });
-  const retry3Res = await clickVaadinSaveAndConfirm(retry3.page, {wait: noOpWait, confirmTimeoutMs: 50});
-  assert.deepEqual(retry3Res, {clicked: true, attempts: 3});
-  assert.equal(retry3.stats().saveClicks, 3);
-  assert.equal(retry3.stats().yesClicks, 1);
-
-  // 4. Delayed confirmation dialog already open before attempt 2 -> does not re-click Save behind modal
-  const delayedOpen = createMockVaadinPage({
-    saveVisible: true,
-    confirmAppearsOnSaveClick: 0,
-    confirmAlreadyVisibleOnAttempt: 2,
-  });
-  const delayedRes = await clickVaadinSaveAndConfirm(delayedOpen.page, {wait: noOpWait, confirmTimeoutMs: 50});
-  assert.deepEqual(delayedRes, {clicked: true, attempts: 2});
-  assert.equal(delayedOpen.stats().saveClicks, 1);
-  assert.equal(delayedOpen.stats().yesClicks, 1);
-
-  // 5. Hidden Save button returns cleanly without clicking
-  const hidden = createMockVaadinPage({saveVisible: false});
-  const hiddenRes = await clickVaadinSaveAndConfirm(hidden.page, {wait: noOpWait, confirmTimeoutMs: 50});
-  assert.deepEqual(hiddenRes, {clicked: false, attempts: 0});
-
-  // 6. Exhausting all 3 attempts throws an actionable error
-  const stuck = createMockVaadinPage({saveVisible: true, confirmAppearsOnSaveClick: 0});
-  await assert.rejects(
-    () => clickVaadinSaveAndConfirm(stuck.page, {wait: noOpWait, confirmTimeoutMs: 50, maxAttempts: 3}),
-    /after 3 Save click attempt\(s\)/,
-  );
-  assert.equal(stuck.stats().saveClicks, 3);
-
-  // 7. Verify BOTH eml-auto-adjudication and vehicle-ocr call clickVaadinSaveAndConfirm
+test("Fix 4a: eml-auto-adjudication and vehicle-ocr use unified Next.js /extensions/ and /admin/ with zero Vaadin selectors", () => {
   const emlOcrSource = readFileSync(resolve("src/scenarios/eml-and-ocr.ts"), "utf8");
-  const matches = emlOcrSource.match(/await clickVaadinSaveAndConfirm\(/g) ?? [];
-  assert.equal(matches.length, 2, "clickVaadinSaveAndConfirm must be wired into both eml-auto-adjudication and vehicle-ocr");
+  assert.ok(emlOcrSource.includes("/extensions/?tab=eml"), "eml-auto-adjudication must use /extensions/?tab=eml");
+  assert.ok(emlOcrSource.includes("/admin/?tab=lanes"), "vehicle-ocr must use /admin/?tab=lanes");
+  assert.ok(emlOcrSource.includes("schema-field-ocrConfig.enabled"), "vehicle-ocr must toggle schema-field-ocrConfig.enabled");
+  assert.ok(emlOcrSource.includes("admin-lane-save-btn"), "vehicle-ocr must save via admin-lane-save-btn");
+  assert.equal(/\.v-accordion|\.v-contextmenu|\.v-Notification|\.v-window|\/sensorhub\/admin/.test(emlOcrSource), false);
 });
 
 // ============================================================================

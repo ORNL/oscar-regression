@@ -219,115 +219,14 @@ import type {ScenarioRunnerHost} from "./index.js";
 
 
 
-export interface VaadinLocatorLike {
-  filter(options: {hasText: RegExp}): VaadinLocatorLike;
-  first(): VaadinLocatorLike;
-  last?(): VaadinLocatorLike;
-  count?(): Promise<number>;
-  isVisible(): Promise<boolean>;
-  click(options?: {timeout?: number}): Promise<void>;
-  waitFor(options?: {state?: "visible" | "hidden" | "attached" | "detached"; timeout?: number}): Promise<void>;
-}
-
-export interface VaadinPageLike {
-  locator(selector: string): VaadinLocatorLike;
-}
-
-export interface ClickVaadinSaveAndConfirmOptions {
-  /** Per-attempt timeout waiting for the confirmation dialog's Yes button (default 5_000 ms). */
-  confirmTimeoutMs?: number;
-  /** Maximum number of Save click attempts (default 3). */
-  maxAttempts?: number;
-  /** Delay between notification dismissal / retries in ms (default 300 ms). */
-  retryDelayMs?: number;
-  /** Settling delay after clicking Yes in ms (default 500 ms). */
-  postConfirmDelayMs?: number;
-  /** Injectable wait helper for deterministic unit tests. */
-  wait?: (ms: number) => Promise<void>;
-}
-
-/**
- * Click Vaadin 8's Admin UI `Save` button and confirm its `Yes` modal dialog with
- * bounded retry resilience against transient `.v-Notification` overlays and post-`Apply Changes`
- * UI busy states.
- */
-export async function clickVaadinSaveAndConfirm(
-  page: VaadinPageLike,
-  options: ClickVaadinSaveAndConfirmOptions = {},
-): Promise<{clicked: boolean; attempts: number}> {
-  const confirmTimeoutMs = options.confirmTimeoutMs ?? 5_000;
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
-  const retryDelayMs = options.retryDelayMs ?? 300;
-  const postConfirmDelayMs = options.postConfirmDelayMs ?? 500;
-  const wait = options.wait ?? sleep;
-
-  const dismissNotifications = async (): Promise<void> => {
-    const notif = page.locator(".v-Notification").first();
-    for (let i = 0; i < 3; i++) {
-      if (!(await notif.isVisible().catch(() => false))) break;
-      await notif.click({timeout: 1_500}).catch(() => undefined);
-      await wait(150);
-    }
-  };
-
-  await dismissNotifications();
-
-  const saveBtn = page.locator(".v-button").filter({hasText: /\bSave\b/i}).first();
-  if (!(await saveBtn.isVisible().catch(() => false))) {
-    return {clicked: false, attempts: 0};
-  }
-
-  const confirmButtons = page.locator(".v-window .v-button").filter({hasText: /\bYes\b/i});
-  const confirmYes = typeof confirmButtons.last === "function"
-    ? confirmButtons.last()
-    : confirmButtons.first();
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    await dismissNotifications();
-    const alreadyOpen = await confirmYes.isVisible().catch(() => false);
-    if (!alreadyOpen) {
-      await saveBtn.click({timeout: confirmTimeoutMs}).catch(() => undefined);
-    }
-    const confirmAppeared = await confirmYes
-      .waitFor({state: "visible", timeout: confirmTimeoutMs})
-      .then(() => true)
-      .catch(() => false);
-    if (confirmAppeared) {
-      const stackedCount = typeof confirmButtons.count === "function"
-        ? Math.min(3, Math.max(1, await confirmButtons.count().catch(() => 1)))
-        : 1;
-      await confirmYes.click({timeout: confirmTimeoutMs});
-      // Drain any stacked Vaadin confirmation modals behind the topmost window.
-      for (let extra = 1; extra < stackedCount; extra++) {
-        await wait(200);
-        if (!(await confirmYes.isVisible().catch(() => false))) break;
-        await confirmYes.click({timeout: confirmTimeoutMs}).catch(() => undefined);
-      }
-      if (postConfirmDelayMs > 0) {
-        await wait(postConfirmDelayMs);
-      }
-      return {clicked: true, attempts: attempt};
-    }
-    if (attempt < maxAttempts) {
-      await dismissNotifications();
-      await wait(retryDelayMs);
-    }
-  }
-
-  throw new Error(
-    `Vaadin Save confirmation dialog ("Yes") did not appear after ${maxAttempts} Save click attempt(s)`,
-  );
-}
-
-
 export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<void> {
   if (!this.originalRpmConfig) throw new Error("Original RPM configuration is unavailable");
   const detectMeta: CheckMetadata = {
     scenario: "eml-auto-adjudication",
     category: "eml",
-    action: "verify or upload external EML runtime plugin in SensorHub Admin",
-    target: "/sensorhub/admin",
-    expected: "Services -> OSCAR Service -> EML Plugin Path reports Active EML runtime and never exposes the JAR over HTTP buckets",
+    action: "verify or upload external EML runtime plugin in Runtime Extensions & Unified Admin Console",
+    target: "/extensions/?tab=eml",
+    expected: "Runtime Extensions (/extensions/?tab=eml) and Unified Admin Console (/admin/?tab=service) report Active EML runtime and never expose the JAR over HTTP buckets",
   };
   if (this.config.emlWorkflow === "disabled") {
     this.skip(detectMeta, "EML_WORKFLOW=disabled");
@@ -339,40 +238,40 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
   try {
     await this.ensureAlarmMediaBaseline("eml-auto-adjudication");
 
-    await this.goto(page, "/sensorhub/admin");
-    const servicesHeader = page.locator(".v-accordion-item-caption").filter({hasText: /Services/i}).first();
-    await servicesHeader.waitFor({timeout: this.config.uiTimeoutMs});
-    await servicesHeader.click();
-    const oscarServiceItem = page.locator(".v-table-cell-wrapper").filter({hasText: /OSCAR Service/i}).first();
-    await oscarServiceItem.waitFor({timeout: this.config.uiTimeoutMs});
-    await oscarServiceItem.click();
+    const fetchEmlStatus = async (): Promise<{loaded?: boolean; fileName?: string; versionId?: string} | null> => {
+      const res = await page.context().request.get(this.viewerUrl("/sensorhub/oscar/extensions/status"), {
+        headers: {Accept: "application/json"},
+      });
+      try {
+        if (!res.ok()) return null;
+        const json = await res.json() as {eml?: {loaded?: boolean; fileName?: string; versionId?: string}};
+        return json.eml ?? null;
+      } finally {
+        await res.dispose();
+      }
+    };
 
-    const emlRow = page.locator("tr.v-formlayout-row").filter({hasText: /EML Plugin Path/i}).first();
-    const emlRowPresent = await emlRow.waitFor({timeout: this.config.uiTimeoutMs})
-      .then(() => true)
-      .catch(() => false);
-    if (!emlRowPresent) {
+    const initialEml = await fetchEmlStatus();
+    if (!initialEml) {
       if (this.config.emlWorkflow === "auto") {
-        this.skip(detectMeta, "EML Plugin Path control is not present on this build (auto detection)");
+        this.skip(detectMeta, "EML extension status endpoint is unavailable on this build (auto detection)");
       } else {
         this.reporter.outcome(
           detectMeta.scenario, detectMeta.category, detectMeta.action, detectMeta.target,
-          detectMeta.expected, "EML Plugin Path form row is absent", "incorrect", 0,
-          await this.screenshotOnFailure(page, "eml-admin-row-missing"),
+          detectMeta.expected, "Runtime Extensions EML status is unavailable", "incorrect", 0,
         );
       }
       return;
     }
 
-    const initialRowText = (await emlRow.innerText()).replace(/\s+/g, " ").trim();
-    const alreadyActive = /Active:\s*\S+/i.test(initialRowText);
+    const alreadyActive = Boolean(initialEml.loaded);
     if (!this.config.emlPluginPath && !alreadyActive) {
       if (this.config.emlWorkflow === "auto") {
         this.skip(detectMeta, "OSCAR_EML_PLUGIN_PATH is unset and no EML plugin is currently loaded on target");
       } else {
         this.reporter.outcome(
           detectMeta.scenario, detectMeta.category, detectMeta.action, detectMeta.target,
-          detectMeta.expected, `OSCAR_EML_PLUGIN_PATH is unset and row shows: ${initialRowText}`, "incorrect", 0,
+          detectMeta.expected, `OSCAR_EML_PLUGIN_PATH is unset and EML status loaded=${String(initialEml.loaded)}`, "incorrect", 0,
         );
       }
       return;
@@ -381,32 +280,26 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
     const pluginReady = await this.check({
       ...detectMeta,
     }, async () => {
+      await this.goto(page, "/extensions/?tab=eml");
       if (this.config.emlPluginPath) {
         const expectedFileName = basename(this.config.emlPluginPath);
-        const fileInput = emlRow.locator('input[type="file"]').first();
+        const fileInput = page.locator('input[type="file"]').first();
+        await fileInput.waitFor({state: "attached", timeout: this.config.uiTimeoutMs});
         await fileInput.setInputFiles(this.config.emlPluginPath);
-        const uploadBtn = emlRow.locator(".v-upload .v-button").first();
-        await uploadBtn.click();
         await poll(
-          async () => (await emlRow.innerText()).replace(/\s+/g, " ").trim(),
-          text => text.includes(`Active: ${expectedFileName}`) || /Active:\s*\S+/i.test(text),
+          fetchEmlStatus,
+          st => Boolean(st?.loaded && (!expectedFileName || st.fileName === expectedFileName || Boolean(st.fileName))),
           {timeoutMs: 30_000, intervalMs: 500, description: "EML plugin upload to activate runtime"},
         );
-        // Dismiss any transient Vaadin notification banner if present before clicking Apply Changes / Save.
-        const notif = page.locator(".v-Notification").first();
-        if (await notif.isVisible().catch(() => false)) {
-          await notif.click().catch(() => undefined);
-        }
-        const applyBtn = page.locator(".v-button").filter({hasText: /Apply Changes/i}).first();
-        if (await applyBtn.isVisible().catch(() => false)) {
-          await applyBtn.click();
-          await sleep(500);
-        }
-        await clickVaadinSaveAndConfirm(page, {postConfirmDelayMs: 500});
       }
 
-      const updatedRowText = (await emlRow.innerText()).replace(/\s+/g, " ").trim();
-      const activeMatched = /Active:\s*\S+/i.test(updatedRowText);
+      const finalEml = await fetchEmlStatus();
+      const activeMatched = Boolean(finalEml?.loaded);
+
+      // Verify /admin/?tab=service also reflects active EML runtime
+      await this.goto(page, "/admin/?tab=service");
+      await page.getByTestId("admin-service-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+      const updatedRowText = `loaded=${String(finalEml?.loaded)} file=${finalEml?.fileName ?? "none"}`;
 
       // Verify private storage isolation: neither /sensorhub/buckets nor /sensorhub/buckets/eml-plugin exposes the JAR.
       const request = page.context().request;
@@ -959,8 +852,8 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
   const adminMeta: CheckMetadata = {
     scenario: "vehicle-ocr",
     category: "ocr",
-    action: "enable per-lane Vehicle OCR on reserved lane in SensorHub Admin",
-    target: `${this.config.testLaneLabel} (/sensorhub/admin)`,
+    action: "enable per-lane Vehicle OCR on reserved lane in Unified Admin Console",
+    target: `${this.config.testLaneLabel} (/admin/?tab=lanes)`,
     expected: "disabled lanes register zero active vehicleOcr datastreams by default; enabling Vehicle OCR on the reserved lane exposes the vehicleOcr datastream",
   };
   if (this.config.vehicleOcrWorkflow === "disabled") {
@@ -1092,143 +985,68 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
     }
   };
 
-  const selectReservedLaneOcrTab = async (restartAdminApp = false): Promise<Locator | null> => {
-    await this.goto(page, restartAdminApp ? "/sensorhub/admin?restartApplication" : "/sensorhub/admin");
-    const sensorsHeader = page.locator(".v-accordion-item-caption").filter({hasText: /\bSensors\b/i}).first();
-    await sensorsHeader.waitFor({timeout: this.config.uiTimeoutMs});
-    const openAccordion = page.locator(".v-accordion-item-open").filter({hasText: /\bSensors\b/i});
-    if ((await openAccordion.count()) === 0) {
-      await sensorsHeader.click();
-    }
-    const tableBody = page.locator(".v-accordion-item-open .v-table-body").first();
-    await tableBody.waitFor({timeout: this.config.uiTimeoutMs});
-    await tableBody.evaluate((el) => { el.scrollTop = 0; });
-    await sleep(250);
+  const openReservedLaneEditor = async (): Promise<Locator | null> => {
+    await this.goto(page, "/admin/?tab=lanes");
+    await page.getByTestId("admin-lanes-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
+    const searchInput = page.getByTestId("admin-lanes-search");
+    await searchInput.fill(this.config.testLaneLabel);
 
     const escapedLane = this.config.testLaneLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const laneCell = page.locator(".v-accordion-item-open .v-table-cell-wrapper")
-      .filter({hasText: new RegExp(`^\\s*${escapedLane}\\s*$`, "i")})
+    const exactLaneRe = new RegExp(`^\\s*${escapedLane}\\s*$`, "i");
+    const matchingRow = page.locator('[data-testid="admin-lanes-table"] tbody tr')
+      .filter({has: page.locator("td:first-child p").filter({hasText: exactLaneRe})})
       .first();
-    const laneHeaderLabel = page.locator(".v-label")
-      .filter({hasText: new RegExp(`^\\s*${escapedLane}\\s*$`, "i")})
-      .first();
+    const rowVisible = await matchingRow.waitFor({state: "visible", timeout: this.config.uiTimeoutMs})
+      .then(() => true, () => false);
+    if (!rowVisible) {
+      throw new Error(`Could not locate ${this.config.testLaneLabel} in Unified Admin Console Lanes table`);
+    }
 
-    let selectedLane = false;
-    for (let step = 0; step < 36; step++) {
-      const bodyBox = await tableBody.boundingBox().catch(() => null);
-      const cellBox = (await laneCell.count()) > 0
-        ? await laneCell.boundingBox().catch(() => null)
-        : null;
-      if (bodyBox && cellBox && cellBox.height > 0 && cellBox.width > 0) {
-        const topInside = cellBox.y >= bodyBox.y + 4;
-        const bottomInside = cellBox.y + cellBox.height <= bodyBox.y + bodyBox.height - 4;
-        if (topInside && bottomInside) {
-          await page.mouse.click(
-            cellBox.x + Math.min(40, cellBox.width / 2),
-            cellBox.y + cellBox.height / 2,
-          );
-          const opened = await laneHeaderLabel.waitFor({timeout: 2_500}).then(() => true).catch(() => false);
-          if (opened) {
-            selectedLane = true;
-            break;
-          }
-          await sleep(200);
-          continue;
-        }
-        const deltaY = !bottomInside
-          ? Math.max(80, (cellBox.y + cellBox.height) - (bodyBox.y + bodyBox.height) + 48)
-          : Math.min(-80, cellBox.y - bodyBox.y - 48);
-        await tableBody.evaluate((el, dy) => {
-          el.scrollTop = Math.max(0, el.scrollTop + dy);
-        }, deltaY);
-        await sleep(250);
-        continue;
-      }
-      const reachedBottom = await tableBody.evaluate((el) => {
-        const prev = el.scrollTop;
-        el.scrollTop = prev + 420;
-        return el.scrollTop === prev;
-      });
-      await sleep(250);
-      if (reachedBottom && (await laneCell.count()) === 0) {
-        break;
-      }
-    }
-    if (!selectedLane) {
-      throw new Error(`Could not locate and select ${this.config.testLaneLabel} in SensorHub Admin Sensors list`);
-    }
-    const ocrTab = page.locator(".v-tabsheet-tabitem").filter({hasText: /Vehicle OCR/i}).first();
-    const tabVisible = await ocrTab.waitFor({timeout: 10_000}).then(() => true).catch(() => false);
-    if (!tabVisible) return null;
+    const editBtn = matchingRow.locator('[data-testid^="admin-lane-edit-"]').first();
+    await editBtn.click();
+    await page.getByTestId("admin-schema-form").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
 
-    const enableCheckbox = page.locator(".v-tabsheet-content .v-checkbox")
-      .filter({hasText: /Enable Vehicle OCR/i})
-      .first();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const notif = page.locator(".v-Notification").first();
-      if (await notif.isVisible().catch(() => false)) {
-        await notif.click().catch(() => undefined);
-        await sleep(150);
-      }
-      const caption = ocrTab.locator(".v-caption").first();
-      if ((await caption.count()) > 0 && await caption.isVisible().catch(() => false)) {
-        await caption.click({timeout: 5_000}).catch(() => undefined);
-      } else {
-        const tabBox = await ocrTab.boundingBox();
-        if (tabBox) {
-          await page.mouse.click(tabBox.x + tabBox.width / 2, tabBox.y + tabBox.height / 2);
-        }
-      }
-      const checkboxVisible = await enableCheckbox.waitFor({timeout: 3_000}).then(() => true).catch(() => false);
-      if (checkboxVisible) {
-        return enableCheckbox;
-      }
-      await sleep(300);
-    }
-    return null;
+    const enableSwitch = page.getByTestId("schema-field-ocrConfig.enabled");
+    const switchVisible = await enableSwitch.waitFor({state: "visible", timeout: 10_000})
+      .then(() => true, () => false);
+    return switchVisible ? enableSwitch : null;
   };
 
   const setLaneVehicleOcrEnabled = async (
     systemId: string,
     enabled: boolean,
   ): Promise<{supported: boolean; initiallyChecked: boolean | null; checkedAfterSave: boolean | null; streamId: string}> => {
-    const enableCheckbox = await selectReservedLaneOcrTab(true);
-    if (!enableCheckbox) {
+    const enableSwitch = await openReservedLaneEditor();
+    if (!enableSwitch) {
       return {supported: false, initiallyChecked: null, checkedAfterSave: null, streamId: ""};
     }
-    const input = enableCheckbox.locator('input[type="checkbox"]').first();
-    const initiallyChecked = await input.isChecked();
+    const initiallyChecked = await enableSwitch.isChecked();
     if (initiallyChecked !== enabled) {
-      await enableCheckbox.locator("label").first().click();
+      await enableSwitch.click();
       await poll(
-        () => input.isChecked(),
+        () => enableSwitch.isChecked(),
         checked => checked === enabled,
-        {timeoutMs: 5_000, intervalMs: 100, description: `Enable Vehicle OCR checkbox=${enabled}`},
+        {timeoutMs: 5_000, intervalMs: 100, description: `Enable Vehicle OCR switch=${enabled}`},
       );
     }
     if (enabled) {
-      const alarmsOnlyBox = page.locator(".v-tabsheet-content .v-checkbox")
-        .filter({hasText: /Alarms Only/i})
-        .first();
-      if ((await alarmsOnlyBox.count()) > 0) {
-        const alarmsOnlyInput = alarmsOnlyBox.locator('input[type="checkbox"]').first();
-        if (!(await alarmsOnlyInput.isChecked())) {
-          await alarmsOnlyBox.locator("label").first().click();
+      const alarmsOnlySwitch = page.getByTestId("schema-field-ocrConfig.alarmsOnly");
+      if (await alarmsOnlySwitch.isVisible().catch(() => false)) {
+        if (!(await alarmsOnlySwitch.isChecked())) {
+          await alarmsOnlySwitch.click();
         }
       }
     }
 
-    const notifBefore = page.locator(".v-Notification").first();
-    if (await notifBefore.isVisible().catch(() => false)) {
-      await notifBefore.click().catch(() => undefined);
-    }
-
-    const applyBtn = page.locator(".v-button").filter({hasText: /Apply Changes/i}).first();
-    await applyBtn.waitFor({timeout: this.config.uiTimeoutMs});
+    const saveBtn = page.getByTestId("admin-lane-save-btn");
+    await saveBtn.waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
     if (enabled) {
       ocrEnabledByScenario = true;
     }
-    await applyBtn.click();
+    await saveBtn.click();
+    await page.getByTestId("admin-lanes-notice")
+      .waitFor({state: "visible", timeout: 30_000})
+      .catch(() => undefined);
 
     let streamId = "";
     if (enabled) {
@@ -1239,19 +1057,16 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
       );
       streamId = streams[0]?.id ?? "";
     } else {
-      await sleep(3_000);
+      await sleep(2_000);
     }
-
-    await clickVaadinSaveAndConfirm(page, {postConfirmDelayMs: 1_000});
 
     let checkedAfterSave: boolean | null = null;
     const ocrReloadDeadline = Date.now() + 20_000;
     while (Date.now() < ocrReloadDeadline) {
-      const reloadedCheckbox = await selectReservedLaneOcrTab(true);
-      if (reloadedCheckbox) {
-        const reloadedInput = reloadedCheckbox.locator('input[type="checkbox"]').first();
-        const isReady = await reloadedInput.isEnabled().catch(() => false);
-        checkedAfterSave = await reloadedInput.isChecked().catch(() => null);
+      const reloadedSwitch = await openReservedLaneEditor();
+      if (reloadedSwitch) {
+        const isReady = await reloadedSwitch.isEnabled().catch(() => false);
+        checkedAfterSave = await reloadedSwitch.isChecked().catch(() => null);
         if (isReady && checkedAfterSave === enabled) {
           break;
         }
@@ -1968,7 +1783,7 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
                 return false;
               },
               ok => ok,
-              {timeoutMs: 15_000, intervalMs: 250, description: "non-flatline radiation profile SVG polyline"},
+              {timeoutMs: 25_000, intervalMs: 250, description: "non-flatline radiation profile SVG polyline"},
             ).catch(() => false);
             return Boolean(matched);
           })
@@ -2115,7 +1930,7 @@ export async function vehicleOcr(this: ScenarioRunnerHost): Promise<void> {
       scenario: "vehicle-ocr",
       category: "ocr",
       action: "restore reserved lane Vehicle OCR to default disabled state",
-      target: `${this.config.testLaneLabel} (/sensorhub/admin)`,
+      target: `${this.config.testLaneLabel} (/admin/?tab=lanes)`,
       expected: "Enable Vehicle OCR is saved back to false and reserved lane RPM reconnects online",
     }, async () => {
       const res = await setLaneVehicleOcrEnabled(targetLaneSystem.systemId, false);

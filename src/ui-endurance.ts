@@ -4025,6 +4025,7 @@ class UiEnduranceRunner {
           operatorRecycleCycles: this.options.operatorRecycleCycles,
           ...(pinnedView ? {pinView: pinnedView} : {}),
           ...(this.options.stationId ? {stationId: this.options.stationId} : {}),
+          ...(this.options.individualOnly ? {individualOnly: true} : {}),
         });
 
         if (plan.rotateScopedWatcher) {
@@ -4038,7 +4039,13 @@ class UiEnduranceRunner {
         }
 
         const windowStartIso = this.lastAlarmPollIso;
-        await sleep(this.options.wallboardSettleMs);
+        const effectiveSettleMs =
+          !this.options.readOnlyWallboard &&
+          this.options.busyIntervalMs !== undefined &&
+          this.latestScopedTotalRowCount > 0
+            ? Math.min(this.options.wallboardSettleMs, 1_500)
+            : this.options.wallboardSettleMs;
+        await sleep(effectiveSettleMs);
         const windowEndIso = new Date().toISOString();
         this.lastAlarmPollIso = windowEndIso;
 

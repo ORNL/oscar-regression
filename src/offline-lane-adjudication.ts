@@ -157,39 +157,25 @@ export interface SensorHubModuleStateResult {
   readonly confirmDialogText: string;
 }
 
-export interface VaadinBoundingBoxLike {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface VaadinAdminLocatorLike {
-  locator(selector: string): VaadinAdminLocatorLike;
-  filter(options: {hasText?: RegExp; has?: VaadinAdminLocatorLike}): VaadinAdminLocatorLike;
-  first(): VaadinAdminLocatorLike;
-  nth(index: number): VaadinAdminLocatorLike;
+export interface AdminConsoleLocatorLike {
+  locator(selector: string): AdminConsoleLocatorLike;
+  filter(options: {hasText?: RegExp; has?: AdminConsoleLocatorLike}): AdminConsoleLocatorLike;
+  first(): AdminConsoleLocatorLike;
+  nth(index: number): AdminConsoleLocatorLike;
   count(): Promise<number>;
   isVisible(): Promise<boolean>;
   innerText(): Promise<string>;
-  boundingBox(): Promise<VaadinBoundingBoxLike | null>;
-  click(options?: {timeout?: number; button?: "left" | "right" | "middle"}): Promise<void>;
+  fill(value: string, options?: {timeout?: number}): Promise<void>;
+  click(options?: {timeout?: number}): Promise<void>;
   waitFor(options?: {state?: "visible" | "hidden" | "attached" | "detached"; timeout?: number}): Promise<void>;
-  evaluate<R, Arg = void>(fn: (el: HTMLElement, arg: Arg) => R, arg?: Arg): Promise<R>;
 }
 
-export interface VaadinAdminPageLike {
-  locator(selector: string): VaadinAdminLocatorLike;
-  mouse: {
-    click(x: number, y: number, options?: {button?: "left" | "right" | "middle"}): Promise<void>;
-  };
-  keyboard: {
-    press(key: string): Promise<void>;
-  };
+export interface AdminConsolePageLike {
+  locator(selector: string): AdminConsoleLocatorLike;
   close?(): Promise<void>;
 }
 
-export type SensorHubAdminPage = Page | VaadinAdminPageLike;
+export type SensorHubAdminPage = Page | AdminConsolePageLike;
 
 export interface SetSensorHubAdminLaneStateOptions {
   readonly laneLabel: string;
@@ -934,16 +920,17 @@ export function assessConSysReadPoolIsolation(
 
 /**
  * Stops or starts a single SensorHub `LaneSystem` module (strictly reserved
- * `Lane50`) via SensorHub Admin's Vaadin 7/8 `Sensors` TreeTable context menu.
+ * `Lane50`) via the unified Next.js Admin Console (`/admin/?tab=modules`).
  *
- * Does NOT click `Save`, so on-disk `config.json` (`autoStart`) is never mutated.
- * Enforces {@link isSafeSingleLaneConfirmDialog} before confirming `Yes`.
+ * Calls runtime-only lifecycle action (`/stop` or `/start`), so on-disk
+ * `config.json` (`autoStart`) is never mutated. Enforces a strict single-row
+ * exact-name guard before clicking the row's Stop/Start button.
  */
 export async function setSensorHubAdminLaneState(
   adminPage: SensorHubAdminPage,
   options: SetSensorHubAdminLaneStateOptions,
 ): Promise<SensorHubModuleStateResult> {
-  const page = adminPage as VaadinAdminPageLike;
+  const page = adminPage as AdminConsolePageLike;
   const {laneLabel, action} = options;
   const uiTimeoutMs = options.uiTimeoutMs ?? 20_000;
   const stateTimeoutMs = options.stateTimeoutMs ?? 30_000;
@@ -953,97 +940,39 @@ export async function setSensorHubAdminLaneState(
     await options.navigateToAdmin();
   }
 
-  const dismissNotifications = async (): Promise<void> => {
-    const notif = page.locator(".v-Notification").first();
-    for (let i = 0; i < 3; i += 1) {
-      if (!(await notif.isVisible().catch(() => false))) break;
-      await notif.click({timeout: 1_500}).catch(() => undefined);
-      await wait(150);
-    }
-  };
+  const modulesPanel = page.locator('[data-testid="admin-modules-panel"]').first();
+  await modulesPanel.waitFor({state: "visible", timeout: uiTimeoutMs});
 
-  await dismissNotifications();
-
-  const sensorsHeader = page.locator(".v-accordion-item-caption").filter({hasText: /\bSensors\b/i}).first();
-  await sensorsHeader.waitFor({state: "visible", timeout: uiTimeoutMs});
-  const openAccordion = page.locator(".v-accordion-item-open").filter({hasText: /\bSensors\b/i});
-  if ((await openAccordion.count()) === 0) {
-    await sensorsHeader.click({timeout: uiTimeoutMs});
-    await wait(250);
-  }
-
-  const tableBody = page.locator(".v-accordion-item-open .v-table-body").first();
-  await tableBody.waitFor({state: "visible", timeout: uiTimeoutMs});
-  await tableBody.evaluate((el) => { el.scrollTop = 0; });
-  await wait(200);
+  const searchInput = page.locator('[data-testid="admin-modules-search"]').first();
+  await searchInput.waitFor({state: "visible", timeout: uiTimeoutMs});
+  await searchInput.fill(laneLabel, {timeout: uiTimeoutMs});
+  await wait(150);
 
   const exactLaneRe = new RegExp(`^\\s*${escapeRegExp(laneLabel)}\\s*$`, "i");
-  const laneCell = page.locator(".v-accordion-item-open .v-table-cell-wrapper")
-    .filter({hasText: exactLaneRe})
-    .first();
-  const laneHeaderLabel = page.locator(".v-label")
-    .filter({hasText: exactLaneRe})
-    .first();
-  const laneRow = page.locator(".v-accordion-item-open .v-table-body tr")
+  const matchingRows = page.locator('[data-testid="admin-modules-table"] tbody tr')
     .filter({
-      has: page.locator(".v-table-cell-wrapper").filter({hasText: exactLaneRe}),
-    })
-    .first();
+      has: page.locator("td:first-child").filter({hasText: exactLaneRe}),
+    });
 
+  const matchCount = await poll(
+    () => matchingRows.count(),
+    (cnt) => cnt >= 1,
+    {timeoutMs: uiTimeoutMs, intervalMs: 200, description: `Unified Admin modules table row for ${laneLabel}`},
+  ).catch(() => 0);
+
+  if (matchCount !== 1) {
+    throw new Error(
+      `Aborted Unified Admin ${action}: expected exactly 1 module row matching "${laneLabel}", found ${matchCount}`,
+    );
+  }
+
+  const laneRow = matchingRows.first();
   const readState = async (): Promise<string> => {
-    const stateCell = laneRow.locator(".v-table-cell-wrapper").nth(1);
+    const stateCell = laneRow.locator("td").nth(3);
     return (await stateCell.innerText().catch(() => "")).trim();
   };
 
-  let selectedLane = false;
-  for (let step = 0; step < 36; step += 1) {
-    const bodyBox = await tableBody.boundingBox().catch(() => null);
-    const cellBox = (await laneCell.count().catch(() => 0)) > 0
-      ? await laneCell.boundingBox().catch(() => null)
-      : null;
-    if (bodyBox && cellBox && cellBox.height > 0 && cellBox.width > 0) {
-      const topInside = cellBox.y >= bodyBox.y + 4;
-      const bottomInside = cellBox.y + cellBox.height <= bodyBox.y + bodyBox.height - 4;
-      if (topInside && bottomInside) {
-        const clickX = cellBox.width > 32
-          ? cellBox.x + Math.max(24, Math.min(cellBox.width - 8, cellBox.width / 2))
-          : cellBox.x + cellBox.width / 2;
-        const clickY = cellBox.y + cellBox.height / 2;
-        await page.mouse.click(clickX, clickY);
-        const opened = await laneHeaderLabel.waitFor({state: "visible", timeout: 2_500})
-          .then(() => true, () => false);
-        if (opened) {
-          selectedLane = true;
-          break;
-        }
-        await wait(200);
-        continue;
-      }
-      const deltaY = !bottomInside
-        ? Math.max(80, (cellBox.y + cellBox.height) - (bodyBox.y + bodyBox.height) + 48)
-        : Math.min(-80, cellBox.y - bodyBox.y - 48);
-      await tableBody.evaluate((el, dy) => {
-        el.scrollTop = Math.max(0, el.scrollTop + dy);
-      }, deltaY);
-      await wait(200);
-      continue;
-    }
-    const reachedBottom = await tableBody.evaluate((el) => {
-      const prev = el.scrollTop;
-      el.scrollTop = prev + 420;
-      return el.scrollTop === prev;
-    });
-    await wait(200);
-    if (reachedBottom && (await laneCell.count().catch(() => 0)) === 0) {
-      break;
-    }
-  }
-
-  if (!selectedLane) {
-    throw new Error(`Could not locate and select ${laneLabel} in SensorHub Admin Sensors list`);
-  }
-
-  const expectedStateRe = action === "stop" ? /^\s*Stopped\s*$/i : /^\s*Started\s*$/i;
+  const expectedStateRe = action === "stop" ? /^\s*(?:STOPPED|INITIALIZED|LOADED)\s*$/i : /^\s*STARTED\s*$/i;
   const previousState = await readState();
   if (expectedStateRe.test(previousState)) {
     return {
@@ -1056,28 +985,13 @@ export async function setSensorHubAdminLaneState(
     };
   }
 
-  const menuItemRe = action === "stop" ? /^\s*Stop\s*$/i : /^\s*Start\s*$/i;
-  const menuItem = page.locator(".v-contextmenu .gwt-MenuItem").filter({hasText: menuItemRe}).first();
-
-  let menuVisible = false;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    await dismissNotifications();
-    const box = await laneCell.boundingBox().catch(() => null);
-    if (!box || box.width <= 0 || box.height <= 0) {
-      throw new Error(`Unable to determine ${laneLabel} cell bounds for context-menu ${action}`);
-    }
-    const clickX = box.width > 32
-      ? box.x + Math.max(24, Math.min(box.width - 8, box.width / 2))
-      : box.x + box.width / 2;
-    const clickY = box.y + box.height / 2;
-    await page.mouse.click(clickX, clickY, {button: "right"});
-    menuVisible = await menuItem.waitFor({state: "visible", timeout: 4_000})
-      .then(() => true, () => false);
-    if (menuVisible) break;
-    await wait(250);
-  }
-
-  if (!menuVisible) {
+  const actionBtnSelector = action === "stop"
+    ? '[data-testid^="admin-module-stop-"]'
+    : '[data-testid^="admin-module-start-"]';
+  const actionBtn = laneRow.locator(actionBtnSelector).first();
+  const btnVisible = await actionBtn.waitFor({state: "visible", timeout: 10_000})
+    .then(() => true, () => false);
+  if (!btnVisible) {
     const latestState = await readState();
     if (expectedStateRe.test(latestState)) {
       return {
@@ -1089,32 +1003,10 @@ export async function setSensorHubAdminLaneState(
         confirmDialogText: "",
       };
     }
-    throw new Error(`SensorHub Admin context menu item "${action}" did not appear for ${laneLabel} (state=${latestState || "unknown"})`);
+    throw new Error(`Unified Admin lifecycle button "${action}" did not appear for ${laneLabel} (state=${latestState || "unknown"})`);
   }
 
-  await menuItem.click({timeout: 5_000});
-
-  const confirmWindow = page.locator(".v-window")
-    .filter({has: page.locator(".v-button").filter({hasText: /^\s*Yes\s*$/i})})
-    .first();
-  await confirmWindow.waitFor({state: "visible", timeout: 10_000});
-
-  const confirmDialogText = (await confirmWindow.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
-  if (!isSafeSingleLaneConfirmDialog(confirmDialogText, laneLabel, action)) {
-    const noBtn = confirmWindow.locator(".v-button").filter({hasText: /^\s*No\s*$/i}).first();
-    if (await noBtn.isVisible().catch(() => false)) {
-      await noBtn.click({timeout: 2_000}).catch(() => undefined);
-    } else {
-      await page.keyboard.press("Escape").catch(() => undefined);
-    }
-    throw new Error(
-      `Aborted SensorHub Admin ${action}: confirmation dialog "${confirmDialogText}" did not strictly match single lane ${laneLabel}`,
-    );
-  }
-
-  const yesBtn = confirmWindow.locator(".v-button").filter({hasText: /^\s*Yes\s*$/i}).first();
-  await yesBtn.click({timeout: 5_000});
-  await confirmWindow.waitFor({state: "hidden", timeout: 10_000}).catch(() => undefined);
+  await actionBtn.click({timeout: 5_000});
 
   const finalState = await poll(
     readState,
@@ -1122,7 +1014,7 @@ export async function setSensorHubAdminLaneState(
     {
       timeoutMs: stateTimeoutMs,
       intervalMs: 250,
-      description: `SensorHub Admin ${laneLabel} state to become ${action === "stop" ? "Stopped" : "Started"}`,
+      description: `Unified Admin ${laneLabel} state to become ${action === "stop" ? "STOPPED" : "STARTED"}`,
     },
   );
 
@@ -1132,7 +1024,7 @@ export async function setSensorHubAdminLaneState(
     previousState,
     finalState,
     transitioned: true,
-    confirmDialogText,
+    confirmDialogText: `single-row:${laneLabel}:${action}`,
   };
 }
 
