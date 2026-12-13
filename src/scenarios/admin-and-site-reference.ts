@@ -347,12 +347,10 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         if (isLocalSshTarget(this.config.oscarSshTarget)) {
           ({stdout} = await execFileAsync("docker", ["exec", "oscar-oscar-1", "ls", "-1", "/opt/oscar/lib"], {timeout: 20_000}));
         } else if (isWindowsReleaseDir) {
-          const psScript = "wsl.exe -d OSCAR-Linux -u root -- docker exec oscar-oscar-1 ls -1 /opt/oscar/lib";
-          const psB64 = Buffer.from(psScript, "utf16le").toString("base64");
           const sshArgs = [
             ...sshMuxOptions(this.config.oscarSshTarget ?? "", this.config.sshIdentityFile),
             this.config.oscarSshTarget!,
-            `powershell -NoProfile -EncodedCommand ${psB64}`,
+            "wsl.exe -d OSCAR-Linux -u root -- docker exec oscar-oscar-1 ls -1 /opt/oscar/lib",
           ];
           ({stdout} = await execFileAsync("ssh", sshArgs, {timeout: 25_000}));
         } else {
@@ -395,7 +393,8 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
           "cat /proc/buddyinfo 2>/dev/null || true",
         ].join("\n");
         const bashB64 = Buffer.from(guestBash, "utf8").toString("base64");
-        const psScript = `wsl.exe -d OSCAR-Linux -u root -- sh -c "echo ${bashB64} | base64 -d | sh"`;
+        let psScript = `wsl.exe -d OSCAR-Linux -u root -- sh -c "echo ${bashB64} | base64 -d | sh"`;
+        while ((Buffer.byteLength(psScript, "utf16le") % 3) !== 0) psScript += " ";
         const psB64 = Buffer.from(psScript, "utf16le").toString("base64");
         const sshArgs = [
           ...sshMuxOptions(this.config.oscarSshTarget ?? "", this.config.sshIdentityFile),
