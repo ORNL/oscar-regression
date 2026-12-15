@@ -231,7 +231,7 @@ import {
   selectCandidateOccupancyDatastreamIds,
   type OccupancyDatastreamItem,
 } from "../hardening-oracles.js";
-import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract} from "./helpers.js";
+import {execFileAsync, scopedViewIndicatorLocator, ProbeResult, CheckMetadata, ReportCase, ExportedAlarmArtifacts, GeneratedAlarmMedia, MAX_RETAINED_CATALOG_BYTES, parseBoundedJson, parseBoundedEventApiJson, directJournalInventoryValid, DashboardConnectionKind, DashboardConnectionState, DashboardFaultKind, DASHBOARD_FAULT_KINDS, DASHBOARD_FAULT_LABELS, REGRESSION_MEDIA_RETENTION, REGRESSION_MEDIA_CURSOR_MAX_LAG_SECONDS, REGRESSION_ARCHIVE_RESOURCES, PARQUET_PRIMARY_OUTPUT_NAMES_3_11, PARQUET_PRIMARY_OUTPUT_NAMES_3_12, PARQUET_PRIMARY_OUTPUT_NAMES_4_0, LIVE_ONLY_OUTPUT_NAMES_4_0, PARQUET_PRIMARY_OUTPUT_NAMES, isReleaseAtLeast40, isRelease312, isReleaseAtLeast312, expectedParquetPrimaryOutputNames, expectedLiveOnlyOutputNames, parquetPrimaryOutputNamesMatchRelease, REGRESSION_ARCHIVE_POLICY, SHIPPING_STORAGE_POLICY, isVisible, CargoUffSmbFallbackConfig, buildCargoUffRestorePayload, CargoUffInitialIndexingValidationResult, validateCargoUffInitialIndexingContract, createSettledDataGridHelper} from "./helpers.js";
 import {isWindowsReleasePath} from "../config.js";
 import {execLinuxTargetShell} from "../ssh-mux.js";
 import {
@@ -1036,18 +1036,24 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
     }
     if (isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 2)) {
       const expectEventDetailsBanner = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 3);
+      const expectPostOccupancyMultiPillBanner = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 5, 7);
       await this.check({
         scenario: "rpm-alarms",
         category: "viewer",
-        action: "verify GlobalActiveAlarmBanner routes live alarms cleanly (Watch Live -> Event Details on completion)",
+        action: expectPostOccupancyMultiPillBanner
+          ? "verify post-occupancy multi-pill GlobalActiveAlarmBanner and Settings Alarm banner toggle"
+          : "verify GlobalActiveAlarmBanner routes live alarms cleanly (Watch Live -> Event Details on completion)",
         target: "GlobalActiveAlarmBanner (/health)",
-        expected: expectEventDetailsBanner
-          ? "when global-active-alarm-banner appears, it exposes Watch Live (/lane-view) while completing or Inspect Alarm (/event-details) once available, with no redundant Alarm Queue button and 0 new page errors"
-          : "when global-active-alarm-banner appears during the live alarm latch, valid action routing is visible with 0 new page errors (non-blocking if brief live alarm already auto-cleared)",
+        expected: expectPostOccupancyMultiPillBanner
+          ? "when global-active-alarm-banner appears after occupancy completes, it renders clickable Event Details pill(s) with no Watch Live or Alarm Queue button, Settings exposes toggle-alarm-banner which hides the banner when turned off, and 0 new page errors occur"
+          : expectEventDetailsBanner
+            ? "when global-active-alarm-banner appears, it exposes Watch Live (/lane-view) while completing or Inspect Alarm (/event-details) once available, with no redundant Alarm Queue button and 0 new page errors"
+            : "when global-active-alarm-banner appears during the live alarm latch, valid action routing is visible with 0 new page errors (non-blocking if brief live alarm already auto-cleared)",
       }, async () => {
         const beforePageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
         const banner = page.getByTestId("global-active-alarm-banner");
-        const awaitedVisible = await banner.waitFor({state: "visible", timeout: 3_000})
+        const awaitedVisible = await banner
+          .waitFor({state: "visible", timeout: expectPostOccupancyMultiPillBanner ? 6_000 : 3_000})
           .then(() => true)
           .catch(() => false);
         // Read banner & action buttons atomically in a single browser turn to avoid a latch-expiry race.
@@ -1071,6 +1077,7 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
                 openQueueHref: null as string | null,
                 openEventBtnVisible: false,
                 openEventHref: null as string | null,
+                pillCount: 0,
               };
             }
             const laneEl = bannerEl!.querySelector('[data-testid="global-alarm-open-lane-btn"]');
@@ -1097,6 +1104,7 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
               eventRect.width > 0 && eventRect.height > 0 &&
               eventStyle.visibility !== "hidden" && eventStyle.display !== "none",
             );
+            const pillCount = bannerEl!.querySelectorAll('[data-testid^="global-alarm-pill-"]').length;
             return {
               bannerVisible: true,
               openLaneBtnVisible,
@@ -1105,6 +1113,7 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
               openQueueHref: queueEl?.getAttribute("href") ?? null,
               openEventBtnVisible,
               openEventHref: eventEl?.getAttribute("href") ?? null,
+              pillCount,
             };
           }).catch((err: unknown) => {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1117,6 +1126,7 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
               openQueueHref: null as string | null,
               openEventBtnVisible: false,
               openEventHref: null as string | null,
+              pillCount: 0,
             };
           })
           : {
@@ -1127,11 +1137,61 @@ export async function alarms(this: ScenarioRunnerHost): Promise<void> {
             openQueueHref: null as string | null,
             openEventBtnVisible: false,
             openEventHref: null as string | null,
+            pillCount: 0,
           };
+
+        let settingsTogglePresent: boolean | undefined;
+        let settingsToggleHidesBanner: boolean | undefined;
+        if (expectPostOccupancyMultiPillBanner) {
+          const settingsBtn = page.getByTestId("navbar-settings-button").first();
+          if (await settingsBtn.isVisible().catch(() => false)) {
+            await settingsBtn.click();
+            const toggleSwitch = page.getByTestId("toggle-alarm-banner").first();
+            const toggleInput = toggleSwitch.locator('input[type="checkbox"]').first();
+            settingsTogglePresent = await toggleSwitch
+              .waitFor({state: "visible", timeout: 3_000})
+              .then(() => true)
+              .catch(() => false);
+            if (settingsTogglePresent && snapshot.bannerVisible) {
+              const wasChecked = await toggleInput.isChecked().catch(() => false);
+              if (wasChecked) {
+                // Click the visible MUI Switch wrapper without `force: true` so Playwright
+                // waits for the MUI Menu Grow transition to stabilize before dispatching.
+                await toggleSwitch.click({timeout: 3_000});
+                const unchecked = await poll(
+                  () => toggleInput.isChecked().then((v) => !v, () => false),
+                  Boolean,
+                  {timeoutMs: 3_000, intervalMs: 100, description: "toggle-alarm-banner unchecked"},
+                ).then(() => true, () => false);
+                settingsToggleHidesBanner = unchecked && await banner
+                  .waitFor({state: "hidden", timeout: 3_000})
+                  .then(() => true)
+                  .catch(() => false);
+                if (unchecked) {
+                  await toggleSwitch.click({timeout: 3_000});
+                  await poll(
+                    () => toggleInput.isChecked().catch(() => false),
+                    Boolean,
+                    {timeoutMs: 3_000, intervalMs: 100, description: "toggle-alarm-banner restored"},
+                  ).catch(() => undefined);
+                }
+              } else {
+                settingsToggleHidesBanner = false;
+              }
+            }
+            await page.keyboard.press("Escape").catch(() => undefined);
+          } else {
+            settingsTogglePresent = false;
+          }
+        }
+
         const afterPageErrors = this.reporter.errors.filter((err) => err.source === "viewer-page").length;
         const assessment = assessGlobalActiveAlarmBanner({
           ...snapshot,
           requireEventDetailsMode: expectEventDetailsBanner,
+          requirePostOccupancyMultiPillMode: expectPostOccupancyMultiPillBanner,
+          settingsTogglePresent,
+          settingsToggleHidesBanner,
           newPageErrors: afterPageErrors - beforePageErrors,
         });
         const evidence = assessment.passed
@@ -2639,98 +2699,14 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
     expected:
       "Dashboard Alarm Table settles Page 0 -> Page 1 -> Page 0 transitions, supports Newest first + bounded 2-row selection, Clear selection, Code 9 Bulk adjudication (2 succeeded; 0 failed), live row removal + Page 0 auto-refill, and ConSys code:9 persistence",
   }, async () => {
-    let seenObsRequests = 0;
-    let inFlightObsRequests = 0;
-    let lastObsEventMs = Date.now();
-    const isObsRequest = (reqUrl: string): boolean =>
-      reqUrl.includes("/sensorhub/api/observations") ||
-      (reqUrl.includes("/datastreams/") && reqUrl.includes("/observations"));
-
-    const onRequest = (req: Request) => {
-      if (isObsRequest(req.url())) {
-        seenObsRequests += 1;
-        inFlightObsRequests += 1;
-        lastObsEventMs = Date.now();
-      }
-    };
-    const onDone = (req: Request) => {
-      if (isObsRequest(req.url())) {
-        inFlightObsRequests = Math.max(0, inFlightObsRequests - 1);
-        lastObsEventMs = Date.now();
-      }
-    };
-
-    const countGridLoadingIndicators = async (): Promise<number> =>
-      page
-        .locator(
-          '.MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role="progressbar"]',
-        )
-        .count()
-        .catch(() => 0);
-
-    const readMountedRowSignature = async (): Promise<string> =>
-      page
-        .locator(".MuiDataGrid-row")
-        .evaluateAll((rows) =>
-          rows
-            .map((el) => {
-              const id = el.getAttribute("data-id") ?? "";
-              const lane = (el.querySelector('[data-field="laneId"]')?.textContent ?? "").trim();
-              const occ = (el.querySelector('[data-field="occupancyCount"]')?.textContent ?? "").trim();
-              return id || `${lane}#${occ}`;
-            })
-            .join("|"),
-        )
-        .catch(() => "");
-
-    const readTotalRowCount = async (): Promise<number> => {
-      const text = await page
-        .locator(".MuiTablePagination-displayedRows")
-        .first()
-        .innerText()
-        .catch(() => "");
-      const match = text.match(/of\s+([\d,]+)/i);
-      if (!match?.[1]) return 0;
-      return Number(match[1].replaceAll(",", "")) || 0;
-    };
-
-    const runSettledGridAction = async (
-      action: () => Promise<void>,
-      options: {expectedDisplayedRows?: RegExp; description: string; timeoutMs?: number},
-    ): Promise<void> => {
-      const beforeSig = await readMountedRowSignature();
-      const baselineObsRequests = seenObsRequests;
-      await action();
-      const actionCompletedAtMs = Date.now();
-      await poll(
-        async () => {
-          const displayedRowsText = await page
-            .locator(".MuiTablePagination-displayedRows")
-            .first()
-            .innerText()
-            .catch(() => "");
-          const gridLoadingIndicators = await countGridLoadingIndicators();
-          const afterSig = await readMountedRowSignature();
-          return isEventTableTransitionSettled({
-            displayedRowsText,
-            expectedDisplayedRows: options.expectedDisplayedRows,
-            seenObsRequests: seenObsRequests - baselineObsRequests,
-            inFlightObsRequests,
-            lastObsEventMs,
-            actionCompletedAtMs,
-            nowMs: Date.now(),
-            gridLoadingIndicators,
-            rowsChanged: afterSig !== beforeSig,
-          });
-        },
-        Boolean,
-        {
-          timeoutMs: options.timeoutMs ?? 20_000,
-          intervalMs: 150,
-          description: options.description,
-        },
-      );
-    };
+    const grid = createSettledDataGridHelper(page, "Dashboard Alarm Table");
+    const {
+      countGridLoadingIndicators,
+      readTotalRowCount,
+      runSettledGridAction,
+      locateTargetRow,
+      checkTargetRow,
+    } = grid;
 
     const readVisiblePageRows = async (): Promise<Array<{rowId: string; laneId: string; occupancyCount: string}>> => {
       const readBatch = () =>
@@ -2793,50 +2769,6 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
       return [...collected.values()];
     };
 
-    const locateTargetRow = (obsId: string): Locator => {
-      const escapedObsId = obsId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-      return page.locator(`.MuiDataGrid-row[data-id$="\u001f${escapedObsId}"]`).first();
-    };
-
-    const checkTargetRow = async (obsId: string): Promise<void> => {
-      let lastError: unknown;
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        await poll(
-          async () => (await countGridLoadingIndicators()) === 0,
-          Boolean,
-          {timeoutMs: 10_000, intervalMs: 150, description: "Dashboard Alarm Table loading clear before checkbox selection"},
-        );
-        const row = locateTargetRow(obsId);
-        const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
-        await checkbox.waitFor({state: "visible", timeout: 10_000});
-        await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
-        if (await checkbox.isChecked().catch(() => false)) {
-          return;
-        }
-        try {
-          await checkbox.click({timeout: 5_000});
-          const settled = await poll(
-            () => checkbox.isChecked().catch(() => false),
-            Boolean,
-            {timeoutMs: 2_500, intervalMs: 100, description: `checkbox checked for ${obsId} (attempt ${attempt})`},
-          ).then(() => true, () => false);
-          if (settled) {
-            return;
-          }
-          lastError = new Error(`Checkbox for ${obsId} did not remain checked after click (attempt ${attempt})`);
-        } catch (err) {
-          lastError = err;
-        }
-        await sleep(250);
-      }
-      throw lastError instanceof Error
-        ? lastError
-        : new Error(`Failed to select bulk target row ${obsId}: ${String(lastError)}`);
-    };
-
-    page.on("request", onRequest);
-    page.on("requestfinished", onDone);
-    page.on("requestfailed", onDone);
     try {
       await runSettledGridAction(
         async () => {
@@ -2946,7 +2878,7 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
 
       const uiRemovedAndRefilled = await poll(
         async () => {
-          if ((await countGridLoadingIndicators()) > 0 || inFlightObsRequests > 0) return false;
+          if ((await countGridLoadingIndicators()) > 0 || grid.hasInFlightObsRequests()) return false;
           const rows = await readVisiblePageRows();
           // Match strictly by unique observation UUID (`\u001f${obsId}`), never by non-unique
           // occupancyCount which resets to 1, 2, 3... whenever an emulator restarts.
@@ -3010,9 +2942,7 @@ export async function verifyBoundedBulkAdjudicationOnDashboard(this: ScenarioRun
         evidence,
       };
     } finally {
-      page.off("request", onRequest);
-      page.off("requestfinished", onDone);
-      page.off("requestfailed", onDone);
+      grid.dispose();
     }
   });
 }
@@ -3118,57 +3048,63 @@ async function verifyLiveBulkProvenanceAndNeutronGuardrail(
       };
     }
 
-    await this.goto(page, "/event-log");
-    await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.eventTimeoutMs});
-    await this.applyLaneEventFilter(page);
+    const grid = createSettledDataGridHelper(page, "/event-log");
+    try {
+      await grid.runSettledGridAction(
+        async () => {
+          await this.goto(page, "/event-log");
+          await page.locator(".MuiDataGrid-root").first().waitFor({timeout: this.config.eventTimeoutMs});
+        },
+        {description: "/event-log initial hydration settle", timeoutMs: 30_000},
+      );
+      await grid.runSettledGridAction(
+        async () => {
+          await this.applyLaneEventFilter(page);
+        },
+        {description: `/event-log filter to ${this.config.testLaneLabel} settle`},
+      );
 
-    const newestSortBtn = page.getByTestId("toolbar-sort-time-only").first();
-    if (await newestSortBtn.isVisible().catch(() => false)) {
-      if ((await newestSortBtn.getAttribute("aria-pressed")) !== "true") {
-        await newestSortBtn.click();
+      const newestSortBtn = page.getByTestId("toolbar-sort-time-only").first();
+      if (await newestSortBtn.isVisible().catch(() => false)) {
+        if ((await newestSortBtn.getAttribute("aria-pressed")) !== "true") {
+          await grid.runSettledGridAction(
+            async () => {
+              await newestSortBtn.click();
+            },
+            {expectedDisplayedRows: /^1[–-]/, description: "/event-log Newest first sort settle"},
+          );
+        }
       }
-    }
 
-    const locateTargetRow = (obsId: string): Locator => {
-      const escapedObsId = obsId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-      return page.locator(`.MuiDataGrid-row[data-id$="\u001f${escapedObsId}"]`).first();
-    };
+      const bothVisible = await poll(
+        async () => {
+          if ((await grid.countGridLoadingIndicators()) > 0 || grid.hasInFlightObsRequests()) return false;
+          const v1 = await grid.locateTargetRow(first.obsId).isVisible().catch(() => false);
+          const v2 = await grid.locateTargetRow(second.obsId).isVisible().catch(() => false);
+          return v1 && v2;
+        },
+        Boolean,
+        {
+          timeoutMs: 30_000,
+          intervalMs: 400,
+          description: `exact /event-log rows (${first.obsId}, ${second.obsId}) visible for reserved lane`,
+        },
+      ).catch(() => false);
 
-    const bothVisible = await poll(
-      async () => {
-        const loadingCount = await page
-          .locator('.MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role="progressbar"]')
-          .count()
-          .catch(() => 0);
-        if (loadingCount > 0) return false;
-        const v1 = await locateTargetRow(first.obsId).isVisible().catch(() => false);
-        const v2 = await locateTargetRow(second.obsId).isVisible().catch(() => false);
-        return v1 && v2;
-      },
-      Boolean,
-      {
-        timeoutMs: 30_000,
-        intervalMs: 400,
-        description: `exact /event-log rows (${first.obsId}, ${second.obsId}) visible for reserved lane`,
-      },
-    ).catch(() => false);
+      if (!bothVisible) {
+        const evidence = await this.screenshotOnFailure(page, "bulk-provenance-rows-missing");
+        return {
+          passed: false,
+          observed: `fail-closed: exact reserved-lane rows (${first.obsId}, ${second.obsId}) were not visible on filtered /event-log`,
+          evidence,
+        };
+      }
 
-    if (!bothVisible) {
-      const evidence = await this.screenshotOnFailure(page, "bulk-provenance-rows-missing");
-      return {
-        passed: false,
-        observed: `fail-closed: exact reserved-lane rows (${first.obsId}, ${second.obsId}) were not visible on filtered /event-log`,
-        evidence,
-      };
-    }
-
-    // Select ONLY those exact 2 newly-generated Lane50 observation rows
-    for (const target of [first, second]) {
-      const checkbox = locateTargetRow(target.obsId)
-        .locator('[data-field="__check__"] input[type="checkbox"]')
-        .first();
-      await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
-      await checkbox.check({timeout: 10_000});
+      // Select ONLY those exact 2 newly-generated reserved-lane observation rows with settled retry
+      await grid.checkTargetRow(first.obsId);
+      await grid.checkTargetRow(second.obsId);
+    } finally {
+      grid.dispose();
     }
 
     const bulkOpenBtn = page.getByRole("button", {name: "Adjudicate 2 selected", exact: true});

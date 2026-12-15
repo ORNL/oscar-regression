@@ -826,10 +826,14 @@ test("full regression adjudication scenario exercises Dashboard bounded 2-row bu
   const adjBody = scenarios.slice(adjStart, bulkStart);
   assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);
 
+  const helpersSource = readFileSync(new URL("../src/scenarios/helpers.ts", import.meta.url), "utf8");
+  assert.match(helpersSource, /export function createSettledDataGridHelper/);
+  assert.match(helpersSource, /isEventTableTransitionSettled/);
+
   const bulkBody = scenarios.slice(bulkStart, nextMethod);
   assert.match(bulkBody, /triggerAlarm\("neutron", "adjudication"\)/);
   assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "neutron"/);
-  assert.match(bulkBody, /isEventTableTransitionSettled/);
+  assert.match(bulkBody, /createSettledDataGridHelper/);
   assert.match(bulkBody, /toolbar-sort-time-only/);
   assert.match(bulkBody, /Adjudicate 2 selected/);
   assert.match(bulkBody, /clear selection/i);
@@ -837,6 +841,13 @@ test("full regression adjudication scenario exercises Dashboard bounded 2-row bu
   assert.match(bulkBody, /2 succeeded; 0 failed\./);
   assert.match(bulkBody, /assessPageZeroRefillAfterAdjudication/);
   assert.match(bulkBody, /state\.ids\.includes\("code:9"\)/);
+
+  const provenanceStart = scenarios.indexOf("async function verifyLiveBulkProvenanceAndNeutronGuardrail(");
+  assert.ok(provenanceStart > bulkStart);
+  const provenanceBody = scenarios.slice(provenanceStart);
+  assert.match(provenanceBody, /createSettledDataGridHelper\(page,\s*"\/event-log"\)/);
+  assert.match(provenanceBody, /grid\.runSettledGridAction/);
+  assert.match(provenanceBody, /grid\.checkTargetRow/);
 });
 
 test("parseEventTimestampMs parses ISO-8601, US locale, and compact two-span EventTable timestamps", () => {

@@ -132,4 +132,40 @@ test("GlobalActiveAlarmBanner oracle validates Stage 1 (Watch Live), Stage 2 (In
   });
   assert.equal(badStage2.passed, false);
   assert.ok(badStage2.failures.length >= 2);
+
+  // v4.5.7+ post-occupancy multi-pill mode: direct Event Details pills, no Watch Live, Settings toggle hides banner
+  const postOccPass = assessGlobalActiveAlarmBanner({
+    bannerVisible: true,
+    openLaneBtnVisible: false,
+    openQueueBtnVisible: false,
+    openEventBtnVisible: true,
+    openEventHref: "/event-details/?eventId=obs457&nodeId=node-1",
+    requireEventDetailsMode: true,
+    requirePostOccupancyMultiPillMode: true,
+    pillCount: 2,
+    settingsTogglePresent: true,
+    settingsToggleHidesBanner: true,
+    newPageErrors: 0,
+  });
+  assert.equal(postOccPass.passed, true, postOccPass.summary);
+  assert.match(postOccPass.summary, /pills=2/);
+  assert.match(postOccPass.summary, /settingsToggle\(present=true,hidesBanner=true\)/);
+
+  // v4.5.7+ violation: legacy Watch Live button or missing/broken Settings toggle fails closed
+  const postOccFail = assessGlobalActiveAlarmBanner({
+    bannerVisible: true,
+    openLaneBtnVisible: true,
+    openLaneHref: "/lane-view?name=Lane50",
+    openQueueBtnVisible: false,
+    openEventBtnVisible: false,
+    requireEventDetailsMode: true,
+    requirePostOccupancyMultiPillMode: true,
+    pillCount: 0,
+    settingsTogglePresent: false,
+    settingsToggleHidesBanner: false,
+    newPageErrors: 0,
+  });
+  assert.equal(postOccFail.passed, false);
+  assert.ok(postOccFail.failures.some((f) => f.includes("Watch Live")));
+  assert.ok(postOccFail.failures.some((f) => f.includes("toggle-alarm-banner")));
 });
