@@ -738,3 +738,172 @@ export function validateCargoUffInitialIndexingContract(
     initialIndexing,
   };
 }
+
+export interface SettledDataGridHelper {
+  countGridLoadingIndicators: () => Promise<number>;
+  hasInFlightObsRequests: () => boolean;
+  readMountedRowSignature: () => Promise<string>;
+  readTotalRowCount: () => Promise<number>;
+  runSettledGridAction: (
+    action: () => Promise<void>,
+    options: {expectedDisplayedRows?: RegExp; description: string; timeoutMs?: number},
+  ) => Promise<void>;
+  locateTargetRow: (obsId: string) => Locator;
+  checkTargetRow: (obsId: string) => Promise<void>;
+  dispose: () => void;
+}
+
+export function createSettledDataGridHelper(page: Page, tableLabel: string): SettledDataGridHelper {
+  let seenObsRequests = 0;
+  let inFlightObsRequests = 0;
+  let lastObsEventMs = Date.now();
+  const isObsRequest = (reqUrl: string): boolean =>
+    reqUrl.includes("/sensorhub/api/observations") ||
+    (reqUrl.includes("/datastreams/") && reqUrl.includes("/observations"));
+
+  const onRequest = (req: Request) => {
+    if (isObsRequest(req.url())) {
+      seenObsRequests += 1;
+      inFlightObsRequests += 1;
+      lastObsEventMs = Date.now();
+    }
+  };
+  const onDone = (req: Request) => {
+    if (isObsRequest(req.url())) {
+      inFlightObsRequests = Math.max(0, inFlightObsRequests - 1);
+      lastObsEventMs = Date.now();
+    }
+  };
+
+  page.on("request", onRequest);
+  page.on("requestfinished", onDone);
+  page.on("requestfailed", onDone);
+
+  const countGridLoadingIndicators = async (): Promise<number> =>
+    page
+      .locator(
+        '.MuiDataGrid-root .MuiCircularProgress-root, .MuiDataGrid-root .MuiLinearProgress-root, .MuiDataGrid-root [role="progressbar"]',
+      )
+      .count()
+      .catch(() => 0);
+
+  const readMountedRowSignature = async (): Promise<string> =>
+    page
+      .locator(".MuiDataGrid-row")
+      .evaluateAll((rows) =>
+        rows
+          .map((el) => {
+            const id = el.getAttribute("data-id") ?? "";
+            const lane = (el.querySelector('[data-field="laneId"]')?.textContent ?? "").trim();
+            const occ = (el.querySelector('[data-field="occupancyCount"]')?.textContent ?? "").trim();
+            return id || `${lane}#${occ}`;
+          })
+          .join("|"),
+      )
+      .catch(() => "");
+
+  const readTotalRowCount = async (): Promise<number> => {
+    const text = await page
+      .locator(".MuiTablePagination-displayedRows")
+      .first()
+      .innerText()
+      .catch(() => "");
+    const match = text.match(/of\s+([\d,]+)/i);
+    if (!match?.[1]) return 0;
+    return Number(match[1].replaceAll(",", "")) || 0;
+  };
+
+  const runSettledGridAction = async (
+    action: () => Promise<void>,
+    options: {expectedDisplayedRows?: RegExp; description: string; timeoutMs?: number},
+  ): Promise<void> => {
+    const beforeSig = await readMountedRowSignature();
+    const baselineObsRequests = seenObsRequests;
+    await action();
+    const actionCompletedAtMs = Date.now();
+    await poll(
+      async () => {
+        const displayedRowsText = await page
+          .locator(".MuiTablePagination-displayedRows")
+          .first()
+          .innerText()
+          .catch(() => "");
+        const gridLoadingIndicators = await countGridLoadingIndicators();
+        const afterSig = await readMountedRowSignature();
+        return isEventTableTransitionSettled({
+          displayedRowsText,
+          expectedDisplayedRows: options.expectedDisplayedRows,
+          seenObsRequests: seenObsRequests - baselineObsRequests,
+          inFlightObsRequests,
+          lastObsEventMs,
+          actionCompletedAtMs,
+          nowMs: Date.now(),
+          gridLoadingIndicators,
+          rowsChanged: afterSig !== beforeSig,
+        });
+      },
+      Boolean,
+      {
+        timeoutMs: options.timeoutMs ?? 20_000,
+        intervalMs: 150,
+        description: options.description,
+      },
+    );
+  };
+
+  const locateTargetRow = (obsId: string): Locator => {
+    const escapedObsId = obsId.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    return page.locator(`.MuiDataGrid-row[data-id$="\u001f${escapedObsId}"]`).first();
+  };
+
+  const checkTargetRow = async (obsId: string): Promise<void> => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await poll(
+        async () => (await countGridLoadingIndicators()) === 0 && inFlightObsRequests === 0,
+        Boolean,
+        {timeoutMs: 10_000, intervalMs: 150, description: `${tableLabel} settled before checkbox selection (${obsId})`},
+      );
+      const row = locateTargetRow(obsId);
+      const checkbox = row.locator('[data-field="__check__"] input[type="checkbox"]').first();
+      await checkbox.waitFor({state: "visible", timeout: 10_000});
+      await checkbox.scrollIntoViewIfNeeded({timeout: 5_000});
+      if (await checkbox.isChecked().catch(() => false)) {
+        return;
+      }
+      try {
+        await checkbox.click({timeout: 5_000});
+        const settled = await poll(
+          () => checkbox.isChecked().catch(() => false),
+          Boolean,
+          {timeoutMs: 2_500, intervalMs: 100, description: `${tableLabel} checkbox checked for ${obsId} (attempt ${attempt})`},
+        ).then(() => true, () => false);
+        if (settled) {
+          return;
+        }
+        lastError = new Error(`Checkbox for ${obsId} did not remain checked after click (attempt ${attempt})`);
+      } catch (err) {
+        lastError = err;
+      }
+      await sleep(250);
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(`Failed to select ${tableLabel} target row ${obsId}: ${String(lastError)}`);
+  };
+
+  return {
+    countGridLoadingIndicators,
+    hasInFlightObsRequests: () => inFlightObsRequests > 0,
+    readMountedRowSignature,
+    readTotalRowCount,
+    runSettledGridAction,
+    locateTargetRow,
+    checkTargetRow,
+    dispose: () => {
+      page.off("request", onRequest);
+      page.off("requestfinished", onDone);
+      page.off("requestfailed", onDone);
+    },
+  };
+}

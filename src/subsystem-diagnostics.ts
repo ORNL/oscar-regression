@@ -3937,8 +3937,12 @@ export interface GlobalActiveAlarmBannerObservation {
   openQueueHref?: string | null;
   openEventBtnVisible?: boolean;
   openEventHref?: string | null;
-  requireEventDetailsMode?: boolean;
-  newPageErrors?: number;
+  requireEventDetailsMode?: boolean | undefined;
+  requirePostOccupancyMultiPillMode?: boolean | undefined;
+  pillCount?: number | undefined;
+  settingsTogglePresent?: boolean | undefined;
+  settingsToggleHidesBanner?: boolean | undefined;
+  newPageErrors?: number | undefined;
 }
 
 export interface GlobalActiveAlarmBannerAssessment {
@@ -3953,7 +3957,10 @@ export interface GlobalActiveAlarmBannerAssessment {
 
 /**
  * Assess `GlobalActiveAlarmBanner` routing:
- * - On v4.1.3+ (two-phase mode): shows `global-alarm-open-lane-btn` (`Watch Live` -> `/lane-view?...`)
+ * - On v4.5.7+ (post-occupancy multi-pill mode): fires only after a non-downgraded occupancy
+ *   event completes, displays clickable `/event-details?...` pill(s) with no mid-transit
+ *   `Watch Live` (`/lane-view`) or `Alarm Queue` button, and can be disabled from Navbar Settings.
+ * - On v4.1.3–v4.5.6 (two-phase mode): shows `global-alarm-open-lane-btn` (`Watch Live` -> `/lane-view?...`)
  *   while the alarm is completing, then switches to `global-alarm-open-event-btn`
  *   (`Inspect Alarm` -> `/event-details?...`) once the alarm event is available, with no redundant
  *   `Alarm Queue` button.
@@ -3969,6 +3976,10 @@ export function assessGlobalActiveAlarmBanner(
     failures.push(`raised ${obs.newPageErrors} new viewer-page JS error(s)`);
   }
 
+  if (obs.requirePostOccupancyMultiPillMode && obs.settingsTogglePresent === false) {
+    failures.push("toggle-alarm-banner missing from Navbar Settings menu");
+  }
+
   if (!obs.bannerVisible) {
     return {
       passed: failures.length === 0,
@@ -3979,17 +3990,38 @@ export function assessGlobalActiveAlarmBanner(
       failures,
       summary: [
         "bannerVisible=false (brief live alarm already cleared before DOM capture; non-blocking)",
+        ...(obs.settingsTogglePresent !== undefined ? [`settingsToggle(present=${obs.settingsTogglePresent})`] : []),
         ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
         ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
       ].join("; "),
     };
   }
 
-  const eventMode = Boolean(obs.openEventBtnVisible) || Boolean(obs.requireEventDetailsMode);
+  const postOccupancyMode = Boolean(obs.requirePostOccupancyMultiPillMode);
+  const eventMode = postOccupancyMode || Boolean(obs.openEventBtnVisible) || Boolean(obs.requireEventDetailsMode);
   if (eventMode) {
     let openEventOk = true;
     let openLaneOk = true;
-    if (obs.openEventBtnVisible) {
+    if (postOccupancyMode) {
+      if (!obs.openEventBtnVisible) {
+        failures.push("global-alarm-open-event-btn (/event-details pill) not visible on post-occupancy global-active-alarm-banner");
+        openEventOk = false;
+      } else if (obs.openEventHref !== undefined && !isRelativeEventDetailsHref(obs.openEventHref)) {
+        failures.push(`global-alarm-open-event-btn href invalid: ${String(obs.openEventHref)}`);
+        openEventOk = false;
+      }
+      if (obs.openLaneBtnVisible) {
+        failures.push("legacy global-alarm-open-lane-btn (Watch Live) must not appear on v4.5.7+ post-occupancy alarm banner");
+        openLaneOk = false;
+      }
+      if (obs.pillCount !== undefined && obs.pillCount < 1) {
+        failures.push(`expected >= 1 clickable alarm pill, observed ${obs.pillCount}`);
+        openEventOk = false;
+      }
+      if (obs.settingsToggleHidesBanner === false) {
+        failures.push("disabling toggle-alarm-banner in Settings did not hide global-active-alarm-banner");
+      }
+    } else if (obs.openEventBtnVisible) {
       if (obs.openEventHref !== undefined && !isRelativeEventDetailsHref(obs.openEventHref)) {
         failures.push(`global-alarm-open-event-btn href invalid: ${String(obs.openEventHref)}`);
         openEventOk = false;
@@ -4010,7 +4042,7 @@ export function assessGlobalActiveAlarmBanner(
     }
     const openQueueOk = !obs.openQueueBtnVisible;
     if (!openQueueOk) {
-      failures.push("redundant global-alarm-open-queue-btn must not appear in two-phase Event Details banner mode");
+      failures.push("redundant global-alarm-open-queue-btn must not appear in Event Details banner mode");
     }
     return {
       passed: failures.length === 0,
@@ -4024,6 +4056,10 @@ export function assessGlobalActiveAlarmBanner(
         `openEvent(visible=${Boolean(obs.openEventBtnVisible)},href=${String(obs.openEventHref ?? "n/a")},ok=${openEventOk})`,
         `openLane(visible=${obs.openLaneBtnVisible},href=${String(obs.openLaneHref ?? "n/a")},ok=${openLaneOk})`,
         `openQueue(visible=${obs.openQueueBtnVisible},ok=${openQueueOk})`,
+        ...(obs.pillCount !== undefined ? [`pills=${obs.pillCount}`] : []),
+        ...(obs.settingsTogglePresent !== undefined
+          ? [`settingsToggle(present=${obs.settingsTogglePresent},hidesBanner=${String(obs.settingsToggleHidesBanner ?? "n/a")})`]
+          : []),
         ...(obs.newPageErrors !== undefined ? [`newPageErrors=${obs.newPageErrors}`] : []),
         ...(failures.length > 0 ? [`failures=${failures.join(" | ")}`] : []),
       ].join("; "),
