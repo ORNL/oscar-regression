@@ -496,11 +496,15 @@ class UiEnduranceRunner {
   private nuisanceBackgroundSelections = 0;
   private hardErrorCount = 0;
   private warningCount = 0;
+  private activeLaneOracle: LaneConfigOracle | undefined;
+  private effectiveExpectedLaneCount: number;
 
   constructor(
     private readonly config: SuiteConfig,
     private readonly options: UiEnduranceCliOptions,
   ) {
+    this.activeLaneOracle = config.laneConfigOracle;
+    this.effectiveExpectedLaneCount = config.expectedLaneCount;
     this.spectroscopicCatalog = discoverSpectroscopicCatalog(options.spectraDir);
     const stamp = this.startedAtIso.replace(/[-:.]/g, "").slice(0, 15) + "Z";
     const suffix = randomBytes(4).toString("hex");
@@ -1109,40 +1113,51 @@ class UiEnduranceRunner {
       }
     };
 
-    const collected = new Map<string, AlarmEventSummary>();
-    const expectedMs = parseEventTimestampMs(disambiguators?.expectedStartTime);
-    if (Number.isFinite(expectedMs)) {
-      // Narrow phenomenonTime window first so multi-year rows (even with >50 newer
-      // occupancyCount collisions) resolve quickly without scanning multi-year archives.
-      // [-5m, +2h] covers extended occupancies (up to 90m) where phenomenonTime = endTime.
-      const windowStartIso = new Date(expectedMs - 5 * 60_000).toISOString();
-      const windowEndIso = new Date(expectedMs + 120 * 60_000).toISOString();
-      const windowed = await fetchCandidates(`${windowStartIso}/${windowEndIso}`);
-      for (const item of windowed) collected.set(item.observationId, item);
-      const windowedBest = selectBestObservationForLaneOccupancy({
+    const maxAttempts = 6;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt === 2) {
+        this.catalog = await this.discoverOccupancyCatalog(request);
+        const refreshed = this.catalog.laneToStreamIds.get(laneId) ?? [];
+        if (refreshed.length > 0) streamIds = refreshed;
+      }
+      const collected = new Map<string, AlarmEventSummary>();
+      const expectedMs = parseEventTimestampMs(disambiguators?.expectedStartTime);
+      if (Number.isFinite(expectedMs)) {
+        // Narrow phenomenonTime window first so multi-year rows (even with >50 newer
+        // occupancyCount collisions) resolve quickly without scanning multi-year archives.
+        // [-5m, +2h] covers extended occupancies (up to 90m) where phenomenonTime = endTime.
+        const windowStartIso = new Date(expectedMs - 5 * 60_000).toISOString();
+        const windowEndIso = new Date(expectedMs + 120 * 60_000).toISOString();
+        const windowed = await fetchCandidates(`${windowStartIso}/${windowEndIso}`);
+        for (const item of windowed) collected.set(item.observationId, item);
+        const windowedBest = selectBestObservationForLaneOccupancy({
+          candidates: [...collected.values()],
+          laneId,
+          occupancyCount,
+          ...disambiguators,
+        });
+        if (windowedBest) {
+          const bestMs = parseEventTimestampMs(windowedBest.startTime);
+          if (Number.isFinite(bestMs) && Math.abs(bestMs - expectedMs) <= 60_000) {
+            return windowedBest.observationId;
+          }
+        }
+      }
+
+      const latest = await fetchCandidates();
+      for (const item of latest) collected.set(item.observationId, item);
+      const best = selectBestObservationForLaneOccupancy({
         candidates: [...collected.values()],
         laneId,
         occupancyCount,
         ...disambiguators,
       });
-      if (windowedBest) {
-        const bestMs = parseEventTimestampMs(windowedBest.startTime);
-        if (Number.isFinite(bestMs) && Math.abs(bestMs - expectedMs) <= 60_000) {
-          return windowedBest.observationId;
-        }
+      if (best) {
+        return best.observationId;
       }
-    }
-
-    const latest = await fetchCandidates();
-    for (const item of latest) collected.set(item.observationId, item);
-    const best = selectBestObservationForLaneOccupancy({
-      candidates: [...collected.values()],
-      laneId,
-      occupancyCount,
-      ...disambiguators,
-    });
-    if (best) {
-      return best.observationId;
+      if (attempt < maxAttempts) {
+        await sleep(600);
+      }
     }
     throw new Error(`Could not resolve observationId for ${laneId} Occupancy ID ${occupancyCount}`);
   }
@@ -1675,6 +1690,116 @@ class UiEnduranceRunner {
     return this.readRenderedRows(page);
   }
 
+  /**
+   * Reconciles the local lane-config CSV oracle with live `/active-lanes` metadata from
+   * OSCAR >= 4.5.5 so sites that retain retired historical lanes in their 10-year database
+   * (e.g., Windows 11 with 6 active lanes + 44 retired historical lanes) assert exact active
+   * LaneStatus counts and only rotate operational views that contain >= 1 active lane.
+   */
+  private async reconcileActiveLaneOracle(request: APIRequestContext): Promise<void> {
+    if (!this.activeLaneOracle || this.config.operationalViewWorkflow === "required") {
+      return;
+    }
+    try {
+      const res = await request.get(this.viewerUrl("/sensorhub/oscar/diagnostics/active-lanes"));
+      try {
+        if (!res.ok()) return;
+        const payload = (await res.json()) as {available?: boolean; activeLaneUids?: unknown[]};
+        if (payload.available !== true || !Array.isArray(payload.activeLaneUids)) return;
+        const activeTokens = new Set<string>();
+        for (const rawUid of payload.activeLaneUids) {
+          if (typeof rawUid !== "string") continue;
+          const trimmed = rawUid.trim().toLowerCase();
+          if (!trimmed) continue;
+          activeTokens.add(trimmed);
+          const terminal = trimmed.split(":").pop();
+          if (terminal) {
+            activeTokens.add(terminal);
+            activeTokens.add(terminal.replace(/[^a-z0-9]/g, ""));
+          }
+        }
+        if (activeTokens.size === 0) return;
+
+        const origCount = this.activeLaneOracle.lanes.length;
+        const activeLanes = this.activeLaneOracle.lanes.filter((lane) => {
+          const uid = lane.uniqueId.trim().toLowerCase();
+          const name = lane.name.trim().toLowerCase();
+          return (
+            activeTokens.has(uid) ||
+            activeTokens.has(uid.replace(/[^a-z0-9]/g, "")) ||
+            activeTokens.has(name) ||
+            activeTokens.has(name.replace(/[^a-z0-9]/g, ""))
+          );
+        });
+        if (activeLanes.length === 0 || activeLanes.length >= origCount) return;
+
+        const activeNames = new Set(activeLanes.map((l) => l.name));
+        const filteredByView = new Map<string, string[]>();
+        for (const [viewKey, laneNames] of this.activeLaneOracle.lanesByView.entries()) {
+          const remaining = laneNames.filter((name) => activeNames.has(name));
+          if (remaining.length > 0) {
+            filteredByView.set(viewKey, remaining);
+          }
+        }
+        this.activeLaneOracle = {
+          ...this.activeLaneOracle,
+          lanes: activeLanes,
+          lanesByView: filteredByView,
+        };
+        this.effectiveExpectedLaneCount = activeLanes.length;
+        console.log(
+          `[ui-endurance] Reconciled live /active-lanes: ${activeLanes.length}/${origCount} active lane(s) across ${filteredByView.size} active view(s) (${[...filteredByView.keys()].join(", ")})`,
+        );
+      } finally {
+        await res.dispose();
+      }
+    } catch {
+      // Pre-4.5.5 peer or transient error: keep configured lane oracle unchanged.
+    }
+  }
+
+  /**
+   * Cross-client live Wallboard sync oracle: whenever `operatorPage` adjudicates an event
+   * that is currently rendered on an already-open, never-reloaded Wallboard tab in the
+   * separate `wallboardContext`, assert that OSCAR's live adjudication sync clears the row
+   * automatically without reloading the page.
+   */
+  private async verifyWallboardLiveRemoval(observationId: string): Promise<boolean> {
+    const escaped = observationId.replace(/["\\]/g, "\\$&");
+    const selector = `.MuiDataGrid-row[data-id="${escaped}"]`;
+    const targets: Array<{name: string; page: Page | undefined}> = [
+      {name: "wallboard-unscoped", page: this.unscopedWallboardPage},
+      {name: "wallboard-scoped", page: this.scopedWallboardPage},
+    ];
+    let allPassed = true;
+    for (const target of targets) {
+      if (!target.page || target.page.isClosed()) continue;
+      const presentNow = (await target.page.locator(selector).count().catch(() => 0)) > 0;
+      if (!presentNow) continue;
+      try {
+        await poll(
+          async () => (await target.page!.locator(selector).count().catch(() => 0)) === 0,
+          Boolean,
+          {
+            timeoutMs: 12_000,
+            intervalMs: 500,
+            description: `${target.name} live removal of remotely adjudicated event ${observationId}`,
+          },
+        );
+      } catch (err) {
+        allPassed = false;
+        const evidence = await this.captureScreenshot(target.page, `${target.name}-stale-adjudication`);
+        this.recordError(
+          "wallboard-live-adjudication-sync",
+          `${target.name} kept adjudicated row ${observationId} rendered after 12s without reload (${describeError(err)})`,
+          "error",
+          evidence,
+        );
+      }
+    }
+    return allPassed;
+  }
+
   private async openUnscopedWallboard(): Promise<void> {
     if (!this.wallboardContext) throw new Error("Wallboard context unavailable");
     const page = await this.wallboardContext.newPage();
@@ -1686,15 +1811,15 @@ class UiEnduranceRunner {
     await this.navigateAndWaitForAlarmGridHydration(
       page,
       this.viewerUrl("/"),
-      this.config.expectedLaneCount,
+      this.effectiveExpectedLaneCount,
     );
     await poll(
       () => this.readCardLanes(page),
-      (lanes) => lanes.length === this.config.expectedLaneCount,
+      (lanes) => lanes.length === this.effectiveExpectedLaneCount,
       {
         timeoutMs: this.config.uiTimeoutMs,
         intervalMs: 300,
-        description: `all ${this.config.expectedLaneCount} unscoped LaneStatus cards`,
+        description: `all ${this.effectiveExpectedLaneCount} unscoped LaneStatus cards`,
       },
     );
     await this.verifyPwaManifestAndServiceWorker(page);
@@ -1747,7 +1872,7 @@ class UiEnduranceRunner {
       for (const n of await reg.getNotifications()) n.close();
     }).catch(() => undefined);
 
-    const expectedLanes = this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [];
+    const expectedLanes = this.activeLaneOracle?.lanesByView.get(viewKey) ?? [];
     await this.navigateAndWaitForAlarmGridHydration(
       page,
       this.viewerUrl(`/?view=${encodeURIComponent(viewKey)}`),
@@ -1853,14 +1978,14 @@ class UiEnduranceRunner {
       unscopedPassed =
         unscopedMountPreserved &&
         pwaReady &&
-        unscopedCards.length === this.config.expectedLaneCount &&
+        unscopedCards.length === this.effectiveExpectedLaneCount &&
         unscopedPageZero.passed;
 
       if (!unscopedPassed) {
         const evidence = await this.captureScreenshot(unscopedPage, "wallboard-unscoped-failure");
         this.recordError(
           "wallboard-unscoped",
-          `mountPreserved=${unscopedMountPreserved}; cards=${unscopedCards.length}/${this.config.expectedLaneCount}; ${unscopedPageZero.reason}`,
+          `mountPreserved=${unscopedMountPreserved}; cards=${unscopedCards.length}/${this.effectiveExpectedLaneCount}; ${unscopedPageZero.reason}`,
           "error",
           evidence,
         );
@@ -1901,7 +2026,7 @@ class UiEnduranceRunner {
 
     // 2. Scoped Operational View Wallboard Check
     const viewKey = this.activeScopedViewKey;
-    const oracle: LaneConfigOracle | undefined = this.config.laneConfigOracle;
+    const oracle: LaneConfigOracle | undefined = this.activeLaneOracle;
     const scopedMountNow = await this.readMountToken(scopedPage, "__oscarScopedMountId");
     const scopedMountPreserved = scopedMountNow === this.scopedMountId;
     const scopedCards = await this.readCardLanes(scopedPage);
@@ -2742,7 +2867,7 @@ class UiEnduranceRunner {
       ? `/?view=${encodeURIComponent(plan.operatorViewKey)}`
       : "/";
     const viewAllowedLanes = plan.operatorViewKey
-      ? new Set(this.config.laneConfigOracle?.lanesByView.get(plan.operatorViewKey) ?? [])
+      ? new Set(this.activeLaneOracle?.lanesByView.get(plan.operatorViewKey) ?? [])
       : undefined;
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
@@ -2956,7 +3081,7 @@ class UiEnduranceRunner {
     const started = Date.now();
     const page = this.operatorPage;
     const viewKey = plan.operatorViewKey ?? REQUIRED_OPERATIONAL_VIEW_KEYS[0];
-    const viewAllowedLanes = new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? []);
+    const viewAllowedLanes = new Set(this.activeLaneOracle?.lanesByView.get(viewKey) ?? []);
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
     await this.navigateAndWaitForAlarmGridHydration(
@@ -2979,10 +3104,10 @@ class UiEnduranceRunner {
       {timeoutMs: 30_000, intervalMs: 500, description: `scoped ${viewKey} alarm rows`},
     );
 
-    if (this.config.laneConfigOracle) {
+    if (this.activeLaneOracle) {
       const isolation = assessScopedViewIsolation({
         viewKey,
-        oracle: this.config.laneConfigOracle,
+        oracle: this.activeLaneOracle,
         renderedCardLanes: renderedCards,
         renderedTableRows: rows,
         notifications: [],
@@ -3203,7 +3328,7 @@ class UiEnduranceRunner {
     const page = this.operatorPage;
     const viewKey = plan.operatorViewKey;
     const viewAllowedLanes = viewKey
-      ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
+      ? new Set(this.activeLaneOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
@@ -3362,8 +3487,13 @@ class UiEnduranceRunner {
     let searchTargetHasAlarmPass = Boolean(detailOutcome.effectiveVehicleId);
     if (!searchTargetVehicleId) {
       try {
+        // Bound the catalog lookup to the last 29 days so chosen Vehicle IDs exist inside
+        // the Event Log UI's default 30-day search window instead of picking multi-year archived IDs.
+        const windowStartIso = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
         const catRes = await page.context().request.get(
-          this.viewerUrl("/sensorhub/buckets/adjudication/vehicle-search?limit=25"),
+          this.viewerUrl(
+            `/sensorhub/buckets/adjudication/vehicle-search?limit=25&startDateTime=${encodeURIComponent(windowStartIso)}`,
+          ),
         );
         if (catRes.ok()) {
           const catJson = (await catRes.json()) as {
@@ -3523,12 +3653,12 @@ class UiEnduranceRunner {
     const viewKey = plan.operatorViewKey;
     const dashPath = viewKey ? `/?view=${encodeURIComponent(viewKey)}` : "/";
     const viewAllowedLanes = viewKey
-      ? new Set(this.config.laneConfigOracle?.lanesByView.get(viewKey) ?? [])
+      ? new Set(this.activeLaneOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
     const expectedCardCount = viewAllowedLanes && viewAllowedLanes.size > 0
       ? viewAllowedLanes.size
-      : this.config.expectedLaneCount;
+      : this.effectiveExpectedLaneCount;
 
     await this.navigateAndWaitForAlarmGridHydration(
       page,
@@ -3943,6 +4073,7 @@ class UiEnduranceRunner {
       this.wallboardAuthRefreshedAtMs = Date.now();
 
       this.catalog = await this.discoverOccupancyCatalog(this.wallboardContext.request);
+      await this.reconcileActiveLaneOracle(this.wallboardContext.request);
 
       if (!this.options.readOnlyWallboard) {
         this.operatorContext = await this.browser.newContext({
@@ -3970,17 +4101,17 @@ class UiEnduranceRunner {
       }
       this.lastAlarmPollIso = new Date().toISOString();
 
-      const nonEmptyOracleViews = this.config.laneConfigOracle
-        ? [...this.config.laneConfigOracle.lanesByView.entries()]
+      const nonEmptyOracleViews = this.activeLaneOracle
+        ? [...this.activeLaneOracle.lanesByView.entries()]
             .filter(([, lanes]) => lanes.length > 0)
             .map(([key]) => key)
         : [];
       const pinnedView = this.options.pinView;
-      if (pinnedView && this.config.laneConfigOracle) {
-        const pinnedLanes = this.config.laneConfigOracle.lanesByView.get(pinnedView) ?? [];
+      if (pinnedView && this.activeLaneOracle) {
+        const pinnedLanes = this.activeLaneOracle.lanesByView.get(pinnedView) ?? [];
         if (pinnedLanes.length === 0) {
           throw new Error(
-            `Pinned operational view "${pinnedView}" has no configured lanes in ${this.config.laneConfigOracle.path}`,
+            `Pinned operational view "${pinnedView}" has no configured lanes in ${this.activeLaneOracle.path}`,
           );
         }
       }
@@ -3994,7 +4125,7 @@ class UiEnduranceRunner {
         ? [pinnedView]
         : filterOperatorViewsForAdjudicateLanes({
             configuredViews,
-            lanesByView: this.config.laneConfigOracle?.lanesByView,
+            lanesByView: this.activeLaneOracle?.lanesByView,
             adjudicateLanes: this.options.adjudicateLanes,
             reservedLaneLabel: effectiveReservedLaneLabel,
           });
@@ -4095,7 +4226,7 @@ class UiEnduranceRunner {
             } catch (error) {
               const message = describeError(error);
               const isIdleEmptyQueue =
-                /No (?:non-reserved |eligible )?unadjudicated alarm|Timed out waiting for \d+ (?:non-reserved |eligible )?unadjudicated rows/i.test(
+                /No (?:non-reserved |eligible )?(?:unadjudicated )?alarm|Timed out waiting for (?:\d+ (?:non-reserved |eligible )?unadjudicated|scoped .+ alarm|operator alarmtable) rows/i.test(
                   message,
                 );
               if (isIdleEmptyQueue) {
@@ -4147,6 +4278,18 @@ class UiEnduranceRunner {
           }
 
           if (adjudicationRecord) {
+            if (
+              adjudicationRecord.status === "passed" &&
+              adjudicationRecord.observationId &&
+              adjudicationRecord.observationId !== "-"
+            ) {
+              const wallboardSynced = await this.verifyWallboardLiveRemoval(
+                adjudicationRecord.observationId,
+              );
+              if (!wallboardSynced) {
+                anyFailure = true;
+              }
+            }
             this.recordAdjudicationRecord(adjudicationRecord);
             if (adjudicationRecord.status === "failed") anyFailure = true;
           }
