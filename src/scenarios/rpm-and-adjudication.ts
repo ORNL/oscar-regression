@@ -1935,37 +1935,58 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     try {
       await isolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
       const targetObsId = alarmArtifacts?.observationId ?? "";
+      const hasWallboardRowForObsId = async (obsId: string): Promise<string | null> =>
+        isolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
+          (els, target) => {
+            for (const el of els) {
+              const id = el.getAttribute("data-id") ?? "";
+              if (id === target || id.endsWith(`\u001f${target}`)) {
+                return id;
+              }
+            }
+            return null;
+          },
+          obsId,
+        ).catch(() => null);
+
+      let matchedWallboardRowId = "";
       if (targetObsId) {
-        const escaped = targetObsId.replace(/["\\]/g, "\\$&");
-        wallboardObservationSelector = `.MuiDataGrid-row[data-id="${escaped}"]`;
-        wallboardSawAlarmBeforeAdjudication = await poll(
-          async () => (await isolatedWallboard.page.locator(wallboardObservationSelector).count().catch(() => 0)) > 0,
-          Boolean,
+        matchedWallboardRowId = (await poll(
+          () => hasWallboardRowForObsId(targetObsId),
+          (id) => Boolean(id),
           {timeoutMs: 12_000, intervalMs: 400, description: `isolated wallboard sees live alarm ${targetObsId}`},
-        ).catch(() => false);
+        ).catch(() => "")) ?? "";
+        wallboardSawAlarmBeforeAdjudication = Boolean(matchedWallboardRowId);
       }
       if (!wallboardSawAlarmBeforeAdjudication) {
-        // Fallback match by lane + occupancyCount row text when alarmArtifacts was unavailable
-        const laneOccMatch = async () => {
-          const rows = isolatedWallboard.page.locator(".MuiDataGrid-row");
-          const count = await rows.count().catch(() => 0);
-          for (let i = 0; i < count; i++) {
-            const text = await rows.nth(i).innerText().catch(() => "");
-            if (text.includes(this.config.testLaneLabel) && text.includes(String(occupancyCount))) {
-              const rowId = await rows.nth(i).getAttribute("data-id").catch(() => null);
-              if (rowId) {
-                wallboardObservationSelector = `.MuiDataGrid-row[data-id="${rowId.replace(/["\\]/g, "\\$&")}"]`;
+        // Fallback match by exact Lane ID cell + exact Occupancy ID cell (never substring on dates!)
+        const laneOccMatch = async (): Promise<string | null> =>
+          isolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
+            (els, args) => {
+              for (const el of els) {
+                const lanePrimary = el.querySelector('[data-field="laneId"] .alarm-cell-primary');
+                const laneCell = el.querySelector('[data-field="laneId"]');
+                const occPrimary = el.querySelector('[data-field="occupancyCount"] .alarm-cell-primary');
+                const occCell = el.querySelector('[data-field="occupancyCount"]');
+                const laneText = (lanePrimary?.textContent || laneCell?.textContent || "").trim();
+                const occText = (occPrimary?.textContent || occCell?.textContent || "").trim();
+                if (laneText === args.lane && occText === args.occ) {
+                  return el.getAttribute("data-id") ?? "";
+                }
               }
-              return true;
-            }
-          }
-          return false;
-        };
-        wallboardSawAlarmBeforeAdjudication = await poll(
+              return null;
+            },
+            {lane: this.config.testLaneLabel, occ: String(occupancyCount)},
+          ).catch(() => null);
+        matchedWallboardRowId = (await poll(
           laneOccMatch,
-          Boolean,
+          (id) => Boolean(id),
           {timeoutMs: 12_000, intervalMs: 400, description: `isolated wallboard sees ${this.config.testLaneLabel}#${occupancyCount}`},
-        ).catch(() => false);
+        ).catch(() => "")) ?? "";
+        wallboardSawAlarmBeforeAdjudication = Boolean(matchedWallboardRowId);
+      }
+      if (matchedWallboardRowId) {
+        wallboardObservationSelector = matchedWallboardRowId;
       }
       await isolatedBanner.page.goto(this.viewerUrl("/event-log"), {waitUntil: "domcontentloaded"}).catch(() => undefined);
       await isolatedWallboard.page.bringToFront().catch(() => undefined);
@@ -2017,7 +2038,11 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
           };
         }
         const removedFromWallboard = await poll(
-          async () => (await isolatedWallboard.page.locator(wallboardObservationSelector).count().catch(() => 1)) === 0,
+          async () =>
+            isolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
+              (els, targetRowId) => els.every((el) => el.getAttribute("data-id") !== targetRowId),
+              wallboardObservationSelector,
+            ).catch(() => false),
           Boolean,
           {timeoutMs: 12_000, intervalMs: 400, description: "isolated Wallboard live removal within 12s without reload"},
         ).catch(() => false);

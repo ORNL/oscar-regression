@@ -449,10 +449,16 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
           target: `${this.config.testLaneLabel}:${emlOccCount}`,
           expected: "independent never-reloaded Wallboard context clears or suppresses EML Code 9999 auto-adjudicated row within 12 s",
         }, async () => {
-          const escaped = emlObsId.replace(/["\\]/g, "\\$&");
-          const rowSelector = `.MuiDataGrid-row[data-id="${escaped}"]`;
           const clearedWithoutReload = await poll(
-            async () => (await emlIsolatedWallboard.page.locator(rowSelector).count().catch(() => 1)) === 0,
+            async () =>
+              emlIsolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
+                (els, targetObsId) =>
+                  els.every((el) => {
+                    const id = el.getAttribute("data-id") ?? "";
+                    return id !== targetObsId && !id.endsWith(`\u001f${targetObsId}`);
+                  }),
+                emlObsId,
+              ).catch(() => false),
             Boolean,
             {
               timeoutMs: 12_000,
