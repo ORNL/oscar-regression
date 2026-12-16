@@ -1923,37 +1923,116 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     const firstVehicleId = `REG-${this.reporter.runId.slice(-12)}`;
     const firstNotes = `Regression ${this.reporter.runId.slice(-12)}`;
 
-    await this.check({
-      scenario: "adjudication", category: "adjudication", action: "adjudicate alarm",
-      target: this.config.testLaneLabel, expected: "full Code 9 adjudication with vehicle ID, inspection, notes, confirmation, and audit log succeeds",
-    }, async () => {
-      await page.getByRole("textbox", {name: "Vehicle ID", exact: true}).fill(firstVehicleId);
-      await this.selectMui(page, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
-      await this.selectMui(page, "Secondary Inspection", "NONE");
-      await page.getByLabel("Notes").fill(firstNotes);
-      await page.getByRole("button", {name: "Submit", exact: true}).click();
-      const confirm = page.getByRole("dialog", {name: /Confirm Adjudication Submission/i});
-      await confirm.waitFor();
-      await confirm.getByRole("button", {name: /Confirm & Submit/i}).click();
-      await page.getByText(/Adjudication successful for Occupancy ID/i).waitFor({timeout: 60_000});
-      await page.getByText("Logged Adjudications", {exact: true}).waitFor();
-      await page.reload({waitUntil: "domcontentloaded"});
-      await page.getByText("Logged Adjudications", {exact: true}).waitFor();
-      const body = await poll(
-        () => page.locator("body").innerText(),
-        (value) => value.includes(firstVehicleId) && value.includes(firstNotes),
-        {timeoutMs: 30_000, intervalMs: 500, description: "submitted adjudication values after reload"},
-      ).catch(() => page.locator("body").innerText());
-      const vehiclePersisted = body.includes(firstVehicleId);
-      const notesPersisted = body.includes(firstNotes);
-      const codePersisted = /Code 9/i.test(body);
-      const inspectionPersisted = /\bNone\b/i.test(body);
-      const persisted = vehiclePersisted && notesPersisted && codePersisted && inspectionPersisted;
-      return {
-        passed: persisted,
-        observed: `confirmed submission succeeded; reloaded vehicle=${vehiclePersisted}; notes=${notesPersisted}; code9=${codePersisted}; inspection=${inspectionPersisted}`,
-      };
-    });
+    // Open an independent second BrowserContext (separate cookies/storage/BroadcastChannel)
+    // pinned on the Dashboard Wallboard without reloading so we verify cross-workstation live
+    // removal via /sensorhub/oscar/diagnostics/adjudication-events?since=<rev> (#133).
+    const isolatedWallboard = await this.browser.openIsolatedOscarContext();
+    let wallboardSawAlarmBeforeAdjudication = false;
+    let wallboardObservationSelector = "";
+    const bannerTab = await isolatedWallboard.context.newPage();
+    try {
+      await isolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
+      const targetObsId = alarmArtifacts?.observationId ?? "";
+      if (targetObsId) {
+        const escaped = targetObsId.replace(/["\\]/g, "\\$&");
+        wallboardObservationSelector = `.MuiDataGrid-row[data-id="${escaped}"]`;
+        wallboardSawAlarmBeforeAdjudication = await poll(
+          async () => (await isolatedWallboard.page.locator(wallboardObservationSelector).count().catch(() => 0)) > 0,
+          Boolean,
+          {timeoutMs: 12_000, intervalMs: 400, description: `isolated wallboard sees live alarm ${targetObsId}`},
+        ).catch(() => false);
+      }
+      if (!wallboardSawAlarmBeforeAdjudication) {
+        // Fallback match by lane + occupancyCount row text when alarmArtifacts was unavailable
+        const laneOccMatch = async () => {
+          const rows = isolatedWallboard.page.locator(".MuiDataGrid-row");
+          const count = await rows.count().catch(() => 0);
+          for (let i = 0; i < count; i++) {
+            const text = await rows.nth(i).innerText().catch(() => "");
+            if (text.includes(this.config.testLaneLabel) && text.includes(String(occupancyCount))) {
+              const rowId = await rows.nth(i).getAttribute("data-id").catch(() => null);
+              if (rowId) {
+                wallboardObservationSelector = `.MuiDataGrid-row[data-id="${rowId.replace(/["\\]/g, "\\$&")}"]`;
+              }
+              return true;
+            }
+          }
+          return false;
+        };
+        wallboardSawAlarmBeforeAdjudication = await poll(
+          laneOccMatch,
+          Boolean,
+          {timeoutMs: 12_000, intervalMs: 400, description: `isolated wallboard sees ${this.config.testLaneLabel}#${occupancyCount}`},
+        ).catch(() => false);
+      }
+      await bannerTab.goto(this.viewerUrl("/event-log"), {waitUntil: "domcontentloaded"}).catch(() => undefined);
+
+      await this.check({
+        scenario: "adjudication", category: "adjudication", action: "adjudicate alarm",
+        target: this.config.testLaneLabel, expected: "full Code 9 adjudication with vehicle ID, inspection, notes, confirmation, and audit log succeeds",
+      }, async () => {
+        await page.getByRole("textbox", {name: "Vehicle ID", exact: true}).fill(firstVehicleId);
+        await this.selectMui(page, "Adjudicate", "Code 9: Authorized Test, Maintenance, or Training Activity");
+        await this.selectMui(page, "Secondary Inspection", "NONE");
+        await page.getByLabel("Notes").fill(firstNotes);
+        await page.getByRole("button", {name: "Submit", exact: true}).click();
+        const confirm = page.getByRole("dialog", {name: /Confirm Adjudication Submission/i});
+        await confirm.waitFor();
+        await confirm.getByRole("button", {name: /Confirm & Submit/i}).click();
+        await page.getByText(/Adjudication successful for Occupancy ID/i).waitFor({timeout: 60_000});
+        await page.getByText("Logged Adjudications", {exact: true}).waitFor();
+        await page.reload({waitUntil: "domcontentloaded"});
+        await page.getByText("Logged Adjudications", {exact: true}).waitFor();
+        const body = await poll(
+          () => page.locator("body").innerText(),
+          (value) => value.includes(firstVehicleId) && value.includes(firstNotes),
+          {timeoutMs: 30_000, intervalMs: 500, description: "submitted adjudication values after reload"},
+        ).catch(() => page.locator("body").innerText());
+        const vehiclePersisted = body.includes(firstVehicleId);
+        const notesPersisted = body.includes(firstNotes);
+        const codePersisted = /Code 9/i.test(body);
+        const inspectionPersisted = /\bNone\b/i.test(body);
+        const persisted = vehiclePersisted && notesPersisted && codePersisted && inspectionPersisted;
+        return {
+          passed: persisted,
+          observed: `confirmed submission succeeded; reloaded vehicle=${vehiclePersisted}; notes=${notesPersisted}; code9=${codePersisted}; inspection=${inspectionPersisted}`,
+        };
+      });
+
+      await this.check({
+        scenario: "adjudication",
+        category: "adjudication",
+        action: "verify 2-context cross-workstation Wallboard live removal without reload",
+        target: `${this.config.testLaneLabel}:${occupancyCount}`,
+        expected: "independent never-reloaded Wallboard context removes remotely adjudicated alarm row and clears Global Active Alarm Banner within 12 s",
+      }, async () => {
+        if (!wallboardSawAlarmBeforeAdjudication || !wallboardObservationSelector) {
+          return {
+            passed: false,
+            observed: `isolated Wallboard never observed pre-adjudication row for ${this.config.testLaneLabel}#${occupancyCount}`,
+            evidence: await this.screenshotOnFailure(isolatedWallboard.page, "wallboard-2ctx-pre-missing"),
+          };
+        }
+        const removedFromWallboard = await poll(
+          async () => (await isolatedWallboard.page.locator(wallboardObservationSelector).count().catch(() => 1)) === 0,
+          Boolean,
+          {timeoutMs: 12_000, intervalMs: 400, description: "isolated Wallboard live removal within 12s without reload"},
+        ).catch(() => false);
+        const bannerText = await bannerTab.getByTestId("global-active-alarm-banner").innerText().catch(() => "");
+        const bannerStaleForAdjudicated =
+          bannerText.includes(this.config.testLaneLabel) && bannerText.includes(String(occupancyCount));
+        const passed = removedFromWallboard && !bannerStaleForAdjudicated;
+        const evidence = passed ? "" : await this.screenshotOnFailure(isolatedWallboard.page, "wallboard-2ctx-stale");
+        return {
+          passed,
+          observed: `sawBefore=${wallboardSawAlarmBeforeAdjudication}; removedWithoutReload=${removedFromWallboard}; bannerStale=${bannerStaleForAdjudicated}`,
+          evidence,
+        };
+      });
+    } finally {
+      await bannerTab.close().catch(() => undefined);
+      await isolatedWallboard.context.close().catch(() => undefined);
+    }
 
     await this.check({
       scenario: "adjudication",

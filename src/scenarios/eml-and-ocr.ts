@@ -343,7 +343,10 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
     let releaseHasMarker = false;
     let releaseAdjCommandId = "";
 
-    for (let attempt = 1; attempt <= 3 && !releaseHasMarker; attempt++) {
+    const emlIsolatedWallboard = await this.browser.openIsolatedOscarContext();
+    try {
+      await emlIsolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
+      for (let attempt = 1; attempt <= 3 && !releaseHasMarker; attempt++) {
       const beforeIdle = await this.emulator.waitForStatus(
         this.config.testRpmId,
         status => status.connected_clients >= 1 && status.state === "IDLE",
@@ -434,6 +437,41 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
         );
         break;
       }
+      }
+
+      if (releaseHasMarker && releaseEventId && releaseTrigger) {
+        const emlObsId = releaseEventId;
+        const emlOccCount = releaseTrigger.occupancyCount;
+        await this.check({
+          scenario: "eml-auto-adjudication",
+          category: "eml",
+          action: "verify 2-context Wallboard live removal of EML Code 9999 event without reload",
+          target: `${this.config.testLaneLabel}:${emlOccCount}`,
+          expected: "independent never-reloaded Wallboard context clears or suppresses EML Code 9999 auto-adjudicated row within 12 s",
+        }, async () => {
+          const escaped = emlObsId.replace(/["\\]/g, "\\$&");
+          const rowSelector = `.MuiDataGrid-row[data-id="${escaped}"]`;
+          const clearedWithoutReload = await poll(
+            async () => (await emlIsolatedWallboard.page.locator(rowSelector).count().catch(() => 1)) === 0,
+            Boolean,
+            {
+              timeoutMs: 12_000,
+              intervalMs: 400,
+              description: `isolated Wallboard live removal of EML Code 9999 event ${emlObsId}`,
+            },
+          ).catch(() => false);
+          const evidence = clearedWithoutReload
+            ? ""
+            : await this.screenshotOnFailure(emlIsolatedWallboard.page, "eml-wallboard-2ctx-stale");
+          return {
+            passed: clearedWithoutReload,
+            observed: `eventId=${emlObsId}; occupancy=${emlOccCount}; clearedWithoutReload=${clearedWithoutReload}`,
+            evidence,
+          };
+        });
+      }
+    } finally {
+      await emlIsolatedWallboard.context.close().catch(() => undefined);
     }
 
     // Let any already-started scheduled occupancy finish cleanly before stopping the RPM, then
