@@ -2106,7 +2106,22 @@ async function runOfflineLaneBulkDialogResilienceCheck(
 
     await page.route(commandRoutePattern, commandInterceptor);
 
-    await chosenCheckbox.check({timeout: 8_000});
+    try {
+      await chosenCheckbox.check({timeout: 8_000});
+    } catch (checkErr) {
+      if (!/Clicking the checkbox did not change its state/i.test(describeError(checkErr))) {
+        throw checkErr;
+      }
+      await sleep(200);
+      if (!(await chosenCheckbox.isChecked().catch(() => false))) {
+        await chosenCheckbox.click({force: true, timeout: 5_000});
+        await poll(
+          () => chosenCheckbox.isChecked().catch(() => false),
+          Boolean,
+          {timeoutMs: 3_000, intervalMs: 150, description: "DataGrid row checkbox checked after retry"},
+        );
+      }
+    }
     const bulkOpenBtn = page.getByRole("button", {name: /Adjudicate 1 selected/i}).first();
     await bulkOpenBtn.waitFor({state: "visible", timeout: 8_000});
     await bulkOpenBtn.click();
