@@ -1934,6 +1934,13 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     let wallboardObservationSelector = "";
     try {
       await isolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
+      const sortNewestBtn = isolatedWallboard.page.getByTestId("toolbar-sort-time-only");
+      if (await sortNewestBtn.isVisible().catch(() => false)) {
+        if ((await sortNewestBtn.getAttribute("aria-pressed").catch(() => null)) !== "true") {
+          await sortNewestBtn.click().catch(() => undefined);
+          await isolatedWallboard.page.waitForTimeout(300);
+        }
+      }
       const targetObsId = alarmArtifacts?.observationId ?? "";
       const hasWallboardRowForObsId = async (obsId: string): Promise<string | null> =>
         isolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
@@ -1958,7 +1965,7 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
         ).catch(() => "")) ?? "";
         wallboardSawAlarmBeforeAdjudication = Boolean(matchedWallboardRowId);
       }
-      if (!wallboardSawAlarmBeforeAdjudication) {
+      if (!wallboardSawAlarmBeforeAdjudication && !targetObsId) {
         // Fallback match by exact Lane ID cell + exact Occupancy ID cell (never substring on dates!)
         const laneOccMatch = async (): Promise<string | null> =>
           isolatedWallboard.page.locator(".MuiDataGrid-row[data-id]").evaluateAll(
@@ -2455,10 +2462,19 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
         // Now re-adjudicate that same old alarm with Code 3 and Secondary Inspection = COMPLETED
         await page.reload({waitUntil: "domcontentloaded"});
         await page.getByText("Logged Adjudications", {exact: true}).waitFor({timeout: this.config.uiTimeoutMs});
-        await page.getByRole("textbox", {name: "Vehicle ID", exact: true}).fill(oldReAdjVehicleId);
+        await poll(
+          () => page.locator("body").innerText(),
+          (value) => value.includes(oldVehicleId) || value.includes(oldNotes),
+          {timeoutMs: 15_000, intervalMs: 400, description: "prior old-alarm adjudication hydrated before re-adjudicating"},
+        ).catch(() => undefined);
+        const reAdjVehicleInput = page.getByRole("textbox", {name: "Vehicle ID", exact: true});
+        await reAdjVehicleInput.fill(oldReAdjVehicleId);
         await this.selectMui(page, "Adjudicate", "Code 3: Medical Isotope Found");
         await this.selectMui(page, "Secondary Inspection", "COMPLETED");
         await page.getByLabel("Notes").fill(oldReAdjNotes);
+        if ((await reAdjVehicleInput.inputValue().catch(() => "")) !== oldReAdjVehicleId) {
+          await reAdjVehicleInput.fill(oldReAdjVehicleId);
+        }
         await page.getByRole("button", {name: "Submit", exact: true}).click();
         const confirm2 = page.getByRole("dialog", {name: /Confirm Adjudication Submission/i});
         await confirm2.waitFor();
