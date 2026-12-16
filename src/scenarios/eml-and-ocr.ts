@@ -346,6 +346,13 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
     const emlIsolatedWallboard = await this.browser.openIsolatedOscarContext();
     try {
       await emlIsolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
+      const emlSortNewestBtn = emlIsolatedWallboard.page.getByTestId("toolbar-sort-time-only");
+      if (await emlSortNewestBtn.isVisible().catch(() => false)) {
+        if ((await emlSortNewestBtn.getAttribute("aria-pressed").catch(() => null)) !== "true") {
+          await emlSortNewestBtn.click().catch(() => undefined);
+          await emlIsolatedWallboard.page.waitForTimeout(300);
+        }
+      }
       for (let attempt = 1; attempt <= 3 && !releaseHasMarker; attempt++) {
       const beforeIdle = await this.emulator.waitForStatus(
         this.config.testRpmId,
