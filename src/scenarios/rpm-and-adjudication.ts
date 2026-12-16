@@ -1923,13 +1923,15 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
     const firstVehicleId = `REG-${this.reporter.runId.slice(-12)}`;
     const firstNotes = `Regression ${this.reporter.runId.slice(-12)}`;
 
-    // Open an independent second BrowserContext (separate cookies/storage/BroadcastChannel)
-    // pinned on the Dashboard Wallboard without reloading so we verify cross-workstation live
-    // removal via /sensorhub/oscar/diagnostics/adjudication-events?since=<rev> (#133).
+    // Open two independent BrowserContexts (separate cookies/storage/BroadcastChannel):
+    // 1) isolatedWallboard pinned in the foreground on the Dashboard Wallboard (never reloaded)
+    // 2) isolatedBanner pinned in the foreground on /event-log (verifying Global Active Alarm Banner)
+    // Using independent contexts prevents a second tab in the same context from hiding the Wallboard
+    // (document.visibilityState === "hidden") while verifying /adjudication-events?since=<rev> (#133).
     const isolatedWallboard = await this.browser.openIsolatedOscarContext();
+    const isolatedBanner = await this.browser.openIsolatedOscarContext();
     let wallboardSawAlarmBeforeAdjudication = false;
     let wallboardObservationSelector = "";
-    const bannerTab = await isolatedWallboard.context.newPage();
     try {
       await isolatedWallboard.page.locator(".MuiDataGrid-root").waitFor({timeout: this.config.eventTimeoutMs});
       const targetObsId = alarmArtifacts?.observationId ?? "";
@@ -1965,7 +1967,8 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
           {timeoutMs: 12_000, intervalMs: 400, description: `isolated wallboard sees ${this.config.testLaneLabel}#${occupancyCount}`},
         ).catch(() => false);
       }
-      await bannerTab.goto(this.viewerUrl("/event-log"), {waitUntil: "domcontentloaded"}).catch(() => undefined);
+      await isolatedBanner.page.goto(this.viewerUrl("/event-log"), {waitUntil: "domcontentloaded"}).catch(() => undefined);
+      await isolatedWallboard.page.bringToFront().catch(() => undefined);
 
       await this.check({
         scenario: "adjudication", category: "adjudication", action: "adjudicate alarm",
@@ -2018,7 +2021,7 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
           Boolean,
           {timeoutMs: 12_000, intervalMs: 400, description: "isolated Wallboard live removal within 12s without reload"},
         ).catch(() => false);
-        const bannerText = await bannerTab.getByTestId("global-active-alarm-banner").innerText().catch(() => "");
+        const bannerText = await isolatedBanner.page.getByTestId("global-active-alarm-banner").innerText().catch(() => "");
         const bannerStaleForAdjudicated =
           bannerText.includes(this.config.testLaneLabel) && bannerText.includes(String(occupancyCount));
         const passed = removedFromWallboard && !bannerStaleForAdjudicated;
@@ -2030,7 +2033,7 @@ export async function adjudicationAndAlarmTransfer(this: ScenarioRunnerHost): Pr
         };
       });
     } finally {
-      await bannerTab.close().catch(() => undefined);
+      await isolatedBanner.context.close().catch(() => undefined);
       await isolatedWallboard.context.close().catch(() => undefined);
     }
 
