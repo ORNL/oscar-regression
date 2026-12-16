@@ -578,7 +578,9 @@ export async function laneVideo(this: ScenarioRunnerHost): Promise<void> {
         await page.getByTestId(`lane-health-card-${multiLane.name}`).getByRole("link").click();
         await page.waitForURL(/\/lane-view/);
         const video = page.locator("video").first();
-        const nextCameraButton = page.locator("button:has([data-testid='NavigateNextIcon'])").first();
+        const nextCameraButton = page.locator(
+          "[data-testid='next-camera-btn'], button:has([data-testid='NavigateNextIcon']), button[aria-label*='Next camera' i]",
+        ).first();
         const seenStreamKeys = new Set<string>();
         const feeds: MultiCameraFeedObservation[] = [];
 
