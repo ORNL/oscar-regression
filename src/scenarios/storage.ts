@@ -475,6 +475,17 @@ export async function verifyRetainedMediaGallery(this: ScenarioRunnerHost, page:
       ? `&nodeId=${encodeURIComponent(this.config.storageEventNodeId)}` : "";
     await this.goto(page, `/event-details?eventId=${encodeURIComponent(eventId)}${node}`);
     await page.getByTestId("retained-media-gallery").waitFor({timeout: this.config.eventTimeoutMs});
+    let videoDefaultVerified = true;
+    const hasMediaToggle = (await page.getByTestId("retained-media-view-toggle").count()) > 0;
+    if (hasMediaToggle) {
+      const videoVisibleInitially = await page.getByTestId("retained-media-source-video")
+        .isVisible()
+        .catch(() => false);
+      const deferredFramesInVideoMode = frameRequests.length === 0;
+      videoDefaultVerified = videoVisibleInitially && deferredFramesInVideoMode;
+      await page.getByTestId("retained-media-view-pictures").click();
+      await page.getByTestId("retained-media-camera").first().waitFor({timeout: this.config.eventTimeoutMs});
+    }
     const cameras = await page.getByTestId("retained-media-camera").count();
     const thumbnails = await page.getByTestId("retained-media-thumbnail").count();
     if (cameras > 0) {
@@ -512,11 +523,12 @@ export async function verifyRetainedMediaGallery(this: ScenarioRunnerHost, page:
         .some(url => /\/frame-05\.jpg(?:\?|$)/.test(url));
     }
     return {
-      passed: cameras > 0 && thumbnails === cameras * 5 &&
+      passed: videoDefaultVerified && cameras > 0 && thumbnails === cameras * 5 &&
         initialRequests === cameras && peakInFlightFrameRequests > 0 &&
         peakInFlightFrameRequests <= 3 && frameRequests.length === initialRequests + 1 &&
         selectedFrameRequested && selectedFrameLoaded,
-      observed: `${cameras} camera group(s), ${thumbnails} choices, ` +
+      observed: `togglePresent=${hasMediaToggle} (videoDefaultVerified=${videoDefaultVerified}); ` +
+        `${cameras} camera group(s), ${thumbnails} choices, ` +
         `${initialRequests} initial frame request(s), ${frameRequests.length} after selection, ` +
         `peak in-flight=${peakInFlightFrameRequests}, selected requested=${selectedFrameRequested}, ` +
         `selected loaded=${selectedFrameLoaded}`,

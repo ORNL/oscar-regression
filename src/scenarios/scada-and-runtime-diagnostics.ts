@@ -213,4 +213,49 @@ export async function runGelato44DiagnosticsChecks(
       return {passed: assessment.passed, observed: assessment.summary};
     });
   }
+
+  // Background storage-maintenance health endpoint + /health card (OSCAR 4.5.12+):
+  // Verifies that Parquet compaction unwraps SystemDriverDatabase -> OscarTieredObsSystemDatabase
+  // so compaction.available === true alongside storagePressure and retainedMedia.
+  await this.check({
+    scenario: "subsystem-diagnostics",
+    category: "subsystem-diagnostics",
+    action: "verify /sensorhub/oscar/diagnostics/storage-maintenance exposes live compaction, pressure, and retained-media loops",
+    target: "/sensorhub/oscar/diagnostics/storage-maintenance",
+    expected: "HTTP 200 with overallStatus (OK/WARNING/DEGRADED), compaction.available=true, storagePressure.available=true, retainedMedia.available=true, and storage-maintenance-health-card rendered on /health?tab=infrastructure (404 tolerated on pre-4.5.12)",
+  }, async () => {
+    const res = await page.context().request.get(
+      this.viewerUrl("/sensorhub/oscar/diagnostics/storage-maintenance"),
+      {headers: {Accept: "application/json"}},
+    );
+    try {
+      if (res.status() === 404 || res.status() === 405 || res.status() === 501) {
+        return {passed: true, observed: `status=${res.status()} (pre-4.5.12 server, tolerated)`};
+      }
+      const noStore = (res.headers()["cache-control"] ?? "").toLowerCase().includes("no-store");
+      const body = res.ok() ? await res.json() as Record<string, unknown> : null;
+      const overall = typeof body?.overallStatus === "string" ? body.overallStatus : "";
+      const comp = (body?.compaction ?? {}) as Record<string, unknown>;
+      const press = (body?.storagePressure ?? {}) as Record<string, unknown>;
+      const media = (body?.retainedMedia ?? {}) as Record<string, unknown>;
+      const cardVisible = await page.getByTestId("storage-maintenance-health-card")
+        .isVisible()
+        .catch(() => false);
+      const passed = res.status() === 200 &&
+        noStore &&
+        ["OK", "WARNING", "DEGRADED"].includes(overall) &&
+        comp.available === true &&
+        press.available === true &&
+        media.available === true &&
+        cardVisible;
+      const evidence = passed ? "" : await this.screenshotOnFailure(page, "storage-maintenance-health-card");
+      return {
+        passed,
+        observed: `status=${res.status()}; noStore=${noStore}; overall=${overall}; compactionAvail=${String(comp.available)}(cycles=${String(comp.totalCyclesSucceeded)},pending=${String(comp.pendingUncompactedEventFiles)}); pressureAvail=${String(press.available)}; mediaAvail=${String(media.available)}; cardVisible=${cardVisible}`,
+        evidence,
+      };
+    } finally {
+      await res.dispose();
+    }
+  });
 }

@@ -543,6 +543,43 @@ export class BrowserHarness {
     return page;
   }
 
+  /**
+   * Opens a completely isolated second Playwright BrowserContext (separate cookies,
+   * localStorage, and BroadcastChannel — simulating a separate operator workstation)
+   * authenticated to OSCAR and positioned at the root Wallboard.
+   */
+  async openIsolatedOscarContext(): Promise<{context: BrowserContext; page: Page}> {
+    if (!this.browser) throw new Error("Browser harness is not started");
+    const context = await this.browser.newContext({
+      ignoreHTTPSErrors: true,
+      httpCredentials: {
+        username: this.config.oscarUsername,
+        password: this.config.oscarPassword,
+      },
+      viewport: {width: 1600, height: 1000},
+      locale: "en-US",
+    });
+    context.setDefaultTimeout(this.config.uiTimeoutMs);
+    context.setDefaultNavigationTimeout(this.config.uiTimeoutMs);
+    const page = await context.newPage();
+    try {
+      await page.goto(this.config.oscarBaseUrl, {waitUntil: "domcontentloaded"});
+      const username = page.getByLabel("Username");
+      if (await username.isVisible().catch(() => false)) {
+        await username.fill(this.config.oscarUsername);
+        await page.getByLabel("Password").fill(this.config.oscarPassword);
+        await Promise.all([
+          page.waitForURL((url) => !url.pathname.startsWith("/login"), {timeout: this.config.uiTimeoutMs}),
+          page.getByRole("button", {name: "Sign in", exact: true}).click(),
+        ]);
+      }
+      return {context, page};
+    } catch (err) {
+      await context.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
   playwrightBrowser(): Browser {
     if (!this.browser) throw new Error("Browser harness is not started");
     return this.browser;
