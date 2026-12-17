@@ -54,8 +54,10 @@ import {
   resolveAdaptiveCycleSleepMs,
   resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
+  resolveHistoricalScopedViewLanes,
   selectAdjudicationCandidates,
   selectBestObservationForLaneOccupancy,
+  selectRecentInScopeVehicleSearchCandidate,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_PAGE_SIZE,
@@ -3330,6 +3332,11 @@ class UiEnduranceRunner {
     const viewAllowedLanes = viewKey
       ? new Set(this.activeLaneOracle?.lanesByView.get(viewKey) ?? [])
       : undefined;
+    const historicalViewAllowedLanes = resolveHistoricalScopedViewLanes({
+      viewKey,
+      activeLanesByView: this.activeLaneOracle?.lanesByView,
+      fullLanesByView: this.config.laneConfigOracle?.lanesByView,
+    });
     const candidateAllowedLanes = this.getAdjudicationAllowedLanes(viewAllowedLanes);
 
     const effectiveReservedLaneLabel = this.getEffectiveReservedLaneLabel();
@@ -3368,9 +3375,9 @@ class UiEnduranceRunner {
     }
     await page.locator(".MuiDataGrid-row").first().waitFor({timeout: this.config.eventTimeoutMs});
 
-    if (viewKey && viewAllowedLanes) {
+    if (viewKey && historicalViewAllowedLanes && historicalViewAllowedLanes.size > 0) {
       const initialRows = await this.readRenderedRows(page);
-      const leaked = initialRows.filter((r) => !viewAllowedLanes.has(r.laneId));
+      const leaked = initialRows.filter((r) => !historicalViewAllowedLanes.has(r.laneId));
       if (leaked.length > 0) {
         throw new Error(`Scoped /event-log?view=${viewKey} leaked lanes: ${leaked.map((l) => l.laneId).join(",")}`);
       }
@@ -3487,12 +3494,14 @@ class UiEnduranceRunner {
     let searchTargetHasAlarmPass = Boolean(detailOutcome.effectiveVehicleId);
     if (!searchTargetVehicleId) {
       try {
-        // Bound the catalog lookup to the last 29 days so chosen Vehicle IDs exist inside
-        // the Event Log UI's default 30-day search window instead of picking multi-year archived IDs.
-        const windowStartIso = new Date(Date.now() - 29 * 24 * 60 * 60 * 1000).toISOString();
+        // Bound the catalog lookup to the last 29 days using the backend's `startTime` parameter
+        // (and verify pass timestamps client-side) so chosen Vehicle IDs exist inside the Event Log
+        // UI's default 30-day search window instead of picking >30-day archived regression IDs.
+        const windowStartMs = Date.now() - 29 * 24 * 60 * 60 * 1000;
+        const windowStartIso = new Date(windowStartMs).toISOString();
         const catRes = await page.context().request.get(
           this.viewerUrl(
-            `/sensorhub/buckets/adjudication/vehicle-search?limit=25&startDateTime=${encodeURIComponent(windowStartIso)}`,
+            `/sensorhub/buckets/adjudication/vehicle-search?limit=50&startTime=${encodeURIComponent(windowStartIso)}`,
           ),
         );
         if (catRes.ok()) {
@@ -3501,24 +3510,22 @@ class UiEnduranceRunner {
               laneName?: unknown;
               vehicleId?: unknown;
               normalizedVehicleId?: unknown;
+              startTime?: unknown;
+              endTime?: unknown;
+              timestamp?: unknown;
               isAlarm?: unknown;
               gammaAlarm?: unknown;
               neutronAlarm?: unknown;
             }>;
           };
-          const inScopeOcrPass = (catJson.passes ?? []).find((p) => {
-            const lane = String(p.laneName ?? "").trim();
-            const vid = String(p.vehicleId ?? p.normalizedVehicleId ?? "").trim();
-            if (normalizeEnduranceVehicleId(vid).length < 4) return false;
-            return !viewAllowedLanes || viewAllowedLanes.has(lane);
+          const selected = selectRecentInScopeVehicleSearchCandidate({
+            passes: catJson.passes ?? [],
+            allowedLanes: historicalViewAllowedLanes ?? viewAllowedLanes,
+            minTimestampMs: windowStartMs,
           });
-          if (inScopeOcrPass) {
-            searchTargetVehicleId = String(
-              inScopeOcrPass.vehicleId ?? inScopeOcrPass.normalizedVehicleId ?? "",
-            ).trim();
-            searchTargetHasAlarmPass = Boolean(
-              inScopeOcrPass.isAlarm || inScopeOcrPass.gammaAlarm || inScopeOcrPass.neutronAlarm,
-            );
+          if (selected) {
+            searchTargetVehicleId = selected.vehicleId;
+            searchTargetHasAlarmPass = selected.hasAlarmPass;
           }
         }
         await catRes.dispose();
