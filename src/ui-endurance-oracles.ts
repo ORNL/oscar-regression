@@ -1572,3 +1572,17 @@ export function selectRecentInScopeVehicleSearchCandidate(params: {
   }
   return undefined;
 }
+
+/**
+ * Removes incoming alarms that were concurrently adjudicated (or EML-resolved) on the server
+ * between initial discovery and Page-0 wallboard DOM inspection. Prevents false-positive
+ * "missing Page-0 alarms in DOM" errors when multi-station or EML adjudication + live sync
+ * legitimately removes a freshly cleared alarm row during the wallboard poll window.
+ */
+export function pruneResolvedIncomingAlarms(
+  incoming: readonly AlarmEventSummary[],
+  resolvedObservationIds: ReadonlySet<string>,
+): AlarmEventSummary[] {
+  if (resolvedObservationIds.size === 0) return [...incoming];
+  return incoming.filter((event) => !resolvedObservationIds.has(event.observationId));
+}
