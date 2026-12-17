@@ -1511,3 +1511,64 @@ const TRANSIENT_ROW_SELECTION_PATTERNS = [
 export function isTransientRowSelectionError(errorMessage: string): boolean {
   return TRANSIENT_ROW_SELECTION_PATTERNS.some((pattern) => pattern.test(errorMessage));
 }
+
+export interface VehicleSearchCatalogPassLike {
+  readonly laneName?: unknown;
+  readonly vehicleId?: unknown;
+  readonly normalizedVehicleId?: unknown;
+  readonly startTime?: unknown;
+  readonly endTime?: unknown;
+  readonly timestamp?: unknown;
+  readonly isAlarm?: unknown;
+  readonly gammaAlarm?: unknown;
+  readonly neutronAlarm?: unknown;
+}
+
+/**
+ * Resolves the full set of lane labels permitted on historical `/event-log?view=<key>` views.
+ * OSCAR >= 4.5.5 hides retired lanes from live operational views (Dashboard/Map/Health) while
+ * intentionally retaining 100% of retired-lane historical events under their configured view.
+ */
+export function resolveHistoricalScopedViewLanes(params: {
+  readonly viewKey?: string | null | undefined;
+  readonly activeLanesByView?: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly fullLanesByView?: ReadonlyMap<string, readonly string[]> | undefined;
+}): Set<string> | undefined {
+  if (!params.viewKey) return undefined;
+  const combined = new Set<string>();
+  for (const lane of params.activeLanesByView?.get(params.viewKey) ?? []) {
+    if (lane.trim()) combined.add(lane.trim());
+  }
+  for (const lane of params.fullLanesByView?.get(params.viewKey) ?? []) {
+    if (lane.trim()) combined.add(lane.trim());
+  }
+  return combined;
+}
+
+/**
+ * Selects a vehicle-search catalog candidate that is guaranteed to match the Event Log UI's
+ * active 30-day search window and scoped-view lane set, preventing stale >30-day fixture IDs
+ * (e.g., `REG-OLD-*`) or out-of-scope passes from causing false UI search timeouts.
+ */
+export function selectRecentInScopeVehicleSearchCandidate(params: {
+  readonly passes: readonly VehicleSearchCatalogPassLike[];
+  readonly allowedLanes?: ReadonlySet<string> | undefined;
+  readonly minTimestampMs: number;
+}): { readonly vehicleId: string; readonly hasAlarmPass: boolean } | undefined {
+  for (const pass of params.passes) {
+    const lane = String(pass.laneName ?? "").trim();
+    if (params.allowedLanes && !params.allowedLanes.has(lane)) continue;
+    const vid = String(pass.vehicleId ?? pass.normalizedVehicleId ?? "").trim();
+    if (normalizeEnduranceVehicleId(vid).length < 4) continue;
+    const rawTs = pass.startTime ?? pass.endTime ?? pass.timestamp;
+    if (typeof rawTs === "string" && rawTs.trim().length > 0) {
+      const parsedMs = Date.parse(rawTs.trim());
+      if (Number.isFinite(parsedMs) && parsedMs < params.minTimestampMs) continue;
+    }
+    return {
+      vehicleId: vid,
+      hasAlarmPass: Boolean(pass.isAlarm || pass.gammaAlarm || pass.neutronAlarm),
+    };
+  }
+  return undefined;
+}

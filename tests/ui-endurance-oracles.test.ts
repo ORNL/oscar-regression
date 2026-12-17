@@ -33,8 +33,10 @@ import {
   parseUiEnduranceCliArgs,
   resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
+  resolveHistoricalScopedViewLanes,
   SECONDARY_INSPECTION_STATUSES,
   selectAdjudicationCandidates,
+  selectRecentInScopeVehicleSearchCandidate,
   selectBestObservationForLaneOccupancy,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
@@ -1257,4 +1259,44 @@ test("includeReservedLane CLI flag and OSCAR_UI_ENDURANCE_INCLUDE_RESERVED_LANE 
   assert.doesNotMatch(runnerSrc, /!==\s*this\.config\.testLaneLabel/);
   assert.match(runnerSrc, /reservedLaneExcluded:\s*effectiveReservedLaneLabel \|\| "none"/);
   assert.match(runnerSrc, /all lanes enabled \(including \\`\$\{this\.config\.testLaneLabel\}\\`\)/);
+});
+
+test("historical Event Log scoped-view lanes include retired view members and vehicle-search uses startTime within 29d window", () => {
+  const activeMap = new Map<string, readonly string[]>([["entrance", ["Lane45"]]]);
+  const fullMap = new Map<string, readonly string[]>([
+    ["entrance", ["Lane03", "Lane05", "Lane12", "Lane25", "Lane35", "Lane44", "Lane45"]],
+    ["exit", ["Lane46", "Lane47"]],
+  ]);
+  const allowed = resolveHistoricalScopedViewLanes({
+    viewKey: "entrance",
+    activeLanesByView: activeMap,
+    fullLanesByView: fullMap,
+  });
+  assert.ok(allowed);
+  assert.equal(allowed.has("Lane45"), true);
+  assert.equal(allowed.has("Lane44"), true);
+  assert.equal(allowed.has("Lane03"), true);
+  assert.equal(allowed.has("Lane46"), false);
+
+  const nowMs = Date.parse("2026-12-17T10:00:00.000Z");
+  const minTs = nowMs - 29 * 24 * 60 * 60 * 1000;
+  const westGate = new Set(["Lane14", "Lane20"]);
+  const picked = selectRecentInScopeVehicleSearchCandidate({
+    passes: [
+      // Stale >30-day regression fixture pass on an in-scope lane MUST be skipped
+      {laneName: "Lane14", vehicleId: "REG-OLD-ok-pro-local", startTime: "2026-10-01T00:00:00.000Z", isAlarm: true},
+      // Recent pass on an out-of-scope lane MUST be skipped
+      {laneName: "Lane50", vehicleId: "MSCU1234567", startTime: "2026-12-16T22:00:00.000Z", isAlarm: true},
+      // Recent in-scope pass MUST be selected
+      {laneName: "Lane20", vehicleId: "3473X", startTime: "2026-12-17T04:00:00.000Z", isAlarm: false},
+    ],
+    allowedLanes: westGate,
+    minTimestampMs: minTs,
+  });
+  assert.deepEqual(picked, {vehicleId: "3473X", hasAlarmPass: false});
+
+  // Static guard: ui-endurance.ts must query vehicle-search with `startTime=`, never `startDateTime=`
+  const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
+  assert.doesNotMatch(runnerSrc, /vehicle-search\?[^`]*startDateTime=/);
+  assert.match(runnerSrc, /vehicle-search\?limit=50&startTime=/);
 });
