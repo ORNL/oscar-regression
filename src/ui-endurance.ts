@@ -51,6 +51,7 @@ import {
   normalizeEnduranceVehicleId,
   parseEventTimestampMs,
   parseUiEnduranceCliArgs,
+  pruneResolvedIncomingAlarms,
   resolveAdaptiveCycleSleepMs,
   resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
@@ -1164,6 +1165,43 @@ class UiEnduranceRunner {
     throw new Error(`Could not resolve observationId for ${laneId} Occupancy ID ${occupancyCount}`);
   }
 
+  private async findConcurrentlyResolvedObservationIds(
+    request: APIRequestContext,
+    candidates: readonly AlarmEventSummary[],
+  ): Promise<Set<string>> {
+    const resolved = new Set<string>();
+    for (const candidate of candidates) {
+      if (!candidate.observationId || candidate.observationId.startsWith("dom:")) continue;
+      try {
+        const res = await request.get(
+          this.viewerUrl(`/sensorhub/api/observations/${encodeURIComponent(candidate.observationId)}`),
+        );
+        if (!res.ok()) continue;
+        const body = (await res.json()) as {
+          result?: {
+            adjudicatedIdsCount?: number;
+            adjudicatedIds?: unknown[];
+            gammaAlarm?: boolean;
+            neutronAlarm?: boolean;
+            alarm?: string;
+            status?: string;
+          };
+        };
+        const count = body.result?.adjudicatedIdsCount ?? 0;
+        const idsLen = Array.isArray(body.result?.adjudicatedIds)
+          ? body.result.adjudicatedIds.length
+          : 0;
+        const status = body.result ? deriveAlarmStatusFromResult(body.result) : candidate.status;
+        if (Math.max(count, idsLen) >= 1 || status === "None") {
+          resolved.add(candidate.observationId);
+        }
+      } catch {
+        // Keep candidate unresolved on transient lookup errors so real DOM misses still fail loudly.
+      }
+    }
+    return resolved;
+  }
+
   private async verifyObservationAdjudicatedInConSys(
     request: APIRequestContext,
     observationId: string,
@@ -1921,6 +1959,8 @@ class UiEnduranceRunner {
     let allNotifications: PwaNotificationSnapshot[] = [];
     let pwaReady = false;
 
+    let activeNewlyArrivedAlarms: AlarmEventSummary[] = [...newlyArrivedAlarms];
+
     if (!this.options.skipUnscopedWallboard) {
       const unscopedPage = this.unscopedWallboardPage!;
 
@@ -1931,7 +1971,7 @@ class UiEnduranceRunner {
       let unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
         request,
         undefined,
-        newlyArrivedAlarms,
+        activeNewlyArrivedAlarms,
       );
 
       let unscopedRows = await this.readRenderedRows(unscopedPage, {
@@ -1939,24 +1979,33 @@ class UiEnduranceRunner {
       });
       let unscopedPageZero = assessPageZeroAlarmVisibility({
         currentPageZeroEvents: unscopedTopSnapshot,
-        newlyArrivedEvents: newlyArrivedAlarms,
+        newlyArrivedEvents: activeNewlyArrivedAlarms,
         renderedRows: unscopedRows,
       });
       if (!unscopedPageZero.passed) {
-        // Allow brief MQTT/ConSys settlement or Page-0 displacement refresh if newer alarms arrived concurrently
+        // Allow brief MQTT/ConSys settlement, Page-0 displacement, or concurrent multi-station/EML adjudication
         await poll(
           async () => {
+            if (unscopedPageZero.missingFromDom.length > 0) {
+              const resolvedIds = await this.findConcurrentlyResolvedObservationIds(
+                request,
+                unscopedPageZero.missingFromDom,
+              );
+              if (resolvedIds.size > 0) {
+                activeNewlyArrivedAlarms = pruneResolvedIncomingAlarms(activeNewlyArrivedAlarms, resolvedIds);
+              }
+            }
             unscopedTopSnapshot = await this.fetchTopPrioritySnapshot(
               request,
               undefined,
-              newlyArrivedAlarms,
+              activeNewlyArrivedAlarms,
             );
             unscopedRows = await this.readRenderedRows(unscopedPage, {
               includeVirtualizedPageRows: true,
             });
             unscopedPageZero = assessPageZeroAlarmVisibility({
               currentPageZeroEvents: unscopedTopSnapshot,
-              newlyArrivedEvents: newlyArrivedAlarms,
+              newlyArrivedEvents: activeNewlyArrivedAlarms,
               renderedRows: unscopedRows,
             });
             return unscopedPageZero.passed;
@@ -2039,29 +2088,38 @@ class UiEnduranceRunner {
     let scopedTopSnapshot = await this.fetchTopPrioritySnapshot(
       request,
       allowedSet,
-      newlyArrivedAlarms,
+      activeNewlyArrivedAlarms,
     );
 
     let scopedPageZero = assessPageZeroAlarmVisibility({
       currentPageZeroEvents: scopedTopSnapshot,
-      newlyArrivedEvents: newlyArrivedAlarms,
+      newlyArrivedEvents: activeNewlyArrivedAlarms,
       renderedRows: scopedRows,
       allowedLanes: allowedSet,
     });
     if (!scopedPageZero.passed) {
       await poll(
         async () => {
+          if (scopedPageZero.missingFromDom.length > 0) {
+            const resolvedIds = await this.findConcurrentlyResolvedObservationIds(
+              request,
+              scopedPageZero.missingFromDom,
+            );
+            if (resolvedIds.size > 0) {
+              activeNewlyArrivedAlarms = pruneResolvedIncomingAlarms(activeNewlyArrivedAlarms, resolvedIds);
+            }
+          }
           scopedTopSnapshot = await this.fetchTopPrioritySnapshot(
             request,
             allowedSet,
-            newlyArrivedAlarms,
+            activeNewlyArrivedAlarms,
           );
           scopedRows = await this.readRenderedRows(scopedPage, {
             includeVirtualizedPageRows: true,
           });
           scopedPageZero = assessPageZeroAlarmVisibility({
             currentPageZeroEvents: scopedTopSnapshot,
-            newlyArrivedEvents: newlyArrivedAlarms,
+            newlyArrivedEvents: activeNewlyArrivedAlarms,
             renderedRows: scopedRows,
             allowedLanes: allowedSet,
           });

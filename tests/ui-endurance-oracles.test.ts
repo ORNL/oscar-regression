@@ -31,6 +31,7 @@ import {
   parseAdjudicateLanes,
   parseEventTimestampMs,
   parseUiEnduranceCliArgs,
+  pruneResolvedIncomingAlarms,
   resolveAdjudicationLanes,
   resolveEffectiveEnduranceVehicleId,
   resolveHistoricalScopedViewLanes,
@@ -1299,4 +1300,52 @@ test("historical Event Log scoped-view lanes include retired view members and ve
   const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
   assert.doesNotMatch(runnerSrc, /vehicle-search\?[^`]*startDateTime=/);
   assert.match(runnerSrc, /vehicle-search\?limit=50&startTime=/);
+});
+
+test("pruneResolvedIncomingAlarms drops concurrently adjudicated alarms while preserving genuinely missing ones", () => {
+  const clearedGamma = makeAlarm({
+    observationId: "obs-cleared-1",
+    laneId: "Lane41",
+    occupancyCount: "369",
+    startTime: "2026-12-17T10:41:50.000Z",
+    status: "Gamma",
+    adjudicatedIdsCount: 0,
+  });
+  const stillOpenNeutron = makeAlarm({
+    observationId: "obs-open-2",
+    laneId: "Lane20",
+    occupancyCount: "684",
+    startTime: "2026-12-17T10:41:52.000Z",
+    status: "Neutron",
+    adjudicatedIdsCount: 0,
+  });
+
+  // 1. Prunes only server-confirmed resolved observation IDs
+  const remaining = pruneResolvedIncomingAlarms(
+    [clearedGamma, stillOpenNeutron],
+    new Set(["obs-cleared-1"]),
+  );
+  assert.deepEqual(remaining.map((e) => e.observationId), ["obs-open-2"]);
+
+  // 2. After pruning clearedGamma, Page-0 visibility passes when stillOpenNeutron is rendered in DOM
+  const visibilityAfterPrune = assessPageZeroAlarmVisibility({
+    currentPageZeroEvents: [stillOpenNeutron],
+    newlyArrivedEvents: remaining,
+    renderedRows: [makeRow("Lane20", "684", "Neutron")],
+  });
+  assert.equal(visibilityAfterPrune.passed, true);
+
+  // 3. A genuinely missing unadjudicated alarm still fails loudly
+  const visibilityStillMissing = assessPageZeroAlarmVisibility({
+    currentPageZeroEvents: [stillOpenNeutron],
+    newlyArrivedEvents: remaining,
+    renderedRows: [],
+  });
+  assert.equal(visibilityStillMissing.passed, false);
+  assert.match(visibilityStillMissing.reason, /Lane20#684\(Neutron\)/);
+
+  // 4. Static wiring guard: ui-endurance.ts refreshes server adjudication status before failing wallboard checks
+  const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
+  assert.match(runnerSrc, /findConcurrentlyResolvedObservationIds\(/);
+  assert.match(runnerSrc, /pruneResolvedIncomingAlarms\(/);
 });
