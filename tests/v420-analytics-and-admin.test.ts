@@ -835,3 +835,26 @@ test("#271 validateHostAdminStatusPayload allows wsl-vhdx-compact only on Window
   assert.equal(linuxRes.valid, false);
   assert.ok(linuxRes.violations.some((v) => v.includes("wsl-vhdx-compact") && v.includes("linux")));
 });
+
+test("v4.5.17+ validateHostAdminStatusPayload allows Linux-only os-patch actions only on Linux hosts", () => {
+  const basePayload = {
+    schemaVersion: 1,
+    agentActive: true,
+    busy: false,
+    supportedActions: [
+      ...HOST_ADMIN_ALLOWED_ACTIONS,
+      "os-patch-check",
+      "os-patch-apply",
+      "os-patch-export-manifest",
+    ],
+    recentTasks: [],
+    latestByAction: {},
+  };
+  const linuxRes = validateHostAdminStatusPayload({...basePayload, hostOs: "linux"});
+  assert.equal(linuxRes.valid, true, linuxRes.violations.join(" | "));
+  assert.equal(linuxRes.supportedActionCount, HOST_ADMIN_ALLOWED_ACTIONS.length + 3);
+
+  const winRes = validateHostAdminStatusPayload({...basePayload, hostOs: "windows"});
+  assert.equal(winRes.valid, false);
+  assert.ok(winRes.violations.some((v) => v.includes("os-patch-check") && v.includes("windows")));
+});

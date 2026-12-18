@@ -210,7 +210,13 @@ const VALID_VERIFICATION_STATUSES = new Set<string>(POST_MAINTENANCE_VERIFICATIO
 const VALID_METRIC_OUTCOMES = new Set<string>(POST_MAINTENANCE_METRIC_OUTCOMES);
 const VALID_TREND_DIRECTIONS = new Set<string>(NATIONAL_SUMMARY_DTC_TREND_DIRECTIONS);
 export const HOST_ADMIN_WINDOWS_ONLY_ACTIONS = ["wsl-vhdx-compact"] as const;
+export const HOST_ADMIN_LINUX_ONLY_ACTIONS = [
+  "os-patch-check",
+  "os-patch-apply",
+  "os-patch-export-manifest",
+] as const;
 const WINDOWS_ONLY_HOST_ADMIN_SET = new Set<string>(HOST_ADMIN_WINDOWS_ONLY_ACTIONS);
+const LINUX_ONLY_HOST_ADMIN_SET = new Set<string>(HOST_ADMIN_LINUX_ONLY_ACTIONS);
 const ALLOWED_HOST_ADMIN_SET = new Set<string>(HOST_ADMIN_ALLOWED_ACTIONS);
 const FORBIDDEN_HOST_ADMIN_SET = new Set<string>(HOST_ADMIN_FORBIDDEN_ACTIONS);
 
@@ -1742,7 +1748,9 @@ export function validateHostAdminStatusPayload(payload: unknown): HostAdminStatu
     violations.push("latestByAction must be an object");
   }
 
-  const isWindowsHost = typeof payload.hostOs === "string" && payload.hostOs.trim().toLowerCase() === "windows";
+  const hostOsNorm = typeof payload.hostOs === "string" ? payload.hostOs.trim().toLowerCase() : "";
+  const isWindowsHost = hostOsNorm === "windows";
+  const isLinuxHost = hostOsNorm === "linux";
   const missingAllowedActions: string[] = [];
   const forbiddenActionsPresent: string[] = [];
   let supportedActionCount = 0;
@@ -1768,6 +1776,10 @@ export function validateHostAdminStatusPayload(payload: unknown): HostAdminStatu
       } else if (WINDOWS_ONLY_HOST_ADMIN_SET.has(action)) {
         if (!isWindowsHost) {
           violations.push(`supportedActions contains Windows-only action "${action}" on non-Windows hostOs="${String(payload.hostOs)}"`);
+        }
+      } else if (LINUX_ONLY_HOST_ADMIN_SET.has(action)) {
+        if (!isLinuxHost) {
+          violations.push(`supportedActions contains Linux-only action "${action}" on non-Linux hostOs="${String(payload.hostOs)}"`);
         }
       } else if (!ALLOWED_HOST_ADMIN_SET.has(action)) {
         violations.push(`supportedActions contains unexpected un-allowlisted action "${action}"`);
