@@ -3,6 +3,7 @@ import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
 import test from "node:test";
 import {
+  assessIngestBoundaryHardeningContract,
   assessLegacyAdminRedirect,
   assessSiteReferenceDocument,
   assessSiteReferenceHtml,
@@ -298,4 +299,44 @@ test("Unified Admin module selector targets module name element and EML upload t
     emlSrc.includes('[id$="-panel-eml"]'),
     "eml-and-ocr must target the active EML tabpanel file input rather than page.locator(file).first()",
   );
+});
+
+test("assessIngestBoundaryHardeningContract enforces all v4.5.20 security invariants", () => {
+  const baseline = {
+    unpairedLaneUploadStatus: 403,
+    unpairedMetadataFlagged: true,
+    tokenMintStatus: 201,
+    tokenPrefixValid: true,
+    pairingPayloadValid: true,
+    pairedMetadataFlagged: true,
+    ownLaneGetStatus: 200,
+    bearerIssuedSetCookie: false,
+    crossLaneBearerStatus: 403,
+    apiEscapeBearerStatus: 403,
+    xxeN42EventStatus: 400,
+    xxeNotPersisted: true,
+    rateLimitStatus: 429,
+    retryAfterPresent: true,
+    revokedBearerStatus: 401,
+    sitemapPolyglotStatus: 400,
+    emlEndpointStatus: 200,
+    emlVerificationMode: "audit-only",
+  };
+  assert.equal(assessIngestBoundaryHardeningContract(baseline).passed, true);
+
+  const broken = assessIngestBoundaryHardeningContract({
+    ...baseline,
+    unpairedLaneUploadStatus: 200,
+    bearerIssuedSetCookie: true,
+    crossLaneBearerStatus: 200,
+    xxeN42EventStatus: 201,
+    xxeNotPersisted: false,
+    rateLimitStatus: 400,
+    retryAfterPresent: false,
+    revokedBearerStatus: 200,
+    sitemapPolyglotStatus: 200,
+    emlVerificationMode: "unknown",
+  });
+  assert.equal(broken.passed, false);
+  assert.ok(broken.failures.length >= 8);
 });
