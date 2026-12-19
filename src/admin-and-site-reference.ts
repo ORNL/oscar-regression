@@ -483,7 +483,9 @@ export interface IngestBoundaryHardeningObservation {
   readonly revokedBearerStatus: number;
   readonly sitemapPolyglotStatus: number;
   readonly emlEndpointStatus: number;
+  readonly emlLoaded: boolean;
   readonly emlVerificationMode: string;
+  readonly emlPolicyFlagsPresent: boolean;
 }
 
 export function assessIngestBoundaryHardeningContract(
@@ -532,9 +534,10 @@ export function assessIngestBoundaryHardeningContract(
   if (obs.sitemapPolyglotStatus !== 400) {
     failures.push(`HTML polyglot disguised as .png site diagram expected HTTP 400, got ${obs.sitemapPolyglotStatus}`);
   }
-  if (obs.emlEndpointStatus !== 200 || !VALID_EML_VERIFICATION_MODES.has(obs.emlVerificationMode)) {
+  const emlModeOk = obs.emlLoaded ? VALID_EML_VERIFICATION_MODES.has(obs.emlVerificationMode) : true;
+  if (obs.emlEndpointStatus !== 200 || !obs.emlPolicyFlagsPresent || !emlModeOk) {
     failures.push(
-      `GET /sensorhub/oscar/extensions/eml expected HTTP 200 with valid verificationMode, got HTTP ${obs.emlEndpointStatus} (${obs.emlVerificationMode})`,
+      `GET /sensorhub/oscar/extensions/eml expected HTTP 200 with policy flags and valid verificationMode when loaded, got HTTP ${obs.emlEndpointStatus} (loaded=${obs.emlLoaded}, mode=${obs.emlVerificationMode}, flags=${obs.emlPolicyFlagsPresent})`,
     );
   }
   return {
@@ -544,6 +547,6 @@ export function assessIngestBoundaryHardeningContract(
       `unpaired=${obs.unpairedLaneUploadStatus}, token=${obs.tokenMintStatus}, own=${obs.ownLaneGetStatus}, ` +
       `crossLane=${obs.crossLaneBearerStatus}, apiEscape=${obs.apiEscapeBearerStatus}, ` +
       `xxe=${obs.xxeN42EventStatus}(clean=${obs.xxeNotPersisted}), rateLimit=${obs.rateLimitStatus}, ` +
-      `revoked=${obs.revokedBearerStatus}, polyglot=${obs.sitemapPolyglotStatus}, eml=${obs.emlVerificationMode}`,
+      `revoked=${obs.revokedBearerStatus}, polyglot=${obs.sitemapPolyglotStatus}, eml=${obs.emlLoaded ? obs.emlVerificationMode : "unconfigured"}`,
   };
 }

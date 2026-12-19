@@ -1023,14 +1023,16 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
             ? await listUnpairedRes.json() as {
                 mobileDetectors?: Array<{
                   id?: string;
-                  paired?: boolean;
-                  activeTokenCount?: number;
-                  hasAllowedUsers?: boolean;
+                  detector?: {
+                    paired?: boolean;
+                    activeTokenCount?: number;
+                    hasAllowedUsers?: boolean;
+                  };
                 }>;
               }
             : {};
           await listUnpairedRes.dispose();
-          const unpairedEntry = (listUnpairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId);
+          const unpairedEntry = (listUnpairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId)?.detector;
           const unpairedMetadataFlagged = Boolean(
             unpairedEntry &&
             unpairedEntry.paired === false &&
@@ -1076,11 +1078,11 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
           });
           const listPairedJson = listPairedRes.ok()
             ? await listPairedRes.json() as {
-                mobileDetectors?: Array<{id?: string; paired?: boolean; activeTokenCount?: number}>;
+                mobileDetectors?: Array<{id?: string; detector?: {paired?: boolean; activeTokenCount?: number}}>;
               }
             : {};
           await listPairedRes.dispose();
-          const pairedEntry = (listPairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId);
+          const pairedEntry = (listPairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId)?.detector;
           const pairedMetadataFlagged = Boolean(
             pairedEntry && pairedEntry.paired === true && (pairedEntry.activeTokenCount ?? 0) >= 1,
           );
@@ -1204,9 +1206,19 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
           });
           const emlEndpointStatus = emlRes.status();
           const emlJson = emlRes.ok()
-            ? await emlRes.json() as {verificationMode?: string}
+            ? await emlRes.json() as {
+                loaded?: boolean;
+                verificationMode?: string | null;
+                allowlistEnforced?: boolean;
+                ed25519Enforced?: boolean;
+                unsignedJarsDisabled?: boolean;
+              }
             : {};
           await emlRes.dispose();
+          const emlPolicyFlagsPresent =
+            typeof emlJson.allowlistEnforced === "boolean" &&
+            typeof emlJson.ed25519Enforced === "boolean" &&
+            typeof emlJson.unsignedJarsDisabled === "boolean";
 
           const assessment = assessIngestBoundaryHardeningContract({
             unpairedLaneUploadStatus,
@@ -1226,7 +1238,9 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
             revokedBearerStatus,
             sitemapPolyglotStatus,
             emlEndpointStatus,
+            emlLoaded: Boolean(emlJson.loaded),
             emlVerificationMode: String(emlJson.verificationMode ?? ""),
+            emlPolicyFlagsPresent,
           });
           return {
             passed: assessment.passed,
