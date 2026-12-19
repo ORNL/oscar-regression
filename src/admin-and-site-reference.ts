@@ -457,3 +457,93 @@ export function assessUnifiedAdminApiContract(
       `readme=${obs.readmeStatus}(${obs.readmeLang}), secretsMasked=${obs.schemaHasSecretMaskIntact}`,
   };
 }
+
+export const VALID_EML_VERIFICATION_MODES = new Set([
+  "ed25519-signed",
+  "sha256-allowlist",
+  "jar-signed",
+  "audit-only",
+]);
+
+export interface IngestBoundaryHardeningObservation {
+  readonly unpairedLaneUploadStatus: number;
+  readonly unpairedMetadataFlagged: boolean;
+  readonly tokenMintStatus: number;
+  readonly tokenPrefixValid: boolean;
+  readonly pairingPayloadValid: boolean;
+  readonly pairedMetadataFlagged: boolean;
+  readonly ownLaneGetStatus: number;
+  readonly bearerIssuedSetCookie: boolean;
+  readonly crossLaneBearerStatus: number;
+  readonly apiEscapeBearerStatus: number;
+  readonly xxeN42EventStatus: number;
+  readonly xxeNotPersisted: boolean;
+  readonly rateLimitStatus: number;
+  readonly retryAfterPresent: boolean;
+  readonly revokedBearerStatus: number;
+  readonly sitemapPolyglotStatus: number;
+  readonly emlEndpointStatus: number;
+  readonly emlVerificationMode: string;
+}
+
+export function assessIngestBoundaryHardeningContract(
+  obs: IngestBoundaryHardeningObservation,
+): SiteReferenceAssessment {
+  const failures: string[] = [];
+  if (obs.unpairedLaneUploadStatus !== 403) {
+    failures.push(`unpaired phone lane expected HTTP 403 fail-closed, got ${obs.unpairedLaneUploadStatus}`);
+  }
+  if (!obs.unpairedMetadataFlagged) {
+    failures.push("unpaired phone lane metadata did not report paired=false, activeTokenCount=0, hasAllowedUsers=false");
+  }
+  if (obs.tokenMintStatus !== 201 || !obs.tokenPrefixValid || !obs.pairingPayloadValid) {
+    failures.push(
+      `POST /admin/mobile-tokens expected 201 with oscar_mob_* token & v1 pairingPayload, got HTTP ${obs.tokenMintStatus} (prefix=${obs.tokenPrefixValid}, payload=${obs.pairingPayloadValid})`,
+    );
+  }
+  if (!obs.pairedMetadataFlagged) {
+    failures.push("paired phone lane metadata did not flip to paired=true with activeTokenCount>=1");
+  }
+  if (obs.ownLaneGetStatus !== 200) {
+    failures.push(`lane-bound Bearer GET on own lane expected HTTP 200, got ${obs.ownLaneGetStatus}`);
+  }
+  if (obs.bearerIssuedSetCookie) {
+    failures.push("stateless oscar_mob_* Bearer request unexpectedly emitted Set-Cookie");
+  }
+  if (obs.crossLaneBearerStatus !== 403) {
+    failures.push(`lane-bound Bearer request to another lane expected HTTP 403, got ${obs.crossLaneBearerStatus}`);
+  }
+  if (obs.apiEscapeBearerStatus !== 403) {
+    failures.push(`lane-bound Bearer request to /sensorhub/api/systems expected HTTP 403, got ${obs.apiEscapeBearerStatus}`);
+  }
+  if (obs.xxeN42EventStatus !== 400 || !obs.xxeNotPersisted) {
+    failures.push(
+      `XXE N42 event upload expected HTTP 400 with zero ledger persistence, got HTTP ${obs.xxeN42EventStatus} (notPersisted=${obs.xxeNotPersisted})`,
+    );
+  }
+  if (obs.rateLimitStatus !== 429 || !obs.retryAfterPresent) {
+    failures.push(
+      `mobile event burst expected HTTP 429 with Retry-After header, got HTTP ${obs.rateLimitStatus} (retryAfter=${obs.retryAfterPresent})`,
+    );
+  }
+  if (obs.revokedBearerStatus !== 401) {
+    failures.push(`revoked oscar_mob_* Bearer token expected HTTP 401, got ${obs.revokedBearerStatus}`);
+  }
+  if (obs.sitemapPolyglotStatus !== 400) {
+    failures.push(`HTML polyglot disguised as .png site diagram expected HTTP 400, got ${obs.sitemapPolyglotStatus}`);
+  }
+  if (obs.emlEndpointStatus !== 200 || !VALID_EML_VERIFICATION_MODES.has(obs.emlVerificationMode)) {
+    failures.push(
+      `GET /sensorhub/oscar/extensions/eml expected HTTP 200 with valid verificationMode, got HTTP ${obs.emlEndpointStatus} (${obs.emlVerificationMode})`,
+    );
+  }
+  return {
+    passed: failures.length === 0,
+    failures,
+    summary:
+      `unpaired=${obs.unpairedLaneUploadStatus}, token=${obs.tokenMintStatus}, own=${obs.ownLaneGetStatus}, ` +
+      `crossLane=${obs.crossLaneBearerStatus}, apiEscape=${obs.apiEscapeBearerStatus}, ` +
+      `xxe=${obs.xxeN42EventStatus}(clean=${obs.xxeNotPersisted}), rateLimit=${obs.rateLimitStatus}, ` +
+      `revoked=${obs.revokedBearerStatus}, polyglot=${obs.sitemapPolyglotStatus}, eml=${obs.emlVerificationMode}`,
+  };
+}

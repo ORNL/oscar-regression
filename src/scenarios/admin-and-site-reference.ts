@@ -1,6 +1,7 @@
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {
+  assessIngestBoundaryHardeningContract,
   assessLegacyAdminRedirect,
   assessSiteReferenceDocument,
   assessSiteReferenceHtml,
@@ -967,6 +968,287 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         evidence,
       };
     });
+
+    // 7. v4.5.20+ Ecosystem Ingest-Boundary & Extension Security Contract
+    const probeMobileTokensRes = await page.context().request.get(
+      this.viewerUrl("/sensorhub/session/admin/mobile-tokens"),
+      {headers: {Accept: "application/json"}},
+    );
+    const hasMobileTokenEndpoint = probeMobileTokensRes.status() === 200;
+    await probeMobileTokensRes.dispose();
+
+    if (hasMobileTokenEndpoint) {
+      await this.check({
+        scenario: "site-reference",
+        category: "ingest-boundary-security",
+        action: "verify fail-closed unpaired phone lane, lane-bound oscar_mob_* Bearer auth, XXE pre-persist rejection, 429 rate limiting, sitemap magic-byte guard, and EML verification API",
+        target: "/sensorhub/buckets/mobile/* + /sensorhub/session/admin/mobile-tokens + /sensorhub/oscar/extensions/eml",
+        expected: "unpaired=403, token=201, own=200 (0 Set-Cookie), crossLane=403, apiEscape=403, xxe=400 (0 persisted), burst=429+Retry-After, revoked=401, polyglot=400, eml=200",
+      }, async () => {
+        const req = page.context().request;
+        const statelessCtx = await this.browser.playwrightBrowser().newContext({ignoreHTTPSErrors: true});
+        let tempPhoneId: string | undefined;
+        let tempTokenId: string | undefined;
+        try {
+          const tempPhoneName = "SecPhone1";
+          const createRes = await req.post(this.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {
+            headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"},
+            data: {
+              name: tempPhoneName,
+              autoStart: true,
+              config: {
+                detectorConfig: {objClass: "com.botts.impl.system.lane.config.PhoneRPMConfig"},
+              },
+            },
+          });
+          const createdJson = createRes.ok()
+            ? await createRes.json() as {
+                id?: string;
+                laneKey?: string;
+                paired?: boolean;
+                activeTokenCount?: number;
+                hasAllowedUsers?: boolean;
+                detector?: {laneKey?: string};
+              }
+            : {};
+          await createRes.dispose();
+          tempPhoneId = createdJson.id;
+          const laneKey = createdJson.laneKey ?? createdJson.detector?.laneKey ?? "secphone1";
+
+          // Verify unpaired phone lane metadata + fail-closed 403 even for an authenticated admin session
+          const listUnpairedRes = await req.get(this.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {
+            headers: {Accept: "application/json"},
+          });
+          const listUnpairedJson = listUnpairedRes.ok()
+            ? await listUnpairedRes.json() as {
+                mobileDetectors?: Array<{
+                  id?: string;
+                  paired?: boolean;
+                  activeTokenCount?: number;
+                  hasAllowedUsers?: boolean;
+                }>;
+              }
+            : {};
+          await listUnpairedRes.dispose();
+          const unpairedEntry = (listUnpairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId);
+          const unpairedMetadataFlagged = Boolean(
+            unpairedEntry &&
+            unpairedEntry.paired === false &&
+            (unpairedEntry.activeTokenCount ?? -1) === 0 &&
+            unpairedEntry.hasAllowedUsers === false,
+          );
+
+          const unpairedUploadRes = await req.get(
+            this.viewerUrl(`/sensorhub/buckets/mobile/${encodeURIComponent(laneKey)}`),
+            {headers: {Accept: "application/json"}},
+          );
+          const unpairedLaneUploadStatus = unpairedUploadRes.status();
+          await unpairedUploadRes.dispose();
+
+          // Mint lane-bound oscar_mob_* token
+          const mintRes = await req.post(this.viewerUrl("/sensorhub/session/admin/mobile-tokens"), {
+            headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"},
+            data: {label: "Regression SecPhone1", laneKey, expiresInDays: 1},
+          });
+          const tokenMintStatus = mintRes.status();
+          const mintJson = mintRes.ok()
+            ? await mintRes.json() as {
+                token?: string;
+                record?: {id?: string; laneKey?: string};
+                pairingPayload?: {v?: number; type?: string; lane?: string; token?: string; url?: string};
+              }
+            : {};
+          await mintRes.dispose();
+          const rawToken = mintJson.token ?? "";
+          tempTokenId = mintJson.record?.id;
+          const tokenPrefixValid = rawToken.startsWith("oscar_mob_");
+          const pairingPayloadValid = Boolean(
+            mintJson.pairingPayload &&
+            mintJson.pairingPayload.v === 1 &&
+            mintJson.pairingPayload.type === "oscar-mobile-pair" &&
+            mintJson.pairingPayload.lane === laneKey &&
+            mintJson.pairingPayload.token === rawToken,
+          );
+
+          // Confirm metadata flipped to paired=true, activeTokenCount>=1
+          const listPairedRes = await req.get(this.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {
+            headers: {Accept: "application/json"},
+          });
+          const listPairedJson = listPairedRes.ok()
+            ? await listPairedRes.json() as {
+                mobileDetectors?: Array<{id?: string; paired?: boolean; activeTokenCount?: number}>;
+              }
+            : {};
+          await listPairedRes.dispose();
+          const pairedEntry = (listPairedJson.mobileDetectors ?? []).find((m) => m.id === tempPhoneId);
+          const pairedMetadataFlagged = Boolean(
+            pairedEntry && pairedEntry.paired === true && (pairedEntry.activeTokenCount ?? 0) >= 1,
+          );
+
+          // Stateless Bearer tests using an isolated cookie-free context
+          const bearerHeaders = {Authorization: `Bearer ${rawToken}`, Accept: "application/json"};
+          const ownGetRes = await statelessCtx.request.get(
+            this.viewerUrl(`/sensorhub/buckets/mobile/${encodeURIComponent(laneKey)}`),
+            {headers: bearerHeaders, maxRedirects: 0},
+          );
+          const ownLaneGetStatus = ownGetRes.status();
+          const bearerIssuedSetCookie = Boolean(ownGetRes.headers()["set-cookie"]);
+          await ownGetRes.dispose();
+
+          const crossLaneRes = await statelessCtx.request.get(
+            this.viewerUrl("/sensorhub/buckets/mobile/other-lane-forbidden"),
+            {headers: bearerHeaders, maxRedirects: 0},
+          );
+          const crossLaneBearerStatus = crossLaneRes.status();
+          await crossLaneRes.dispose();
+
+          const apiEscapeRes = await statelessCtx.request.get(
+            this.viewerUrl("/sensorhub/api/systems"),
+            {headers: bearerHeaders, maxRedirects: 0},
+          );
+          const apiEscapeBearerStatus = apiEscapeRes.status();
+          await apiEscapeRes.dispose();
+
+          // XXE N42 pre-persist rejection (400 + 0 ledger record) + burst 429 with Retry-After
+          const xxeEventId = `20261219T220000Z-xxe-${Date.now().toString(36)}`;
+          const eventPayload = JSON.stringify({
+            v: 1,
+            eventId: xxeEventId,
+            startTime: "2026-12-19T22:00:00.000Z",
+            endTime: "2026-12-19T22:00:10.000Z",
+            alarmKind: "GAMMA",
+            alarmLevel: null,
+            maxGammaCps: 700.0,
+            maxNeutronCps: 0.5,
+            neutronBackgroundCps: 0.1,
+            maxDoseUSvh: 0.8,
+            peakSigma: 10.0,
+            alarmFix: {lat: 35.9311, lon: -84.3107},
+            model: "D3S",
+            serial: "REGR001",
+            identification: "Cs-137",
+            nuclides: [{name: "Cs-137", category: "Industrial", confidence: 90.0}],
+            webId: {enabled: false, drf: "Kromek-D3S"},
+          });
+          const xxeXml = Buffer.from(
+            '<?xml version="1.0"?>\n<!DOCTYPE RadInstrumentData [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n<RadInstrumentData><Remark>&xxe;</Remark></RadInstrumentData>',
+            "utf8",
+          );
+          const postXxeEvent = async () =>
+            statelessCtx.request.post(
+              this.viewerUrl(`/sensorhub/buckets/mobile/${encodeURIComponent(laneKey)}/event`),
+              {
+                headers: {Authorization: `Bearer ${rawToken}`},
+                multipart: {
+                  event: {name: "event.json", mimeType: "application/json", buffer: Buffer.from(eventPayload, "utf8")},
+                  foreground: {name: `${xxeEventId}.n42`, mimeType: "application/xml", buffer: xxeXml},
+                },
+                maxRedirects: 0,
+              },
+            );
+
+          const xxeRes = await postXxeEvent();
+          const xxeN42EventStatus = xxeRes.status();
+          await xxeRes.dispose();
+
+          const xxeLookupRes = await statelessCtx.request.get(
+            this.viewerUrl(`/sensorhub/buckets/mobile/${encodeURIComponent(laneKey)}/event/${encodeURIComponent(xxeEventId)}`),
+            {headers: bearerHeaders, maxRedirects: 0},
+          );
+          const xxeNotPersisted = xxeLookupRes.status() === 404;
+          await xxeLookupRes.dispose();
+
+          let rateLimitStatus = 0;
+          let retryAfterPresent = false;
+          for (let i = 0; i < 20; i++) {
+            const burstRes = await postXxeEvent();
+            rateLimitStatus = burstRes.status();
+            const retryAfter = burstRes.headers()["retry-after"];
+            await burstRes.dispose();
+            if (rateLimitStatus === 429) {
+              retryAfterPresent = Boolean(retryAfter && Number.parseInt(retryAfter, 10) >= 1);
+              break;
+            }
+          }
+
+          // Revoke token and confirm 401
+          if (tempTokenId) {
+            const delTokRes = await req.delete(
+              this.viewerUrl(`/sensorhub/session/admin/mobile-tokens/${encodeURIComponent(tempTokenId)}`),
+              {headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"}, data: {}},
+            );
+            await delTokRes.dispose();
+            tempTokenId = undefined;
+          }
+          const revokedRes = await statelessCtx.request.get(
+            this.viewerUrl(`/sensorhub/buckets/mobile/${encodeURIComponent(laneKey)}`),
+            {headers: bearerHeaders, maxRedirects: 0},
+          );
+          const revokedBearerStatus = revokedRes.status();
+          await revokedRes.dispose();
+
+          // Site diagram HTML polyglot disguised as .png rejected with 400
+          const polyglotRes = await req.post(
+            this.viewerUrl("/sensorhub/oscar/admin/site-diagram/upload?filename=polyglot.png"),
+            {
+              headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/octet-stream"},
+              data: Buffer.from("<html><body><script>alert(1)</script></body></html>", "utf8"),
+            },
+          );
+          const sitemapPolyglotStatus = polyglotRes.status();
+          await polyglotRes.dispose();
+
+          // EML verification endpoint contract
+          const emlRes = await req.get(this.viewerUrl("/sensorhub/oscar/extensions/eml"), {
+            headers: {Accept: "application/json"},
+          });
+          const emlEndpointStatus = emlRes.status();
+          const emlJson = emlRes.ok()
+            ? await emlRes.json() as {verificationMode?: string}
+            : {};
+          await emlRes.dispose();
+
+          const assessment = assessIngestBoundaryHardeningContract({
+            unpairedLaneUploadStatus,
+            unpairedMetadataFlagged,
+            tokenMintStatus,
+            tokenPrefixValid,
+            pairingPayloadValid,
+            pairedMetadataFlagged,
+            ownLaneGetStatus,
+            bearerIssuedSetCookie,
+            crossLaneBearerStatus,
+            apiEscapeBearerStatus,
+            xxeN42EventStatus,
+            xxeNotPersisted,
+            rateLimitStatus,
+            retryAfterPresent,
+            revokedBearerStatus,
+            sitemapPolyglotStatus,
+            emlEndpointStatus,
+            emlVerificationMode: String(emlJson.verificationMode ?? ""),
+          });
+          return {
+            passed: assessment.passed,
+            observed: `${assessment.summary}${assessment.passed ? "" : `; failures=${assessment.failures.join(" | ")}`}`,
+          };
+        } finally {
+          await statelessCtx.close().catch(() => undefined);
+          if (tempTokenId) {
+            await req.delete(
+              this.viewerUrl(`/sensorhub/session/admin/mobile-tokens/${encodeURIComponent(tempTokenId)}`),
+              {headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"}, data: {}},
+            ).catch(() => undefined);
+          }
+          if (tempPhoneId) {
+            await req.delete(
+              this.viewerUrl(`/sensorhub/oscar/admin/mobile-detectors/${encodeURIComponent(tempPhoneId)}`),
+              {headers: {"X-Requested-With": "OSCAR-Viewer"}},
+            ).catch(() => undefined);
+          }
+        }
+      });
+    }
   } finally {
     await page.close();
   }
