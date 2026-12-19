@@ -320,9 +320,15 @@ test("assessIngestBoundaryHardeningContract enforces all v4.5.20 security invari
     revokedBearerStatus: 401,
     sitemapPolyglotStatus: 400,
     emlEndpointStatus: 200,
+    emlLoaded: true,
     emlVerificationMode: "audit-only",
+    emlPolicyFlagsPresent: true,
   };
   assert.equal(assessIngestBoundaryHardeningContract(baseline).passed, true);
+  assert.equal(
+    assessIngestBoundaryHardeningContract({...baseline, emlLoaded: false, emlVerificationMode: ""}).passed,
+    true,
+  );
 
   const broken = assessIngestBoundaryHardeningContract({
     ...baseline,
