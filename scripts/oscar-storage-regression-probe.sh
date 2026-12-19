@@ -16,7 +16,8 @@ umask 077
 # and canonical storage-path acknowledgements, and the probe additionally
 # requires an exact per-run token.
 
-fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+LAST_FAIL_MSG=''
+fail() { LAST_FAIL_MSG="$*"; printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 probe_phase() { printf '[probe-phase] %s\n' "$*" >&2; }
 [[ ${1:-} == --release-dir ]] || fail 'Expected --release-dir.'
 release_dir=${2:-}; shift 2
@@ -5017,6 +5018,9 @@ EOF
         fi
       fi
       rm -rf -- "$backup_work"
+      if [[ $status -ne 0 && -n ${LAST_FAIL_MSG:-} ]]; then
+        printf 'ERROR: %s\n' "$LAST_FAIL_MSG" >&2
+      fi
       $had_errexit && set -e
       return "$status"
     }
@@ -5405,10 +5409,11 @@ EOF
 
 #define MAX_MEMBERS 15000000ULL
 #define MAX_META_SIZE (16U * 1024U * 1024U)
-#define MAX_WANT 4096
+#define MAX_WANT 1000000U
 
-static char *want_retained[MAX_WANT];
+static char **want_retained = NULL;
 static size_t want_count = 0;
+static size_t want_cap = 0;
 
 static int read_exact(unsigned char *buf, size_t n) {
     size_t got = 0;
@@ -5578,11 +5583,15 @@ static int match_retained_jpeg(const char *s, size_t len) {
            memcmp(tail + 9, ".jpg", 4) == 0;
 }
 
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
 static int in_want_retained(const char *s) {
-    for (size_t i = 0; i < want_count; i++) {
-        if (strcmp(want_retained[i], s) == 0) return 1;
-    }
-    return 0;
+    if (want_count == 0) return 0;
+    return bsearch(&s, want_retained, want_count, sizeof(want_retained[0]), cmp_str_ptr) != NULL;
 }
 
 static void load_want_retained(const char *inv_path) {
@@ -5599,10 +5608,20 @@ static void load_want_retained(const char *inv_path) {
         char *bar2 = strchr(p, '|');
         if (bar2) *bar2 = '\0';
         if (*p == '\0') continue;
-        if (in_want_retained(p)) continue;
         if (want_count >= MAX_WANT) {
             fclose(fp);
-            exit(20);
+            exit(25);
+        }
+        if (want_count == want_cap) {
+            size_t next_cap = want_cap == 0 ? 4096U : want_cap * 2U;
+            if (next_cap > MAX_WANT) next_cap = MAX_WANT;
+            char **next_arr = realloc(want_retained, next_cap * sizeof(want_retained[0]));
+            if (!next_arr) {
+                fclose(fp);
+                exit(23);
+            }
+            want_retained = next_arr;
+            want_cap = next_cap;
         }
         want_retained[want_count] = strdup(p);
         if (!want_retained[want_count]) {
@@ -5612,6 +5631,18 @@ static void load_want_retained(const char *inv_path) {
         want_count++;
     }
     fclose(fp);
+    if (want_count > 1) {
+        qsort(want_retained, want_count, sizeof(want_retained[0]), cmp_str_ptr);
+        size_t out = 1;
+        for (size_t i = 1; i < want_count; i++) {
+            if (strcmp(want_retained[i], want_retained[out - 1]) == 0) {
+                free(want_retained[i]);
+            } else {
+                want_retained[out++] = want_retained[i];
+            }
+        }
+        want_count = out;
+    }
 }
 
 static int safe_extract_regular(const char *extract_root, const char *norm_rel, uint64_t size) {
@@ -5968,6 +5999,7 @@ int main(int argc, char **argv) {
     free(pax_path);
     free(global_pax_path);
     for (size_t i = 0; i < want_count; i++) free(want_retained[i]);
+    free(want_retained);
     return 0;
 }
 OSCAR_C_STATE_INSPECT
@@ -6184,6 +6216,9 @@ OSCAR_PY_STATE_INSPECT
       if [[ $py_rc == 20 ]]; then
         rm -rf -- "$combined_extract_dir"
         fail 'OSCAR state backup member inventory exceeds its 15,000,000-entry safety bound.'
+      elif [[ $py_rc == 25 ]]; then
+        rm -rf -- "$combined_extract_dir"
+        fail 'Expected retained-media backup inventory exceeds its 1,000,000-entry safety bound.'
       elif [[ $py_rc == 21 ]]; then
         rm -rf -- "$combined_extract_dir"
         fail 'OSCAR state backup contains an absolute or traversal member.'
