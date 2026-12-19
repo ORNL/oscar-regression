@@ -1947,6 +1947,47 @@ with tarfile.open(sys.argv[1], "w:gz") as tf:
         }
       }
 
+      if (!forcePython) {
+        // Regression test: multi-month 50-lane deployments exceed 4,096 processed-index files;
+        // C inspector must grow dynamically (past old fixed MAX_WANT=4096) and deduplicate via qsort/bsearch.
+        const largeWork = resolve(work, "work-large-want-c");
+        mkdirSync(largeWork, {recursive: true});
+        const largeRoot = resolve(work, "root-large-want-c");
+        mkdirSync(largeRoot, {recursive: true});
+        execFileSync("cp", [gnuArchivePath, resolve(largeRoot, "oscar-state.tar.gz")]);
+        const largeInv = resolve(largeWork, "expected-retained-members.txt");
+        const invLines: string[] = [];
+        for (let i = 0; i < 5200; i++) {
+          invLines.push(`P|files/videos/retained-media/v1/retention-processed-index/${String(i).padStart(19, "0")}-00.idx|sha|36`);
+        }
+        // Include duplicates and real archive targets after entry #5200 to test realloc + qsort + bsearch
+        invLines.push(
+          "P|files/videos/retained-media/v1/retention-processed-index/0000000000000000001-00.idx|sha|36",
+          "M|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json|sha|12",
+          `M|${longManifestRel}|sha|18`,
+          "J|files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/frame-01.jpg|sha|5",
+        );
+        writeFileSync(largeInv, `${invLines.join("\n")}\n`);
+        const largeScript = [
+          "set -Eeuo pipefail",
+          'fail() { echo "FAIL: $*" >&2; exit 1; }',
+          "export OSCAR_PROBE_FORCE_PYTHON_TAR=0",
+          `root=${JSON.stringify(largeRoot)}`,
+          `backup_work=${JSON.stringify(largeWork)}`,
+          `expected_inventory=${JSON.stringify(largeInv)}`,
+          "journal_confirmed_count=1",
+          `oscar_state_sha=${JSON.stringify(gnuSha)}`,
+          listSnippet,
+          'printf "%s|%s|%s\\n" "$use_c_inspector" "$python_stream_inspected" "$state_sha_verified"',
+        ].join("\n");
+        const largeOut = execFileSync("bash", ["-c", largeScript], {encoding: "utf8"}).trim();
+        assert.equal(largeOut, "true|true|true", "C inspector must handle >5,200 expected inventory entries cleanly");
+        assert.equal(
+          readFileSync(resolve(largeWork, "state-combined-extracted/files/videos/retained-media/v1/events/ev-1/lanes/l1/cameras/c1/manifest.json"), "utf8"),
+          "{\"ok\":true}\n",
+        );
+      }
+
       assert.throws(
         () => runInspector(`bad-sha-${mode}`, "0".repeat(64), gnuArchivePath, forcePython),
         /Independent OSCAR state archive checksum verification failed/,
@@ -1977,6 +2018,10 @@ test("backup-check runs oscar.sh backup-verify concurrently with independent str
   assert.ok(block.includes('if [[ ${1:-} == --skip-redundant-backup-reverify ]]; then'));
   assert.ok(block.includes('"redundantBackupReverifySkipped":%s'));
   assert.ok(block.includes("if [[ -n ${backup_verify_pid:-} ]]; then"), "cleanup_backup_check must reap background backup-verify");
+  assert.ok(
+    block.includes('if [[ $status -ne 0 && -n ${LAST_FAIL_MSG:-} ]]; then'),
+    "cleanup_backup_check must re-emit LAST_FAIL_MSG after reaping concurrent backup-verify so real failure reason is never buried",
+  );
   const storageScenario = readFileSync(resolve("src/scenarios/storage.ts"), "utf8");
   assert.ok(
     storageScenario.includes('this.config.skipRedundantBackupReverify'),
