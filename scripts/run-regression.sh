@@ -89,10 +89,12 @@ cleanup_regression_session() {
       systemctl --user start "$unit" >/dev/null 2>&1 || true
     done
   fi
-  if [[ -n "$ssh_control_dir" ]]; then
+  if [[ "${#ssh_mux_targets[@]}" -gt 0 ]]; then
     for target in "${ssh_mux_targets[@]}"; do
       ssh -o BatchMode=yes -o "ControlPath=$ssh_control_dir/s-%C" -O exit "$target" >/dev/null 2>&1 || true
     done
+  fi
+  if [[ -n "$ssh_control_dir" ]]; then
     rm -rf -- "$ssh_control_dir" 2>/dev/null || true
     ssh_control_dir=""
   fi
@@ -127,7 +129,10 @@ if [[ "${OSCAR_SKIP_BACKUP_TIMER_QUIESCE:-0}" != "1" ]] \
   oscar_identity="${SSH_IDENTITY_FILE:-$(read_dotenv_var SSH_IDENTITY_FILE)}"
   if [[ -n "$oscar_target" && "$oscar_release_dir" == /* ]]; then
     ssh_mux_targets+=("$oscar_target")
-    mapfile -d '' -t bflags < <(ssh_mux_flags "$oscar_target" "$oscar_identity")
+    bflags=()
+    while IFS= read -r -d '' flag; do
+      bflags+=("$flag")
+    done < <(ssh_mux_flags "$oscar_target" "$oscar_identity")
     if ssh "${bflags[@]}" "$oscar_target" \
       "if sudo -n systemctl is-active --quiet oscar-continual-backup.timer 2>/dev/null; then
          sudo -n systemctl stop oscar-continual-backup.timer
@@ -166,7 +171,10 @@ if [[ "${OSCAR_SKIP_HUB_MAINTENANCE:-0}" != "1" ]] && [[ "$profile" != "smoke" ]
     ssh_mux_targets+=("$hub_maintenance_target")
     maint_reason="${HUB_MAINTENANCE_REASON:-Down for automated OSCAR regression testing ($profile)}"
     printf -v maint_reason_q '%q' "$maint_reason"
-    mapfile -d '' -t hflags < <(ssh_mux_flags "$hub_maintenance_target")
+    hflags=()
+    while IFS= read -r -d '' flag; do
+      hflags+=("$flag")
+    done < <(ssh_mux_flags "$hub_maintenance_target")
     if ssh "${hflags[@]}" "$hub_maintenance_target" \
       "sudo /opt/oscar-federation-hub/oscar-hub.sh maintenance on '$hub_maintenance_slug' --reason $maint_reason_q" >/dev/null 2>&1; then
       hub_maintenance_active=1
