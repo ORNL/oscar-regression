@@ -261,6 +261,35 @@ test("findForbiddenRetiredRuntimeJars catches retired H2, occupancy, video, rtpc
   assert.deepEqual(findForbiddenRetiredRuntimeJars(["sensorhub-core-2.0.jar", "sensorhub-datastore-postgis-2.0.jar"]), []);
 });
 
+test("findForbiddenRetiredRuntimeJars with includeV4522Drivers rejects retired proximity, zwave, tstar, kromek, d5-occupancy, pi4j, and jSerialComm JARs", () => {
+  const v4522Sample = [
+    "sensorhub-core-2.0.jar",
+    "sensorhub-driver-rs350-1.0.jar",
+    "sensorhub-driver-phone-1.0.jar",
+    "sensorhub-driver-proximity-1.0.jar",
+    "sensorhub-driver-zwave-1.0.jar",
+    "sensorhub-driver-zwave-door-1.0.jar",
+    "sensorhub-driver-tstar-1.0.jar",
+    "sensorhub-driver-kromek-d3s-1.0.jar",
+    "sensorhub-driver-kromek-d5-1.0.jar",
+    "sensorhub-process-d5-occupancy-1.0.jar",
+    "pi4j-core-1.2.jar",
+    "jSerialComm-2.11.4.jar",
+  ];
+  assert.deepEqual(findForbiddenRetiredRuntimeJars(v4522Sample), []);
+  assert.deepEqual(findForbiddenRetiredRuntimeJars(v4522Sample, {includeV4522Drivers: true}), [
+    "sensorhub-driver-proximity-1.0.jar",
+    "sensorhub-driver-zwave-1.0.jar",
+    "sensorhub-driver-zwave-door-1.0.jar",
+    "sensorhub-driver-tstar-1.0.jar",
+    "sensorhub-driver-kromek-d3s-1.0.jar",
+    "sensorhub-driver-kromek-d5-1.0.jar",
+    "sensorhub-process-d5-occupancy-1.0.jar",
+    "pi4j-core-1.2.jar",
+    "jSerialComm-2.11.4.jar",
+  ]);
+});
+
 test("parseNormalZoneHighOrderBlocks inspects Normal zone specifically so DMA32 cannot mask starvation", () => {
   const starvedBuddy = [
     "Node 0, zone    DMA32   1079   3930   3038   2025    809    391    186     25      3      0      0 ",

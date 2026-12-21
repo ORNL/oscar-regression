@@ -124,6 +124,8 @@ const FORBIDDEN_SECRET_PATTERNS: ReadonlyArray<{readonly label: string; readonly
 export const VAADIN_FORBIDDEN_JAR_RE = /^(?:vaadin|gwt|atmosphere|sensorhub-webui-).*\.jar$/i;
 export const RETIRED_RUNTIME_FORBIDDEN_JAR_RE =
   /^(?:vaadin|gwt|atmosphere|sensorhub-webui-|sensorhub-datastore-h2|sensorhub-service-video|sensorhub-process-occupancy|sensorhub-driver-rtpcam|isoparser|mp4parser).*\.jar$/i;
+export const RETIRED_V4522_DRIVER_JAR_RE =
+  /^(?:sensorhub-driver-(?:proximity|tstar|kromek-d3s|kromek-d5|zwave(?:-[a-z0-9-]+)?)|sensorhub-process-d5-occupancy|pi4j-core|jSerialComm).*\.jar$/i;
 
 export function findForbiddenVaadinJars(jarNames: readonly string[]): string[] {
   return jarNames
@@ -131,10 +133,18 @@ export function findForbiddenVaadinJars(jarNames: readonly string[]): string[] {
     .filter((n) => n.length > 0 && VAADIN_FORBIDDEN_JAR_RE.test(n));
 }
 
-export function findForbiddenRetiredRuntimeJars(jarNames: readonly string[]): string[] {
+export function findForbiddenRetiredRuntimeJars(
+  jarNames: readonly string[],
+  options?: {readonly includeV4522Drivers?: boolean},
+): string[] {
   return jarNames
     .map((n) => n.trim())
-    .filter((n) => n.length > 0 && RETIRED_RUNTIME_FORBIDDEN_JAR_RE.test(n));
+    .filter(
+      (n) =>
+        n.length > 0 &&
+        (RETIRED_RUNTIME_FORBIDDEN_JAR_RE.test(n) ||
+          (options?.includeV4522Drivers === true && RETIRED_V4522_DRIVER_JAR_RE.test(n))),
+    );
 }
 
 export interface WslGuestMemoryPostureObservation {
