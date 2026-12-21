@@ -332,17 +332,22 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
     // 6. Remote container retired runtime JAR verification (Linux, macOS, and Windows wsl-native)
     const isWindowsReleaseDir = Boolean(this.config.oscarReleaseDirectory && /^[A-Za-z]:\\/.test(this.config.oscarReleaseDirectory));
     const checkRetiredRuntimeJars = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 5, 1);
+    const checkV4522RetiredDrivers = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 5, 22);
     if (this.config.oscarSshTarget && this.config.profile !== "windows-acceptance") {
       await this.check({
         scenario: "site-reference",
         category: "zero-vaadin-jars",
-        action: checkRetiredRuntimeJars
-          ? "verify running oscar container contains zero retired Vaadin / H2 / legacy occupancy / video JARs"
-          : "verify running oscar container contains zero Vaadin 8 / GWT / Atmosphere / sensorhub-webui JARs",
+        action: checkV4522RetiredDrivers
+          ? "verify running oscar container contains zero retired Vaadin / H2 / legacy occupancy / video / dead sensor driver JARs"
+          : checkRetiredRuntimeJars
+            ? "verify running oscar container contains zero retired Vaadin / H2 / legacy occupancy / video JARs"
+            : "verify running oscar container contains zero Vaadin 8 / GWT / Atmosphere / sensorhub-webui JARs",
         target: `${this.config.oscarSshTarget}:/opt/oscar/lib`,
-        expected: checkRetiredRuntimeJars
-          ? "0 retired runtime JARs (vaadin*, gwt*, atmosphere*, sensorhub-webui-*, sensorhub-datastore-h2*, sensorhub-service-video*, sensorhub-process-occupancy*, sensorhub-driver-rtpcam*, isoparser*, mp4parser*) inside running oscar container"
-          : "0 JARs matching vaadin*, gwt*, atmosphere*, or sensorhub-webui-* inside running oscar container",
+        expected: checkV4522RetiredDrivers
+          ? "0 retired runtime or dead-driver JARs (vaadin*, sensorhub-datastore-h2*, sensorhub-driver-{proximity,zwave*,tstar,kromek-d3s,kromek-d5}*, sensorhub-process-d5-occupancy*, pi4j-core*, jSerialComm*) inside running oscar container"
+          : checkRetiredRuntimeJars
+            ? "0 retired runtime JARs (vaadin*, gwt*, atmosphere*, sensorhub-webui-*, sensorhub-datastore-h2*, sensorhub-service-video*, sensorhub-process-occupancy*, sensorhub-driver-rtpcam*, isoparser*, mp4parser*) inside running oscar container"
+            : "0 JARs matching vaadin*, gwt*, atmosphere*, or sensorhub-webui-* inside running oscar container",
       }, async () => {
         let stdout = "";
         if (isLocalSshTarget(this.config.oscarSshTarget)) {
@@ -368,7 +373,7 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         }
         const jars = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const forbidden = checkRetiredRuntimeJars
-          ? findForbiddenRetiredRuntimeJars(jars)
+          ? findForbiddenRetiredRuntimeJars(jars, {includeV4522Drivers: checkV4522RetiredDrivers})
           : findForbiddenVaadinJars(jars);
         return {
           passed: jars.length > 50 && forbidden.length === 0,
@@ -629,16 +634,16 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
           await page.getByTestId(`admin-mobile-edit-${tempMob.id}`).waitFor({state: "visible", timeout: 10_000});
           await page.getByTestId(`admin-mobile-edit-${tempMob.id}`).click();
           await page.getByTestId("admin-mobile-edit-dialog").waitFor({state: "visible", timeout: 10_000});
-          const mobSwitchD5Ok = await clickMuiSelectOption("schema-subtype-detectorConfig", /D5|Kromek/i);
+          const mobSwitchPhoneOk = await clickMuiSelectOption("schema-subtype-detectorConfig", /OSCAR-MIKE|Phone/i);
           const fixedFieldsHidden =
             (await page.locator('[data-testid="schema-subtype-laneOptionsConfig.rpmConfig"]').count()) === 0 &&
             (await page.locator('[data-testid="schema-field-webRelayConfig.enabled"]').count()) === 0;
           await page.getByTestId("admin-mobile-save-btn").click();
           await page.getByTestId("admin-mobile-edit-dialog").waitFor({state: "hidden", timeout: 20_000});
-          if (!mobSwitchD5Ok || !fixedFieldsHidden) {
-            failures.push(`Mobile Detector polymorphic/hidden check failed (switchD5=${mobSwitchD5Ok}, fixedHidden=${fixedFieldsHidden})`);
+          if (!mobSwitchPhoneOk || !fixedFieldsHidden) {
+            failures.push(`Mobile Detector polymorphic/hidden check failed (switchPhone=${mobSwitchPhoneOk}, fixedHidden=${fixedFieldsHidden})`);
           }
-          metrics.push(`mobile(switchD5=${mobSwitchD5Ok},fixedHidden=${fixedFieldsHidden})`);
+          metrics.push(`mobile(switchPhone=${mobSwitchPhoneOk},fixedHidden=${fixedFieldsHidden})`);
 
           await page.getByTestId(`admin-mobile-delete-${tempMob.id}`).click();
           await page.getByTestId("admin-mobile-delete-dialog").waitFor({state: "visible", timeout: 8_000});
