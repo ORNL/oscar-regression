@@ -1,5 +1,6 @@
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
+import {request as playwrightRequest} from "playwright";
 import {
   assessIngestBoundaryHardeningContract,
   assessLegacyAdminRedirect,
@@ -19,6 +20,173 @@ import {extractDuckDbOpenCounter} from "../subsystem-diagnostics.js";
 import type {ScenarioRunnerHost} from "./index.js";
 
 const execFileAsync = promisify(execFile);
+
+interface AdminCleanupSweepTargets {
+  lanes?: string[];
+  mobileDetectors?: string[];
+  mobileTokenLabels?: string[];
+  explicitIds?: Array<{kind: "lanes" | "mobile-detectors"; id: string}>;
+}
+
+interface AdminCleanupSweepResult {
+  deleted: string[];
+  remaining: string[];
+  errors: string[];
+}
+
+/**
+ * Sweep temporary regression admin entities (TmpAdmn1, TmpMob1, SecPhone1) via an
+ * independent HTTP Basic APIRequestContext so cleanup still succeeds even if the
+ * Playwright page/context closes, times out, or fails partway through a scenario.
+ */
+async function sweepAdminTestEntities(
+  host: ScenarioRunnerHost,
+  targets: AdminCleanupSweepTargets,
+): Promise<AdminCleanupSweepResult> {
+  const deleted: string[] = [];
+  const errors: string[] = [];
+  const laneNames = new Set((targets.lanes ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const mobileNames = new Set((targets.mobileDetectors ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const tokenLabels = new Set((targets.mobileTokenLabels ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const authHeader = `Basic ${Buffer.from(`${host.config.oscarUsername}:${host.config.oscarPassword}`).toString("base64")}`;
+
+  const ctx = await playwrightRequest.newContext({
+    ignoreHTTPSErrors: true,
+    extraHTTPHeaders: {
+      Authorization: authHeader,
+      Accept: "application/json",
+    },
+  });
+
+  const deleteByKindAndId = async (kind: "lanes" | "mobile-detectors", id: string, label: string): Promise<void> => {
+    try {
+      const res = await ctx.delete(host.viewerUrl(`/sensorhub/oscar/admin/${kind}/${encodeURIComponent(id)}`), {
+        headers: {"X-Requested-With": "OSCAR-Viewer"},
+        timeout: 15_000,
+      });
+      const st = res.status();
+      await res.dispose();
+      if (st >= 200 && st < 300) {
+        deleted.push(`${kind}:${label}(${id})`);
+      } else if (st !== 404) {
+        errors.push(`DELETE ${kind}/${id} (${label}) returned HTTP ${st}`);
+      }
+    } catch (err) {
+      errors.push(`DELETE ${kind}/${id} (${label}) threw ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  let remaining: string[] = [];
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      remaining = [];
+      if (attempt === 0) {
+        for (const item of [...(targets.explicitIds ?? [])].reverse()) {
+          await deleteByKindAndId(item.kind, item.id, item.id);
+        }
+      }
+
+      if (tokenLabels.size > 0) {
+        try {
+          const tokRes = await ctx.get(host.viewerUrl("/sensorhub/session/admin/mobile-tokens"), {timeout: 10_000});
+          if (tokRes.ok()) {
+            const tokJson = await tokRes.json() as {tokens?: Array<{id?: string; label?: string}>};
+            for (const tok of tokJson.tokens ?? []) {
+              if (tok.id && tok.label && tokenLabels.has(tok.label.trim().toLowerCase())) {
+                const delTok = await ctx.delete(
+                  host.viewerUrl(`/sensorhub/session/admin/mobile-tokens/${encodeURIComponent(tok.id)}`),
+                  {
+                    headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"},
+                    data: {},
+                    timeout: 10_000,
+                  },
+                );
+                await delTok.dispose();
+              }
+            }
+          }
+          await tokRes.dispose();
+        } catch {
+          // Best-effort token sweep
+        }
+      }
+
+      if (laneNames.size > 0) {
+        try {
+          const res = await ctx.get(host.viewerUrl("/sensorhub/oscar/admin/lanes?lang=en"), {timeout: 15_000});
+          if (res.ok()) {
+            const json = await res.json() as {lanes?: Array<{id?: string; name?: string}>};
+            for (const lane of json.lanes ?? []) {
+              if (lane.id && lane.name && laneNames.has(lane.name.trim().toLowerCase())) {
+                await deleteByKindAndId("lanes", lane.id, lane.name);
+              }
+            }
+          }
+          await res.dispose();
+        } catch (err) {
+          errors.push(`GET lanes sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (mobileNames.size > 0) {
+        try {
+          const res = await ctx.get(host.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {timeout: 15_000});
+          if (res.ok()) {
+            const json = await res.json() as {mobileDetectors?: Array<{id?: string; name?: string}>};
+            for (const mob of json.mobileDetectors ?? []) {
+              if (mob.id && mob.name && mobileNames.has(mob.name.trim().toLowerCase())) {
+                await deleteByKindAndId("mobile-detectors", mob.id, mob.name);
+              }
+            }
+          }
+          await res.dispose();
+        } catch (err) {
+          errors.push(`GET mobile-detectors sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // Re-verify zero matching temp entities remain
+      if (laneNames.size > 0) {
+        try {
+          const checkRes = await ctx.get(host.viewerUrl("/sensorhub/oscar/admin/lanes?lang=en"), {timeout: 10_000});
+          if (checkRes.ok()) {
+            const json = await checkRes.json() as {lanes?: Array<{id?: string; name?: string}>};
+            for (const lane of json.lanes ?? []) {
+              if (lane.name && laneNames.has(lane.name.trim().toLowerCase())) {
+                remaining.push(`lane:${lane.name}(${lane.id ?? "?"})`);
+              }
+            }
+          }
+          await checkRes.dispose();
+        } catch {
+          // Retry on next loop
+        }
+      }
+      if (mobileNames.size > 0) {
+        try {
+          const checkRes = await ctx.get(host.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {timeout: 10_000});
+          if (checkRes.ok()) {
+            const json = await checkRes.json() as {mobileDetectors?: Array<{id?: string; name?: string}>};
+            for (const mob of json.mobileDetectors ?? []) {
+              if (mob.name && mobileNames.has(mob.name.trim().toLowerCase())) {
+                remaining.push(`mobile:${mob.name}(${mob.id ?? "?"})`);
+              }
+            }
+          }
+          await checkRes.dispose();
+        } catch {
+          // Retry on next loop
+        }
+      }
+
+      if (remaining.length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  } finally {
+    await ctx.dispose().catch(() => undefined);
+  }
+  return {deleted, remaining, errors};
+}
 
 /**
  * Wave 4 (`ORNL/oscar#276`) end-to-end verification of:
@@ -459,6 +627,9 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
       };
 
       try {
+        // Pre-sweep any leftover temporary entities from a previously interrupted run
+        await sweepAdminTestEntities(this, {lanes: [tempLaneName], mobileDetectors: [tempMobileName]});
+
         // 1. Lanes & CSV
         await this.goto(page, "/admin/?tab=lanes");
         await page.getByTestId("admin-lanes-panel").waitFor({state: "visible", timeout: this.config.uiTimeoutMs});
@@ -958,10 +1129,13 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         }
         metrics.push(`parquetAndCoreGuards(pickerClean=${forbiddenPicker.length === 0},h2=${h2Status},oscarStop=${oscarStopStatus},duck=${duckGuardStatus},mode=${parquetGuardStatus})`);
       } finally {
-        for (const item of createdTempIds.reverse()) {
-          await req.delete(this.viewerUrl(`/sensorhub/oscar/admin/${item.kind}/${encodeURIComponent(item.id)}`), {
-            headers: {"X-Requested-With": "OSCAR-Viewer"},
-          }).catch(() => undefined);
+        const sweep = await sweepAdminTestEntities(this, {
+          lanes: [tempLaneName],
+          mobileDetectors: [tempMobileName],
+          explicitIds: createdTempIds,
+        });
+        if (sweep.remaining.length > 0) {
+          failures.push(`Temporary admin entity cleanup incomplete: remaining=${sweep.remaining.join(",")}${sweep.errors.length > 0 ? ` (${sweep.errors.join("; ")})` : ""}`);
         }
       }
 
@@ -994,8 +1168,13 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
         const statelessCtx = await this.browser.playwrightBrowser().newContext({ignoreHTTPSErrors: true});
         let tempPhoneId: string | undefined;
         let tempTokenId: string | undefined;
+        const tempPhoneName = "SecPhone1";
+        let cleanupFailure = "";
         try {
-          const tempPhoneName = "SecPhone1";
+          await sweepAdminTestEntities(this, {
+            mobileDetectors: [tempPhoneName],
+            mobileTokenLabels: ["Regression SecPhone1"],
+          });
           const createRes = await req.post(this.viewerUrl("/sensorhub/oscar/admin/mobile-detectors?lang=en"), {
             headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"},
             data: {
@@ -1248,8 +1427,8 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
             emlPolicyFlagsPresent,
           });
           return {
-            passed: assessment.passed,
-            observed: `${assessment.summary}${assessment.passed ? "" : `; failures=${assessment.failures.join(" | ")}`}`,
+            passed: assessment.passed && !cleanupFailure,
+            observed: `${assessment.summary}${assessment.passed ? "" : `; failures=${assessment.failures.join(" | ")}`}${cleanupFailure ? `; ${cleanupFailure}` : ""}`,
           };
         } finally {
           await statelessCtx.close().catch(() => undefined);
@@ -1259,11 +1438,14 @@ export async function siteReferenceScenario(this: ScenarioRunnerHost): Promise<v
               {headers: {"X-Requested-With": "OSCAR-Viewer", "Content-Type": "application/json"}, data: {}},
             ).catch(() => undefined);
           }
-          if (tempPhoneId) {
-            await req.delete(
-              this.viewerUrl(`/sensorhub/oscar/admin/mobile-detectors/${encodeURIComponent(tempPhoneId)}`),
-              {headers: {"X-Requested-With": "OSCAR-Viewer"}},
-            ).catch(() => undefined);
+          const sweep = await sweepAdminTestEntities(this, {
+            mobileDetectors: [tempPhoneName],
+            mobileTokenLabels: ["Regression SecPhone1"],
+            explicitIds: tempPhoneId ? [{kind: "mobile-detectors", id: tempPhoneId}] : [],
+          });
+          if (sweep.remaining.length > 0) {
+            cleanupFailure = `SecPhone1 cleanup incomplete: remaining=${sweep.remaining.join(",")}`;
+            throw new Error(cleanupFailure);
           }
         }
       });
