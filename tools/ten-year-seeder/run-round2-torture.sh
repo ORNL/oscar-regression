@@ -590,6 +590,38 @@ preflight_and_stage() {
   sudo cp -a "$RELEASE_SRC/." "$_RELEASE_DIR/"
   sudo chown -R 0:0 "$_RELEASE_DIR"
   sudo chmod 0755 "$_RELEASE_DIR"
+
+  # Stage oscar-ctl binary into @release/bin when $RELEASE_SRC is a raw git checkout
+  # (required by v4.6.0+ slim oscar-ups.sh shims; harmless no-op when bin/ is already present).
+  local host_arch ctl_name staged_ctl ctl_src repo_root
+  case "$(uname -m)" in
+    x86_64|amd64) host_arch="amd64" ;;
+    aarch64|arm64) host_arch="arm64" ;;
+    *) host_arch="$(uname -m)" ;;
+  esac
+  ctl_name="oscar-ctl-linux-${host_arch}"
+  staged_ctl="$_RELEASE_DIR/bin/${ctl_name}"
+  if [[ ! -x "$staged_ctl" ]]; then
+    ctl_src=""
+    repo_root="$(cd "$RELEASE_SRC/../.." 2>/dev/null && pwd -P || true)"
+    if [[ -n "${OSCAR_CTL_BIN:-}" && -x "${OSCAR_CTL_BIN}" ]]; then
+      ctl_src="${OSCAR_CTL_BIN}"
+    elif [[ -n "$repo_root" && -x "$repo_root/build/oscar-ctl/bin/${ctl_name}" ]]; then
+      ctl_src="$repo_root/build/oscar-ctl/bin/${ctl_name}"
+    elif [[ -n "$repo_root" && -d "$repo_root/oscar-ctl" ]] && command -v go >/dev/null 2>&1; then
+      log "Building ${ctl_name} from $repo_root/oscar-ctl for Phase 5 UPS shim..."
+      (cd "$repo_root/oscar-ctl" && CGO_ENABLED=0 GOOS=linux GOARCH="$host_arch" go build -trimpath -ldflags="-s -w" -o "$_TMP_WORK/${ctl_name}" ./cmd/oscar-ctl)
+      ctl_src="$_TMP_WORK/${ctl_name}"
+    fi
+    if [[ -n "$ctl_src" && -x "$ctl_src" ]]; then
+      sudo mkdir -p "$_RELEASE_DIR/bin"
+      sudo cp -f "$ctl_src" "$staged_ctl"
+      sudo chown 0:0 "$staged_ctl"
+      sudo chmod 0755 "$staged_ctl"
+      log "Staged ${ctl_name} into $_RELEASE_DIR/bin/"
+    fi
+  fi
+
   sudo mkdir -p "$_RELEASE_DIR/secrets" "$_RELEASE_DIR/tls" "$_RELEASE_DIR/ups"
   sudo chmod 0700 "$_RELEASE_DIR/secrets" "$_RELEASE_DIR/tls"
   sudo chmod 0755 "$_RELEASE_DIR/ups"
@@ -1316,9 +1348,21 @@ run_phase_5() {
   # Fire real oscar-ups.sh shutdown --no-host-poweroff while traffic is actively writing!
   local ups_env_file="$_RELEASE_DIR/ups.env"
   local ups_lock="$_RELEASE_DIR/ups-shutdown.lock"
+  local ups_host_arch ups_ctl_env=()
+  case "$(uname -m)" in
+    x86_64|amd64) ups_host_arch="amd64" ;;
+    aarch64|arm64) ups_host_arch="arm64" ;;
+    *) ups_host_arch="$(uname -m)" ;;
+  esac
+  if [[ -x "$_RELEASE_DIR/bin/oscar-ctl-linux-${ups_host_arch}" ]]; then
+    ups_ctl_env=("OSCAR_CTL_BIN=$_RELEASE_DIR/bin/oscar-ctl-linux-${ups_host_arch}")
+  elif [[ -n "${OSCAR_CTL_BIN:-}" && -x "${OSCAR_CTL_BIN}" ]]; then
+    ups_ctl_env=("OSCAR_CTL_BIN=${OSCAR_CTL_BIN}")
+  fi
   local t_sd="$(date +%s)"
   local sd_status="PASS"
   if ! sudo env \
+      "${ups_ctl_env[@]}" \
       "OSCAR_UPS_CONFIG_FILE=$ups_env_file" \
       "OSCAR_UPS_SKIP_SYSTEMD=1" \
       "OSCAR_UPS_LOCK_DIR=$ups_lock" \
