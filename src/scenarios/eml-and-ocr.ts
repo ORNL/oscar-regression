@@ -737,13 +737,11 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
       await dialog.waitFor({state: "hidden"});
 
       const matchedOccupancies = await poll(async () => {
-        const rows = page.locator(".MuiDataGrid-row");
-        const count = await rows.count();
-        const occs: string[] = [];
-        for (let i = 0; i < count; i++) {
-          occs.push((await rows.nth(i).locator('[data-field="occupancyCount"]').innerText().catch(() => "")).trim());
-        }
-        return occs;
+        const texts = await page
+          .locator('.MuiDataGrid-row [data-field="occupancyCount"]')
+          .allInnerTexts()
+          .catch(() => [] as string[]);
+        return texts.map((value) => value.trim()).filter(Boolean);
       }, occs => occs.includes(String(confirmedReleaseTrigger.occupancyCount)), {
         timeoutMs: 30_000,
         intervalMs: 500,
@@ -788,13 +786,11 @@ export async function emlAutoAdjudication(this: ScenarioRunnerHost): Promise<voi
       await dialog.waitFor({state: "hidden"});
 
       const matchedOccupancies = await poll(async () => {
-        const rows = page.locator(".MuiDataGrid-row");
-        const count = await rows.count();
-        const occs: string[] = [];
-        for (let i = 0; i < count; i++) {
-          occs.push((await rows.nth(i).locator('[data-field="occupancyCount"]').innerText().catch(() => "")).trim());
-        }
-        return occs;
+        const texts = await page
+          .locator('.MuiDataGrid-row [data-field="occupancyCount"]')
+          .allInnerTexts()
+          .catch(() => [] as string[]);
+        return texts.map((value) => value.trim()).filter(Boolean);
       }, occs => occs.includes(String(confirmedReleaseTrigger.occupancyCount)), {
         timeoutMs: 30_000,
         intervalMs: 500,
