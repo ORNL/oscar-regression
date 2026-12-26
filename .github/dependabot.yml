@@ -7,6 +7,14 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    ignore:
+      # TypeScript 7.x (typescript-go) removed the JS programmatic Compiler API
+      # (ts.createSourceFile / ts.forEachChild) required by tests/harness-guards.test.ts.
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
+      # CI (.github/workflows/ci.yml) and staging run Node 22; lab hosts run Node 24.
+      - dependency-name: "@types/node"
+        versions: [">= 25.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
