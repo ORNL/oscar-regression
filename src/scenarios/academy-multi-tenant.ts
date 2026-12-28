@@ -2,11 +2,16 @@ import type {APIRequestContext, Browser, BrowserContext, Frame, Page} from "play
 import {
   ACADEMY_DOCKER_INVENTORY_SHELL_SCRIPT,
   ACADEMY_ENDED_NOTICE_PATTERNS,
+  assessAcademyCapacityGauge,
   assessAcademyCapacityRejection,
+  assessAcademyColdStartTiming,
+  assessAcademyLiveSeatCounter,
   assessAcademyResetRecovery,
   assessAcademySplashTransition,
   assessAcademyTenantIsolation,
+  assessAcademyWaitingRoom,
   assessAcademyZeroResidue,
+  isV464Release,
   parseAcademyDockerResidueInventory,
   verifyAcademyNoGhostSessionRespawn,
   type AcademyDockerResidueInventory,
@@ -434,6 +439,8 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
   const activeSessions: AcademyTenantSession[] = [];
   let sessionA: AcademyTenantSession | undefined;
   let sessionB: AcademyTenantSession | undefined;
+  let observedEffectiveMaxSessions = this.config.academyMaxSessions;
+  const requireV464 = isV464Release(this.config.storageExpectedRelease);
 
   try {
     // Step 1: Authenticate User A (trainee-a) and User B (trainee-b) in isolated contexts.
@@ -444,6 +451,7 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       target: academyBaseUrl,
       expected: "both trainees auto-land on '/' with academyMode=true, sessionMode='dedicated', navbar-academy-session-badge visible, and shared presence badge hidden",
     }, async () => {
+      const bootStartA = Date.now();
       const authA = await createAndAuthenticateAcademySession({
         browser,
         academyBaseUrl,
@@ -454,6 +462,7 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       sessionA = authA.session;
       activeSessions.push(sessionA);
 
+      const bootStartB = Date.now();
       const authB = await createAndAuthenticateAcademySession({
         browser,
         academyBaseUrl,
@@ -465,8 +474,8 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       activeSessions.push(sessionB);
 
       const [readyA, readyB] = await Promise.all([
-        waitForAcademySessionReady(sessionA, academyBaseUrl),
-        waitForAcademySessionReady(sessionB, academyBaseUrl),
+        waitForAcademySessionReady(sessionA, academyBaseUrl).then((r) => ({...r, bootSec: (Date.now() - bootStartA) / 1000})),
+        waitForAcademySessionReady(sessionB, academyBaseUrl).then((r) => ({...r, bootSec: (Date.now() - bootStartB) / 1000})),
       ]);
 
       const assessA = assessAcademySplashTransition({
@@ -485,17 +494,54 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
         sharedPresenceBadgeVisible: readyB.sharedPresenceBadgeVisible,
         expectedOwner: "trainee-b",
       });
+      const timing = assessAcademyColdStartTiming({
+        userABootSec: readyA.bootSec,
+        userBBootSec: readyB.bootSec,
+      });
 
-      const passed = assessA.passed && assessB.passed;
+      const statusA = await fetchAcademyPublicStatus(sessionA.ctx.request, academyBaseUrl, false);
+      const hasGaugePayload =
+        requireV464 || statusA.payload?.effectiveMaxSessions !== undefined;
+      let gaugeSummary = "";
+      let gaugePassed = true;
+      if (hasGaugePayload) {
+        const gauge = assessAcademyCapacityGauge(statusA.payload);
+        gaugePassed = gauge.passed;
+        gaugeSummary = ` | gauge=[${gauge.summary}]`;
+        if (typeof statusA.payload?.effectiveMaxSessions === "number" && statusA.payload.effectiveMaxSessions >= 1) {
+          observedEffectiveMaxSessions = statusA.payload.effectiveMaxSessions;
+        }
+      }
+
+      let seatSummary = "";
+      let seatPassed = true;
+      if (hasGaugePayload) {
+        if (!(await sessionA.page.getByTestId("training-coach-dock").isVisible().catch(() => false))) {
+          await sessionA.page.getByTestId("navbar-training-coach-toggle").click().catch(() => {});
+        }
+        const seatEl = sessionA.page.getByTestId("academy-seats-in-use-line");
+        const seatVisible = await seatEl.waitFor({state: "visible", timeout: 10_000}).then(() => true).catch(() => false);
+        const seatText = seatVisible ? (await seatEl.innerText().catch(() => "")) : "";
+        const seatCheck = assessAcademyLiveSeatCounter({
+          visible: seatVisible,
+          text: seatText,
+          expectedMinActive: 2,
+          expectedEffectiveMax: observedEffectiveMaxSessions,
+        });
+        seatPassed = seatCheck.passed;
+        seatSummary = ` | seats=[${seatCheck.summary}]`;
+      }
+
+      const passed = assessA.passed && assessB.passed && timing.passed && gaugePassed && seatPassed;
       const evidence = passed
         ? ""
         : await this.screenshotOnFailure(
-          assessA.passed ? sessionB.page : sessionA.page,
+          assessA.passed && gaugePassed && seatPassed ? sessionB.page : sessionA.page,
           "academy-multi-tenant-boot-failed",
         );
       return {
         passed,
-        observed: `userA=[${assessA.summary}] | userB=[${assessB.summary}]`,
+        observed: `userA=[${assessA.summary}] | userB=[${assessB.summary}] | ${timing.summary}${gaugeSummary}${seatSummary}`,
         evidence,
         value: passed,
       };
@@ -656,8 +702,9 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       let sessionC: AcademyTenantSession | undefined;
       try {
         // Default ACADEMY_MAX_SESSIONS=2 is already full with Users A and B.
-        // If configured to 3..4, fill remaining slots transiently so User C reliably hits capacity.
-        const extraSlotsNeeded = Math.max(0, Math.min(2, this.config.academyMaxSessions - 2));
+        // If effective cap is 3..4, fill remaining slots transiently so User C reliably hits capacity.
+        const effectiveCapForTest = Math.max(2, Math.min(this.config.academyMaxSessions, observedEffectiveMaxSessions));
+        const extraSlotsNeeded = Math.max(0, Math.min(2, effectiveCapForTest - 2));
         for (let i = 0; i < extraSlotsNeeded; i++) {
           const filler = await createAndAuthenticateAcademySession({
             browser,
@@ -718,15 +765,26 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
           retryAfterHeader: capRetryAfter,
           statusPayload: apiStatus.payload,
           pageText: capPageText,
-          expectedMaxSessions: this.config.academyMaxSessions,
+          expectedMaxSessions: effectiveCapForTest,
           existingUsersHealthy,
         });
-        const evidence = assessment.passed
+        const checkWaitingRoom =
+          requireV464 || apiStatus.payload?.queuePosition !== undefined;
+        const waitingRoom = checkWaitingRoom
+          ? assessAcademyWaitingRoom({
+            statusPayload: apiStatus.payload,
+            pageText: capPageText,
+          })
+          : null;
+        const passed = assessment.passed && (waitingRoom ? waitingRoom.passed : true);
+        const evidence = passed
           ? ""
           : await this.screenshotOnFailure(sessionC.page, "academy-capacity-cap-failed");
         return {
-          passed: assessment.passed,
-          observed: assessment.summary,
+          passed,
+          observed: waitingRoom
+            ? `${assessment.summary} | waitingRoom=[${waitingRoom.summary}]`
+            : assessment.summary,
           evidence,
         };
       } finally {
