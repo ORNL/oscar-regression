@@ -213,6 +213,7 @@ import {
   shouldPreservePreIndexedCargoUff,
 } from "../ten-year-scale.js";
 import {
+  assessCertificateSha256Provenance,
   assessCoachActiveLabPersistence,
   assessDistinctSpotlightLabels,
   assessFreshSandboxBootProgress,
@@ -225,6 +226,7 @@ import {
   hasSandboxPresenceFeature,
   isV430Release,
   isV439AcademyRelease,
+  isV464Release,
   type SandboxActiveStatusPayload,
   type SandboxPresenceSnapshot,
 } from "../academy-oracles.js";
@@ -737,6 +739,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         });
         const certStatus = certRes.status();
         const certContentDisposition = certRes.headers()["content-disposition"] ?? null;
+        const certSha256Header = certRes.headers()["x-oscar-certificate-sha256"] ?? null;
         const certBytes = certRes.ok() ? await certRes.body() : Buffer.alloc(0);
         await certRes.dispose();
 
@@ -759,6 +762,14 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           requireNoMarkdownBackticks: verifyV439Academy,
           expectedSubstrings: ["Regression Operator", "DemoLane01"],
         });
+        const verifyV464Cert =
+          isV464Release(this.config.storageExpectedRelease) || Boolean(certSha256Header);
+        const shaAssessment = verifyV464Cert
+          ? assessCertificateSha256Provenance({
+            headerDigest: certSha256Header,
+            extractedPdfText: certExtractedText,
+          })
+          : null;
 
         await selectTrainingTrack(sbPage.getByTestId("training-track-btn-administrator"));
         const splitBtn = sbPage.getByTestId("training-toggle-split-admin");
@@ -797,14 +808,147 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         );
         const lab35Verified = true;
 
-        const passed = pdfAssessment.passed && splitAdminReady && lab35Verified;
+        const passed = pdfAssessment.passed && (shaAssessment ? shaAssessment.passed : true) && splitAdminReady && lab35Verified;
         const evidence = passed ? "" : await this.screenshotOnFailure(sbPage, "training-sandbox-admin-split-failed");
         return {
           passed,
-          observed: `pdf=[${pdfAssessment.summary}]; nativeAdminSplit=${nativeContainerVisible}; embeddedWorkspace=${embeddedWorkspaceVisible}; legacyIframes=${legacyIframeCount}; lab35WebRelayVerified=${lab35Verified}`,
+          observed: `pdf=[${pdfAssessment.summary}]${shaAssessment ? `; certSha=[${shaAssessment.summary}]` : ""}; nativeAdminSplit=${nativeContainerVisible}; embeddedWorkspace=${embeddedWorkspaceVisible}; legacyIframes=${legacyIframeCount}; lab35WebRelayVerified=${lab35Verified}`,
           evidence,
         };
       });
+
+      if (isV464Release(this.config.storageExpectedRelease)) {
+        await this.check({
+          scenario: "training-sandbox",
+          category: "v464-ups-health-mystery-drills",
+          action: "verify v4.6.4 UPS power-loss drill, Supervisor deterministic 24h health demo seeder, and Blind Mystery Alarm Triage grading",
+          target: `${sandboxBaseUrl}/sensorhub/oscar/sandbox/inject`,
+          expected: "UPS drill flips ups-status onBattery=true then restores false; seed_health_demo returns 200; mystery_triage + /mystery-grade returns drillId, revealedScenario, and rationale",
+        }, async () => {
+          // 1. Optional Specialty -> Lab S.9 UPS Power-Loss Drill
+          const specialtyBtn = sbPage.getByTestId("training-track-btn-specialty");
+          await selectTrainingTrack(specialtyBtn);
+          await sbPage.getByTestId("training-lab-chip-spec-ups-offline").click();
+          await sbPage.getByTestId("training-inject-ups_on_battery").click();
+          await sbPage.waitForFunction(
+            () => {
+              const el = document.querySelector('[data-testid="training-active-lab-status"]');
+              return Boolean(el && /Auto-Verified/i.test(el.textContent || ""));
+            },
+            {timeout: 15_000},
+          );
+          const upsOnBattRes = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/diagnostics/ups-status`, {
+            headers: {Accept: "application/json"},
+          });
+          const upsOnBattJson = upsOnBattRes.ok() ? ((await upsOnBattRes.json()) as {onBattery?: boolean}) : null;
+          await upsOnBattRes.dispose();
+          const upsOnBatteryOk = upsOnBattJson?.onBattery === true;
+
+          await sbPage.getByTestId("training-inject-ups_restore").click();
+          await sbPage.waitForTimeout(800);
+          const upsRestoredRes = await sbCtx.request.get(`${sandboxBaseUrl}/sensorhub/oscar/diagnostics/ups-status`, {
+            headers: {Accept: "application/json"},
+          });
+          const upsRestoredJson = upsRestoredRes.ok() ? ((await upsRestoredRes.json()) as {onBattery?: boolean}) : null;
+          await upsRestoredRes.dispose();
+          const upsRestoredOk = upsRestoredJson?.onBattery === false;
+
+          // 2. Supervisor Core -> sup-health -> Seed 24h Health Demo
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-supervisor"));
+          await sbPage.getByTestId("training-lab-chip-sup-health").click();
+          const healthSeedRespPromise = sbPage
+            .waitForResponse(
+              (resp) =>
+                resp.url().includes("/sensorhub/oscar/sandbox/inject") &&
+                resp.request().method() === "POST",
+              {timeout: 12_000},
+            )
+            .catch(() => null);
+          await sbPage.getByTestId("training-inject-seed_health_demo").click();
+          const healthSeedResp = await healthSeedRespPromise;
+          const healthSeedOk = Boolean(healthSeedResp && healthSeedResp.ok());
+
+          // 3. Operator Core -> op-2 -> Blind Mystery Alarm Triage launch & grade
+          await selectTrainingTrack(sbPage.getByTestId("training-track-btn-operator"));
+          await sbPage.getByTestId("training-lab-chip-op-2").click();
+          await sbPage.getByTestId("training-mystery-drill-card").waitFor({state: "visible", timeout: 10_000});
+
+          let mysteryLaunchOk = false;
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            const launchRespPromise = sbPage
+              .waitForResponse(
+                (resp) =>
+                  resp.url().includes("/sensorhub/oscar/sandbox/inject") &&
+                  resp.request().method() === "POST",
+                {timeout: 10_000},
+              )
+              .catch(() => null);
+            await sbPage.getByTestId("training-inject-mystery_triage").click();
+            const launchResp = await launchRespPromise;
+            if (launchResp && launchResp.ok()) {
+              mysteryLaunchOk = true;
+              break;
+            }
+            if (launchResp && launchResp.status() === 409 && attempt < 5) {
+              await sbPage.waitForTimeout(1_500);
+              continue;
+            }
+            break;
+          }
+
+          let mysteryGradeOk = false;
+          let mysteryScenario = "";
+          if (mysteryLaunchOk) {
+            const gradeRespPromise = sbPage
+              .waitForResponse(
+                (resp) =>
+                  resp.url().includes("/sensorhub/oscar/sandbox/mystery-grade") &&
+                  resp.request().method() === "POST",
+                {timeout: 10_000},
+              )
+              .catch(() => null);
+            await sbPage.getByTestId("training-mystery-grade-btn").click();
+            const gradeResp = await gradeRespPromise;
+            if (gradeResp && gradeResp.ok()) {
+              const gradeJson = (await gradeResp.json().catch(() => null)) as {
+                drillId?: string;
+                revealedScenario?: string;
+                rationale?: string;
+              } | null;
+              mysteryScenario = String(gradeJson?.revealedScenario ?? "");
+              mysteryGradeOk = Boolean(
+                gradeJson &&
+                typeof gradeJson.drillId === "string" &&
+                gradeJson.drillId.length > 0 &&
+                mysteryScenario.length > 0 &&
+                typeof gradeJson.rationale === "string" &&
+                gradeJson.rationale.length > 0,
+              );
+            }
+          }
+          const mysteryResultVisible = await sbPage
+            .getByTestId("training-mystery-grade-result")
+            .waitFor({state: "visible", timeout: 8_000})
+            .then(() => true)
+            .catch(() => false);
+
+          const passed =
+            upsOnBatteryOk &&
+            upsRestoredOk &&
+            healthSeedOk &&
+            mysteryLaunchOk &&
+            mysteryGradeOk &&
+            mysteryResultVisible;
+          const evidence = passed
+            ? ""
+            : await this.screenshotOnFailure(sbPage, "training-sandbox-v464-drills-failed");
+          return {
+            passed,
+            observed: `upsOnBattery=${upsOnBatteryOk}; upsRestored=${upsRestoredOk}; healthSeed=${healthSeedOk}; mysteryLaunch=${mysteryLaunchOk}; mysteryGrade=${mysteryGradeOk}(${mysteryScenario || "none"}); mysteryResultVisible=${mysteryResultVisible}`,
+            evidence,
+          };
+        });
+      }
 
       if (isOsc40PlusRelease(this.config.storageExpectedRelease)) {
         const expect411Plus = isReleaseAtLeast(this.config.storageExpectedRelease, 4, 1, 1);

@@ -64,6 +64,8 @@ export interface SandboxVerificationSummary {
   gammaAlarmCount?: number;
   neutronAlarmCount?: number;
   emlCode9999Count?: number;
+  upsDrillTriggered?: boolean;
+  practiceUserOrTokenCount?: number;
   [key: string]: unknown;
 }
 
@@ -91,6 +93,14 @@ export interface AcademyPublicStatusPayload {
   username?: string;
   activeSessions?: number;
   maxSessions?: number;
+  configuredMaxSessions?: number;
+  effectiveMaxSessions?: number;
+  limitingFactor?: string;
+  queuePosition?: number;
+  waitingCount?: number;
+  draining?: boolean;
+  drainReason?: string;
+  drainDeadlineEpoch?: number;
   idleTtlSeconds?: number;
   maxTtlSeconds?: number;
   retryAfterSeconds?: number;
@@ -549,17 +559,21 @@ export function assessAcademyCapacityRejection(obs: {
     if (obs.statusPayload.status !== "capacity_full") {
       failures.push(`expected /_academy/api/status status='capacity_full', observed='${String(obs.statusPayload.status)}'`);
     }
+    const targetCap =
+      typeof obs.statusPayload.effectiveMaxSessions === "number" && obs.statusPayload.effectiveMaxSessions > 0
+        ? Math.min(obs.expectedMaxSessions, obs.statusPayload.effectiveMaxSessions)
+        : obs.expectedMaxSessions;
     if (
       typeof obs.statusPayload.maxSessions === "number" &&
-      obs.statusPayload.maxSessions !== obs.expectedMaxSessions
+      obs.statusPayload.maxSessions !== targetCap
     ) {
-      failures.push(`expected maxSessions=${obs.expectedMaxSessions}, observed=${obs.statusPayload.maxSessions}`);
+      failures.push(`expected maxSessions=${targetCap}, observed=${obs.statusPayload.maxSessions}`);
     }
     if (
       typeof obs.statusPayload.activeSessions === "number" &&
-      obs.statusPayload.activeSessions < obs.expectedMaxSessions
+      obs.statusPayload.activeSessions < targetCap
     ) {
-      failures.push(`expected activeSessions>=${obs.expectedMaxSessions} when capacity_full, observed=${obs.statusPayload.activeSessions}`);
+      failures.push(`expected activeSessions>=${targetCap} when capacity_full, observed=${obs.statusPayload.activeSessions}`);
     }
   }
   if (obs.retryAfterHeader !== undefined && obs.retryAfterHeader !== null) {
@@ -1302,4 +1316,202 @@ export async function verifyAcademyNoGhostSessionRespawn(
       ? {activeSessionsBeforeEnd: options.activeSessionsBeforeEnd}
       : {}),
   });
+}
+
+// ============================================================================
+// v4.6.4 (Empanada) Academy Capacity Gauge, Waiting Room, Seat Counter & SHA-256 Certificate Oracles
+// ============================================================================
+
+export const ACADEMY_CAPACITY_LIMITING_FACTORS: ReadonlySet<string> = new Set([
+  "configured",
+  "ram",
+  "cpu",
+  "disk",
+]);
+
+export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+export const RAW_MIB_CAPACITY_LEAK_PATTERN = /\b\d+(?:\.\d+)?\s*MiB\b/i;
+
+export function isV464Release(release: string): boolean {
+  return isReleaseAtLeast(release, 4, 6, 4);
+}
+
+/**
+ * Validates v4.6.4+ multi-resource CapacityGauge fields exposed by `/_academy/api/status`.
+ */
+export function assessAcademyCapacityGauge(
+  payload: AcademyPublicStatusPayload | null | undefined,
+): OracleAssessment {
+  const failures: string[] = [];
+  if (!payload || typeof payload !== "object") {
+    return {
+      passed: false,
+      failures: ["missing /_academy/api/status payload"],
+      summary: "missing /_academy/api/status payload",
+    };
+  }
+  const effective = payload.effectiveMaxSessions;
+  const configured = payload.configuredMaxSessions;
+  const limiting = (payload.limitingFactor ?? "").trim().toLowerCase();
+
+  if (typeof effective !== "number" || !Number.isInteger(effective) || effective < 1) {
+    failures.push(`expected effectiveMaxSessions >= 1, observed=${String(effective)}`);
+  }
+  if (typeof configured !== "number" || !Number.isInteger(configured) || configured < 1) {
+    failures.push(`expected configuredMaxSessions >= 1, observed=${String(configured)}`);
+  }
+  if (typeof effective === "number" && typeof configured === "number" && effective > configured) {
+    failures.push(`effectiveMaxSessions (${effective}) exceeded configuredMaxSessions (${configured})`);
+  }
+  if (!limiting || !ACADEMY_CAPACITY_LIMITING_FACTORS.has(limiting)) {
+    failures.push(`unexpected limitingFactor=${JSON.stringify(payload.limitingFactor)}`);
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `effectiveMax=${effective}; configuredMax=${configured}; limitingFactor=${limiting}`
+      : failures.join("; "),
+  };
+}
+
+/**
+ * Validates v4.6.4+ bounded FIFO waiting room behavior on HTTP 503 capacity_full
+ * and ensures public HTML never leaks internal host MiB telemetry.
+ */
+export function assessAcademyWaitingRoom(obs: {
+  statusPayload: AcademyPublicStatusPayload | null | undefined;
+  pageText: string;
+}): OracleAssessment {
+  const failures: string[] = [];
+  const payload = obs.statusPayload;
+  if (!payload || payload.status !== "capacity_full") {
+    failures.push(`expected status='capacity_full' for waiting room check, observed=${String(payload?.status)}`);
+  } else {
+    if (typeof payload.queuePosition !== "number" || !Number.isInteger(payload.queuePosition) || payload.queuePosition < 1) {
+      failures.push(`expected FIFO waiting-room queuePosition >= 1, observed=${String(payload.queuePosition)}`);
+    }
+    if (typeof payload.waitingCount !== "number" || !Number.isInteger(payload.waitingCount) || payload.waitingCount < 1) {
+      failures.push(`expected FIFO waiting-room waitingCount >= 1, observed=${String(payload.waitingCount)}`);
+    }
+    if (
+      typeof payload.queuePosition === "number" &&
+      typeof payload.waitingCount === "number" &&
+      payload.queuePosition > payload.waitingCount
+    ) {
+      failures.push(`queuePosition (${payload.queuePosition}) exceeded waitingCount (${payload.waitingCount})`);
+    }
+  }
+  if (RAW_MIB_CAPACITY_LEAK_PATTERN.test(obs.pageText)) {
+    failures.push("public waiting-room / capacity HTML leaked internal host MiB telemetry");
+  }
+
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `queuePosition=${payload?.queuePosition}; waitingCount=${payload?.waitingCount}; noRawMiBLeak=true`
+      : failures.join("; "),
+  };
+}
+
+/**
+ * Validates the v4.6.4+ Training Coach live seat counter (`Seats in use: X / Y`)
+ * without exposing any trainee identities.
+ */
+export function assessAcademyLiveSeatCounter(obs: {
+  visible: boolean;
+  text: string;
+  expectedMinActive?: number;
+  expectedEffectiveMax?: number;
+}): OracleAssessment {
+  const failures: string[] = [];
+  if (!obs.visible) {
+    failures.push("academy-seats-in-use-line was not visible in Training Coach banner");
+  }
+  const pair = parseCompletedCountPair(obs.text);
+  if (!pair) {
+    failures.push(`unable to parse X / Y seat ratio from ${JSON.stringify(obs.text)}`);
+  } else {
+    const minActive = obs.expectedMinActive ?? 1;
+    if (pair.completed < minActive) {
+      failures.push(`observed active seats ${pair.completed} < expectedMinActive ${minActive}`);
+    }
+    if (pair.completed > pair.total) {
+      failures.push(`observed active seats ${pair.completed} > effective max ${pair.total}`);
+    }
+    if (obs.expectedEffectiveMax !== undefined && pair.total !== obs.expectedEffectiveMax) {
+      failures.push(`observed seat cap ${pair.total} != expectedEffectiveMax ${obs.expectedEffectiveMax}`);
+    }
+  }
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `seatLine=${JSON.stringify(obs.text.trim())}`
+      : failures.join("; "),
+  };
+}
+
+/**
+ * Validates v4.6.4+ SHA-256 certificate provenance header (`X-OSCAR-Certificate-SHA256`)
+ * and confirms the rendered PDF contains the matching digest fingerprint.
+ */
+export function assessCertificateSha256Provenance(obs: {
+  headerDigest: string | null | undefined;
+  extractedPdfText: string;
+}): OracleAssessment {
+  const failures: string[] = [];
+  const digest = (obs.headerDigest ?? "").trim().toLowerCase();
+  if (!SHA256_HEX_PATTERN.test(digest)) {
+    failures.push(`invalid or missing X-OSCAR-Certificate-SHA256 header: ${JSON.stringify(obs.headerDigest)}`);
+  } else {
+    const shortDigest = digest.slice(0, 16);
+    const normalizedText = obs.extractedPdfText.toLowerCase().replace(/\s+/g, "");
+    if (!normalizedText.includes(shortDigest)) {
+      failures.push(`certificate PDF text missing SHA-256 prefix ${shortDigest}`);
+    }
+  }
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `sha256=${digest.slice(0, 16)}...`
+      : failures.join("; "),
+  };
+}
+
+/**
+ * Formats and validates Academy cold-start timing telemetry for before/after regression tracking.
+ */
+export function assessAcademyColdStartTiming(obs: {
+  userABootSec: number;
+  userBBootSec: number;
+  maxAllowedBootSec?: number;
+}): OracleAssessment {
+  const failures: string[] = [];
+  const ceiling = obs.maxAllowedBootSec ?? 240;
+  if (!Number.isFinite(obs.userABootSec) || obs.userABootSec < 0) {
+    failures.push(`invalid userABootSec=${String(obs.userABootSec)}`);
+  } else if (obs.userABootSec > ceiling) {
+    failures.push(`userABootSec=${obs.userABootSec.toFixed(2)}s exceeded ceiling ${ceiling}s`);
+  }
+  if (!Number.isFinite(obs.userBBootSec) || obs.userBBootSec < 0) {
+    failures.push(`invalid userBBootSec=${String(obs.userBBootSec)}`);
+  } else if (obs.userBBootSec > ceiling) {
+    failures.push(`userBBootSec=${obs.userBBootSec.toFixed(2)}s exceeded ceiling ${ceiling}s`);
+  }
+  const passed = failures.length === 0;
+  return {
+    passed,
+    failures,
+    summary: passed
+      ? `bootSec(userA=${obs.userABootSec.toFixed(2)}s,userB=${obs.userBBootSec.toFixed(2)}s)`
+      : failures.join("; "),
+  };
 }
