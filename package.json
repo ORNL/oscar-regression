@@ -33,7 +33,7 @@
   },
   "dependencies": {
     "pdf-parse": "^2.4.5",
-    "playwright": "^1.55.1",
+    "playwright": "^1.66.1",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
