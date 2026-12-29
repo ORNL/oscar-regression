@@ -1323,6 +1323,8 @@ export async function verifyAcademyNoGhostSessionRespawn(
 // ============================================================================
 
 export const ACADEMY_CAPACITY_LIMITING_FACTORS: ReadonlySet<string> = new Set([
+  "max_sessions",
+  "memory",
   "configured",
   "ram",
   "cpu",
