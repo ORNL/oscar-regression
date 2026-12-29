@@ -798,7 +798,55 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
         }
         await adm5Chip.click();
         await sbPage.waitForURL((u) => u.pathname.includes("/health"), {timeout: 10_000});
+        const stageWebRelayRespPromise = sbPage
+          .waitForResponse(
+            (resp) =>
+              resp.url().includes("/sensorhub/oscar/sandbox/inject") &&
+              resp.request().method() === "POST",
+            {timeout: 12_000},
+          )
+          .catch(() => null);
         await sbPage.getByTestId("training-inject-stage_webrelay_demo").click();
+        await stageWebRelayRespPromise;
+        // v4.6.5+ mastery gate: staging the loopback WebRelay alone no longer auto-verifies Lab S.4;
+        // open Lane Lights & Sound and pulse a relay coil if not already Auto-Verified (v4.6.4 fallback).
+        const alreadyVerifiedAdm5 = await sbPage
+          .waitForFunction(
+            () => {
+              const el = document.querySelector('[data-testid="training-active-lab-status"]');
+              return Boolean(el && /Auto-Verified/i.test(el.textContent || ""));
+            },
+            {timeout: 2_500},
+          )
+          .then(() => true)
+          .catch(() => false);
+        if (!alreadyVerifiedAdm5) {
+          const openWebRelayBtn = sbPage
+            .locator('[data-testid^="webrelay-open-lane-"], [data-testid="webrelay-open-header-btn"]')
+            .first();
+          await openWebRelayBtn.waitFor({state: "visible", timeout: 12_000});
+          await openWebRelayBtn.click();
+          const pulseGammaBtn = sbPage.getByTestId("webrelay-btn-pulse-gamma");
+          await pulseGammaBtn.waitFor({state: "visible", timeout: 12_000});
+          await sbPage
+            .waitForFunction(
+              () => {
+                const btn = document.querySelector('[data-testid="webrelay-btn-pulse-gamma"]') as HTMLButtonElement | null;
+                return Boolean(btn && !btn.disabled);
+              },
+              {timeout: 10_000},
+            )
+            .catch(() => {});
+          const controlRespPromise = sbPage
+            .waitForResponse(
+              (resp) => resp.url().includes("/webrelay/control") && resp.request().method() === "POST",
+              {timeout: 10_000},
+            )
+            .catch(() => null);
+          await pulseGammaBtn.click();
+          await controlRespPromise;
+          await sbPage.getByTestId("webrelay-btn-close").click().catch(() => {});
+        }
         await sbPage.waitForFunction(
           () => {
             const el = document.querySelector('[data-testid="training-active-lab-status"]');
@@ -899,6 +947,34 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
           let mysteryGradeOk = false;
           let mysteryScenario = "";
           if (mysteryLaunchOk) {
+            const gradeBtn = sbPage.getByTestId("training-mystery-grade-btn");
+            await gradeBtn.waitFor({state: "visible", timeout: 10_000});
+            // v4.6.5+ Mystery Triage starts with neutral empty placeholders and disables grading
+            // until both dropdowns are chosen and the ~4s simulated transit completes.
+            const codeSelect = sbPage.getByTestId("training-mystery-code-select");
+            if (await codeSelect.isVisible().catch(() => false)) {
+              const secondarySelect = sbPage.getByTestId("training-mystery-secondary-select");
+              const isGradeDisabled = await gradeBtn.isDisabled().catch(() => false);
+              if (isGradeDisabled) {
+                await codeSelect.click();
+                const codeOpt = sbPage.locator('[role="option"][data-value="4"]').first();
+                await codeOpt.waitFor({state: "visible", timeout: 5_000});
+                await codeOpt.click();
+                if (await secondarySelect.isVisible().catch(() => false)) {
+                  await secondarySelect.click();
+                  const secOpt = sbPage.locator('[role="option"][data-value="NONE"]').first();
+                  await secOpt.waitFor({state: "visible", timeout: 5_000});
+                  await secOpt.click();
+                }
+              }
+            }
+            await sbPage.waitForFunction(
+              () => {
+                const btn = document.querySelector('[data-testid="training-mystery-grade-btn"]') as HTMLButtonElement | null;
+                return Boolean(btn && !btn.disabled);
+              },
+              {timeout: 15_000},
+            );
             const gradeRespPromise = sbPage
               .waitForResponse(
                 (resp) =>
@@ -907,7 +983,7 @@ export async function trainingSandbox(this: ScenarioRunnerHost): Promise<void> {
                 {timeout: 10_000},
               )
               .catch(() => null);
-            await sbPage.getByTestId("training-mystery-grade-btn").click();
+            await gradeBtn.click();
             const gradeResp = await gradeRespPromise;
             if (gradeResp && gradeResp.ok()) {
               const gradeJson = (await gradeResp.json().catch(() => null)) as {
