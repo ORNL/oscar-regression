@@ -576,6 +576,11 @@ export async function academyMultiTenant(this: ScenarioRunnerHost): Promise<void
       }
       await sessionA!.page.getByTestId("training-coach-dock").waitFor({state: "visible", timeout: 10_000});
       await sessionA!.page.getByTestId("training-track-btn-supervisor").click();
+      const confirmTrackSwitchBtn = sessionA!.page.getByTestId("training-track-switch-confirm-btn");
+      if (await confirmTrackSwitchBtn.waitFor({state: "visible", timeout: 1_500}).then(() => true).catch(() => false)) {
+        await confirmTrackSwitchBtn.click();
+        await sessionA!.page.getByTestId("training-track-switch-confirm").waitFor({state: "hidden", timeout: 15_000}).catch(() => {});
+      }
 
       const stageDeadline = Date.now() + ACADEMY_TRACK_STAGE_TIMEOUT_MS;
       let afterStageA: SandboxActiveStatusPayload | null = settledA0;
