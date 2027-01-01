@@ -1229,22 +1229,22 @@ export function parseUiEnduranceCliArgs(
   if (passwordEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(passwordEnv)) {
     throw new Error(`Invalid passwordEnv "${passwordEnv}"; expected environment variable name`);
   }
-  const maxJsHeapGrowthMb = parsePositiveInt(
+  const rawMaxJsHeapGrowth =
     values.get("--max-js-heap-growth-mb") ??
-      env.OSCAR_UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB ??
-      env.UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB,
-    "maxJsHeapGrowthMb",
-    10,
-    4_096,
-  );
-  const maxRendererRssMb = parsePositiveInt(
+    env.OSCAR_UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB ??
+    env.UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB;
+  const maxJsHeapGrowthMb =
+    rawMaxJsHeapGrowth !== undefined && rawMaxJsHeapGrowth.trim() === "0"
+      ? undefined
+      : parsePositiveInt(rawMaxJsHeapGrowth, "maxJsHeapGrowthMb", 10, 4_096);
+  const rawMaxRendererRss =
     values.get("--max-renderer-rss-mb") ??
-      env.OSCAR_UI_ENDURANCE_MAX_RENDERER_RSS_MB ??
-      env.UI_ENDURANCE_MAX_RENDERER_RSS_MB,
-    "maxRendererRssMb",
-    128,
-    16_384,
-  );
+    env.OSCAR_UI_ENDURANCE_MAX_RENDERER_RSS_MB ??
+    env.UI_ENDURANCE_MAX_RENDERER_RSS_MB;
+  const maxRendererRssMb =
+    rawMaxRendererRss !== undefined && rawMaxRendererRss.trim() === "0"
+      ? undefined
+      : parsePositiveInt(rawMaxRendererRss, "maxRendererRssMb", 128, 16_384);
   if (skipUnscopedWallboard && !pinView) {
     throw new Error("--skip-unscoped-wallboard requires --pin-view <viewKey>");
   }

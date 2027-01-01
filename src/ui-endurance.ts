@@ -796,6 +796,17 @@ class UiEnduranceRunner {
     return true;
   }
 
+  private async hasValidSessionCookie(context: BrowserContext): Promise<boolean> {
+    const cookies = await context.cookies([this.viewerUrl("/")]);
+    const nowSec = Date.now() / 1000;
+    return cookies.some(
+      (cookie) =>
+        cookie.name === "OSCAR_SESSION" &&
+        cookie.value.length > 0 &&
+        (cookie.expires === -1 || cookie.expires > nowSec),
+    );
+  }
+
   private async authenticateContext(context: BrowserContext): Promise<void> {
     const page = await context.newPage();
     try {
@@ -809,6 +820,9 @@ class UiEnduranceRunner {
       if (session.username !== this.config.oscarUsername) {
         throw new Error(`OSCAR /session username mismatch: ${session.username ?? "unknown"}`);
       }
+      if (!(await this.hasValidSessionCookie(context))) {
+        throw new Error("OSCAR /login succeeded without an active OSCAR_SESSION cookie");
+      }
     } finally {
       await page.close();
     }
@@ -819,10 +833,10 @@ class UiEnduranceRunner {
     kind: "wallboard" | "operator",
   ): Promise<void> {
     if (!context) return;
-    // Always verify GET /session first (with one brief retry on transient hiccup):
-    // OSCAR's rolling persistent cookie refreshes automatically on every authenticated
-    // /session request, so healthy sessions never need an unnecessary /login round-trip
-    // at the 4-hour boundary.
+    // Always verify GET /session first (with one brief retry on transient hiccup) AND
+    // check context.cookies() AFTER GET /session so a server-revoked cookie evicted via
+    // Set-Cookie: OSCAR_SESSION=; Max-Age=0 (or a stateless Basic Auth 200 OK fallback)
+    // can never mask cookie loss.
     let sessionValid = false;
     for (let attempt = 0; attempt < 2 && !sessionValid; attempt += 1) {
       try {
@@ -830,7 +844,9 @@ class UiEnduranceRunner {
         try {
           if (res.ok()) {
             const body = (await res.json()) as {username?: string};
-            sessionValid = body.username === this.config.oscarUsername;
+            sessionValid =
+              body.username === this.config.oscarUsername &&
+              (await this.hasValidSessionCookie(context));
           }
         } finally {
           await res.dispose().catch(() => undefined);
@@ -3380,6 +3396,11 @@ class UiEnduranceRunner {
       .then(() => true)
       .catch(() => false);
     if (!snackbarVisibleOnFirstClick) {
+      this.recordError(
+        "operator-scoped-quickview-retry",
+        `QuickView missing-fields snackbar did not appear on first Submit click for ${target.laneId} occ=${target.occupancyCount}; retrying Submit`,
+        "warning",
+      );
       if (await submitBtn.isVisible().catch(() => false)) {
         await submitBtn.click();
       }
@@ -4237,13 +4258,13 @@ class UiEnduranceRunner {
         ],
       });
 
+      // Authenticate exclusively via /login + OSCAR_SESSION cookie (no Playwright httpCredentials)
+      // so Playwright does not enable per-request Fetch.enable interception or disable Chromium's
+      // HTTP cache (`Network.setCacheDisabled(true)`), and so Basic Auth auto-retry can never
+      // mask session-cookie eviction.
       this.wallboardContext = await this.browser.newContext({
         ignoreHTTPSErrors: true,
         permissions: ["notifications"],
-        httpCredentials: {
-          username: this.config.oscarUsername,
-          password: this.config.oscarPassword,
-        },
         viewport: {width: 1600, height: 1000},
         locale: "en-US",
       });
@@ -4259,10 +4280,6 @@ class UiEnduranceRunner {
         this.operatorContext = await this.browser.newContext({
           ignoreHTTPSErrors: true,
           permissions: ["notifications", "clipboard-read", "clipboard-write"],
-          httpCredentials: {
-            username: this.config.oscarUsername,
-            password: this.config.oscarPassword,
-          },
           acceptDownloads: true,
           viewport: {width: 1600, height: 1000},
           locale: "en-US",

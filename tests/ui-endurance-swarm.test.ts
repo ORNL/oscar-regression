@@ -222,12 +222,30 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
     outputDir: `/tmp/swarm/stations/${spec.stationId}`,
     summary: spec.role === "wallboard"
       ? {
-          wallboards: {totalSamples: 20, failedSamples: 0, unscopedJsHeapLatestMb: 120.5},
+          wallboards: {
+            totalSamples: 20,
+            failedSamples: 0,
+            unscopedJsHeapLatestMb: 120.5,
+            topRendererRssLatestMb: 412.25,
+            topRendererRssPeakMb: 438.5,
+            browserTreeRssLatestMb: 620.0,
+            browserTreeRssPeakMb: 645.5,
+            memoryWatchdogBreached: false,
+          },
           queueDepth: {latestInScopeTotal: 4, maxInScopeTotal: 11, latestUnscopedTotal: 4},
           errors: {errorCount: 0},
         }
       : {
-          wallboards: {totalSamples: 10, failedSamples: 0, scopedJsHeapLatestMb: 88.25 + idx},
+          wallboards: {
+            totalSamples: 10,
+            failedSamples: 0,
+            scopedJsHeapLatestMb: 88.25 + idx,
+            topRendererRssLatestMb: 310 + idx * 10,
+            topRendererRssPeakMb: 340 + idx * 10,
+            browserTreeRssLatestMb: 500 + idx * 10,
+            browserTreeRssPeakMb: 520 + idx * 10,
+            memoryWatchdogBreached: idx === 1,
+          },
           queueDepth: {latestInScopeTotal: idx === 0 ? 2 : 0, maxInScopeTotal: 5},
           adjudications: {
             passed: 6,
@@ -260,10 +278,34 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
   assert.equal(aggregated.totals.totalRestarts, 1);
   assert.equal(aggregated.totals.totalErrors, 0);
   assert.equal(aggregated.totals.peakHeapMb, 120.5);
+  assert.equal(aggregated.totals.peakRendererRssMb, 438.5);
+  assert.equal(aggregated.totals.peakBrowserTreeRssMb, 645.5);
+  assert.equal(aggregated.totals.memoryWatchdogBreachedCount, 1);
+  assert.equal(aggregated.stations[0]!.scopedJsHeapLatestMb, 88.25);
+  assert.equal(aggregated.stations[1]!.memoryWatchdogBreached, true);
+  assert.equal(aggregated.stations[5]!.topRendererRssPeakMb, 438.5);
+
+  // Verify default opt-out JS heap watchdog forwarded while RSS watchdog stays opt-in unless set
+  assert.equal(opts.maxJsHeapGrowthMb, 256);
+  assert.equal(opts.maxRendererRssMb, undefined);
+  assert.ok(plan.stations[0]!.childArgs.includes("--max-js-heap-growth-mb"));
+  assert.ok(!plan.stations[0]!.childArgs.includes("--max-renderer-rss-mb"));
+
+  const explicitCaps = parseUiEnduranceSwarmCliArgs(
+    ["--max-js-heap-growth-mb", "0", "--max-renderer-rss-mb", "1536"],
+    {},
+  );
+  assert.equal(explicitCaps.maxJsHeapGrowthMb, undefined);
+  assert.equal(explicitCaps.maxRendererRssMb, 1536);
+  const explicitPlan = buildSwarmStationPlan(explicitCaps, canonicalOracle);
+  assert.ok(!explicitPlan.stations[0]!.childArgs.includes("--max-js-heap-growth-mb"));
+  assert.ok(explicitPlan.stations[0]!.childArgs.includes("--max-renderer-rss-mb"));
 
   const md = renderSwarmSummaryMarkdown(aggregated);
   assert.match(md, /OSCAR Multi-Station Full-Workflow UI Endurance Swarm Report/);
   assert.match(md, /station-1-east-gate/);
   assert.match(md, /station-6-command-wallboard/);
   assert.match(md, /ACTIVE_DRAINING/);
+  assert.match(md, /peak renderer RSS `438\.5 MB`/);
+  assert.match(md, /BREACH/);
 });
