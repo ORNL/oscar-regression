@@ -196,6 +196,130 @@ export interface UiEnduranceCliOptions {
   readonly passwordEnv?: string;
   readonly spectraDir?: string;
   readonly adjudicateLanes?: ReadonlySet<string>;
+  readonly maxJsHeapGrowthMb?: number;
+  readonly maxRendererRssMb?: number;
+}
+
+export interface BrowserTreeMemorySnapshot {
+  readonly rendererCount: number;
+  readonly topRendererRssMb: number;
+  readonly browserTreeRssMb: number;
+}
+
+export interface EnduranceMemoryWatchdogAssessment {
+  readonly elapsedHours: number;
+  readonly jsHeapGrowthMb: number;
+  readonly jsHeapSlopeMbPerHour: number | null;
+  readonly topRendererRssMb: number;
+  readonly browserTreeRssMb: number;
+  readonly breached: boolean;
+  readonly reasons: readonly string[];
+}
+
+export function parsePsTreeMemoryMb(
+  psOutput: string,
+  rootPid: number,
+  options?: {readonly excludeRootPid?: boolean},
+): BrowserTreeMemorySnapshot {
+  if (!Number.isSafeInteger(rootPid) || rootPid <= 0) {
+    return {rendererCount: 0, topRendererRssMb: 0, browserTreeRssMb: 0};
+  }
+  const excludeRoot = options?.excludeRootPid === true;
+  const rows: Array<{pid: number; ppid: number; rssKb: number; args: string}> = [];
+  for (const rawLine of psOutput.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    rows.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      rssKb: Number(match[3]),
+      args: match[4] ?? "",
+    });
+  }
+  const childrenByParent = new Map<number, number[]>();
+  const rowByPid = new Map<number, {pid: number; ppid: number; rssKb: number; args: string}>();
+  for (const row of rows) {
+    rowByPid.set(row.pid, row);
+    const list = childrenByParent.get(row.ppid);
+    if (list) list.push(row.pid);
+    else childrenByParent.set(row.ppid, [row.pid]);
+  }
+  const visited = new Set<number>();
+  const stack = [rootPid];
+  let totalRssKb = 0;
+  let topRendererRssKb = 0;
+  let rendererCount = 0;
+  while (stack.length > 0) {
+    const pid = stack.pop()!;
+    if (visited.has(pid)) continue;
+    visited.add(pid);
+    const row = rowByPid.get(pid);
+    if (row && (!excludeRoot || pid !== rootPid) && !/\bps\s+-eo\b/.test(row.args)) {
+      totalRssKb += row.rssKb;
+      if (row.args.includes("--type=renderer")) {
+        rendererCount += 1;
+        if (row.rssKb > topRendererRssKb) {
+          topRendererRssKb = row.rssKb;
+        }
+      }
+    }
+    const kids = childrenByParent.get(pid);
+    if (kids) {
+      for (const kid of kids) {
+        if (!visited.has(kid)) stack.push(kid);
+      }
+    }
+  }
+  return {
+    rendererCount,
+    topRendererRssMb: Math.round((topRendererRssKb / 1024) * 100) / 100,
+    browserTreeRssMb: Math.round((totalRssKb / 1024) * 100) / 100,
+  };
+}
+
+export function assessEnduranceMemoryWatchdog(params: {
+  readonly baselineJsHeapMb: number;
+  readonly latestJsHeapMb: number;
+  readonly elapsedSeconds: number;
+  readonly topRendererRssMb: number;
+  readonly browserTreeRssMb: number;
+  readonly maxJsHeapGrowthMb?: number | undefined;
+  readonly maxRendererRssMb?: number | undefined;
+}): EnduranceMemoryWatchdogAssessment {
+  const elapsedHours = Math.max(0, params.elapsedSeconds / 3600);
+  const jsHeapGrowthMb = Math.round((params.latestJsHeapMb - params.baselineJsHeapMb) * 100) / 100;
+  const jsHeapSlopeMbPerHour = elapsedHours >= 0.25
+    ? Math.round((jsHeapGrowthMb / elapsedHours) * 100) / 100
+    : null;
+  const reasons: string[] = [];
+  if (
+    params.maxJsHeapGrowthMb !== undefined &&
+    params.baselineJsHeapMb > 0 &&
+    jsHeapGrowthMb > params.maxJsHeapGrowthMb
+  ) {
+    reasons.push(
+      `JS heap grew by +${jsHeapGrowthMb} MB (${params.baselineJsHeapMb} MB -> ${params.latestJsHeapMb} MB), exceeding cap +${params.maxJsHeapGrowthMb} MB`,
+    );
+  }
+  if (
+    params.maxRendererRssMb !== undefined &&
+    params.topRendererRssMb > params.maxRendererRssMb
+  ) {
+    reasons.push(
+      `Top Chromium renderer RSS reached ${params.topRendererRssMb} MB (tree=${params.browserTreeRssMb} MB), exceeding cap ${params.maxRendererRssMb} MB`,
+    );
+  }
+  return {
+    elapsedHours: Math.round(elapsedHours * 100) / 100,
+    jsHeapGrowthMb,
+    jsHeapSlopeMbPerHour,
+    topRendererRssMb: params.topRendererRssMb,
+    browserTreeRssMb: params.browserTreeRssMb,
+    breached: reasons.length > 0,
+    reasons,
+  };
 }
 
 export interface DurationLatencySummary {
@@ -952,6 +1076,8 @@ export function parseUiEnduranceCliArgs(
     "--output-dir",
     "--username",
     "--password-env",
+    "--max-js-heap-growth-mb",
+    "--max-renderer-rss-mb",
   ]);
   const switchFlags = new Set([
     "--continuous",
@@ -1103,6 +1229,22 @@ export function parseUiEnduranceCliArgs(
   if (passwordEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(passwordEnv)) {
     throw new Error(`Invalid passwordEnv "${passwordEnv}"; expected environment variable name`);
   }
+  const maxJsHeapGrowthMb = parsePositiveInt(
+    values.get("--max-js-heap-growth-mb") ??
+      env.OSCAR_UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB ??
+      env.UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB,
+    "maxJsHeapGrowthMb",
+    10,
+    4_096,
+  );
+  const maxRendererRssMb = parsePositiveInt(
+    values.get("--max-renderer-rss-mb") ??
+      env.OSCAR_UI_ENDURANCE_MAX_RENDERER_RSS_MB ??
+      env.UI_ENDURANCE_MAX_RENDERER_RSS_MB,
+    "maxRendererRssMb",
+    128,
+    16_384,
+  );
   if (skipUnscopedWallboard && !pinView) {
     throw new Error("--skip-unscoped-wallboard requires --pin-view <viewKey>");
   }
@@ -1126,6 +1268,8 @@ export function parseUiEnduranceCliArgs(
     ...(passwordEnv ? {passwordEnv} : {}),
     ...(rawSpectraDir ? {spectraDir: rawSpectraDir} : {}),
     ...(adjudicateLanes ? {adjudicateLanes} : {}),
+    ...(maxJsHeapGrowthMb === undefined ? {} : {maxJsHeapGrowthMb}),
+    ...(maxRendererRssMb === undefined ? {} : {maxRendererRssMb}),
   };
 }
 

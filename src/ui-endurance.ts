@@ -29,6 +29,7 @@ import {
 import type {SuiteConfig} from "./types.js";
 import {
   alarmPriorityRank,
+  assessEnduranceMemoryWatchdog,
   assessPageZeroAlarmVisibility,
   assessPageZeroRefillAfterAdjudication,
   assessScopedViewIsolation,
@@ -50,6 +51,7 @@ import {
   MAX_BULK_ADJUDICATION_ROWS,
   normalizeEnduranceVehicleId,
   parseEventTimestampMs,
+  parsePsTreeMemoryMb,
   parseUiEnduranceCliArgs,
   pruneResolvedIncomingAlarms,
   resolveAdaptiveCycleSleepMs,
@@ -63,6 +65,7 @@ import {
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_PAGE_SIZE,
   type AlarmEventSummary,
+  type BrowserTreeMemorySnapshot,
   type ConSysPaginatedResponse,
   type CycleExecutionPlan,
   type ObservationDisambiguators,
@@ -93,6 +96,8 @@ interface WallboardSampleRecord {
   jsHeapMb: number;
   domNodes: number;
   eventListeners: number;
+  topRendererRssMb: number;
+  browserTreeRssMb: number;
   passed: boolean;
   detail: string;
 }
@@ -464,7 +469,6 @@ class UiEnduranceRunner {
   private stopRequested = false;
   private wallboardAuthRefreshedAtMs = 0;
   private operatorAuthRefreshedAtMs = 0;
-  private static readonly PROACTIVE_SESSION_REFRESH_MS = 4 * 3600_000;
 
   // Bounded O(1) telemetry counters & recent ring buffers so multi-week continuous
   // daemon runs never accumulate unbounded arrays or sets in Node.js heap.
@@ -480,6 +484,12 @@ class UiEnduranceRunner {
   private latestUnscopedHeapMb = 0;
   private firstScopedHeapMb: number | undefined;
   private latestScopedHeapMb = 0;
+  private firstTopRendererRssMb: number | undefined;
+  private latestTopRendererRssMb = 0;
+  private peakTopRendererRssMb = 0;
+  private latestBrowserTreeRssMb = 0;
+  private peakBrowserTreeRssMb = 0;
+  private memoryWatchdogBreached = false;
   private latestUnscopedTotalRowCount = 0;
   private latestScopedTotalRowCount = 0;
   private maxInScopeTotalRowCount = 0;
@@ -538,7 +548,7 @@ class UiEnduranceRunner {
       "timestamp", "cycle", "tab", "viewKey", "mountPreserved", "pwaReady", "cardCount",
       "totalRowCount", "visibleRows", "notificationsCount", "eligibleNewAlarms",
       "expectedPageZeroNew", "matchedPageZeroNew", "scopeIsolated", "jsHeapMb",
-      "domNodes", "eventListeners", "passed", "detail",
+      "domNodes", "eventListeners", "topRendererRssMb", "browserTreeRssMb", "passed", "detail",
     ]);
     writeFileSync(this.adjudicationsCsvPath, "", {encoding: "utf8", mode: 0o600});
     appendCsvLine(this.adjudicationsCsvPath, [
@@ -654,13 +664,23 @@ class UiEnduranceRunner {
       }
       this.scopedViewsVerified.add(sample.viewKey);
     }
+    if (sample.topRendererRssMb > 0) {
+      if (this.firstTopRendererRssMb === undefined) this.firstTopRendererRssMb = sample.topRendererRssMb;
+      this.latestTopRendererRssMb = sample.topRendererRssMb;
+      this.peakTopRendererRssMb = Math.max(this.peakTopRendererRssMb, sample.topRendererRssMb);
+    }
+    if (sample.browserTreeRssMb > 0) {
+      this.latestBrowserTreeRssMb = sample.browserTreeRssMb;
+      this.peakBrowserTreeRssMb = Math.max(this.peakBrowserTreeRssMb, sample.browserTreeRssMb);
+    }
     appendCsvLine(this.wallboardCsvPath, [
       sample.timestamp, sample.cycle, sample.tab, sample.viewKey,
       sample.mountPreserved, sample.pwaReady, sample.cardCount,
       sample.totalRowCount, sample.visibleRows, sample.notificationsCount,
       sample.eligibleNewAlarms, sample.expectedPageZeroNew,
       sample.matchedPageZeroNew, sample.scopeIsolated, sample.jsHeapMb,
-      sample.domNodes, sample.eventListeners, sample.passed,
+      sample.domNodes, sample.eventListeners, sample.topRendererRssMb,
+      sample.browserTreeRssMb, sample.passed,
       sample.detail,
     ]);
   }
@@ -799,28 +819,39 @@ class UiEnduranceRunner {
     kind: "wallboard" | "operator",
   ): Promise<void> {
     if (!context) return;
-    const lastRefreshed = kind === "wallboard"
-      ? this.wallboardAuthRefreshedAtMs
-      : this.operatorAuthRefreshedAtMs;
-    const ageMs = Date.now() - lastRefreshed;
+    // Always verify GET /session first (with one brief retry on transient hiccup):
+    // OSCAR's rolling persistent cookie refreshes automatically on every authenticated
+    // /session request, so healthy sessions never need an unnecessary /login round-trip
+    // at the 4-hour boundary.
     let sessionValid = false;
-    if (ageMs < UiEnduranceRunner.PROACTIVE_SESSION_REFRESH_MS) {
+    for (let attempt = 0; attempt < 2 && !sessionValid; attempt += 1) {
       try {
         const res = await context.request.get(this.viewerUrl("/session"), {timeout: 10_000});
-        if (res.ok()) {
-          const body = (await res.json()) as {username?: string};
-          sessionValid = body.username === this.config.oscarUsername;
+        try {
+          if (res.ok()) {
+            const body = (await res.json()) as {username?: string};
+            sessionValid = body.username === this.config.oscarUsername;
+          }
+        } finally {
+          await res.dispose().catch(() => undefined);
         }
       } catch {
         sessionValid = false;
       }
+      if (!sessionValid && attempt === 0) {
+        await sleep(500);
+      }
     }
-    if (!sessionValid) {
-      await this.authenticateContext(context);
-      const now = Date.now();
+    const now = Date.now();
+    if (sessionValid) {
       if (kind === "wallboard") this.wallboardAuthRefreshedAtMs = now;
       else this.operatorAuthRefreshedAtMs = now;
+      return;
     }
+    await this.authenticateContext(context);
+    const refreshedAt = Date.now();
+    if (kind === "wallboard") this.wallboardAuthRefreshedAtMs = refreshedAt;
+    else this.operatorAuthRefreshedAtMs = refreshedAt;
   }
 
   private async gotoOperator(page: Page, pathOrUrl: string): Promise<void> {
@@ -1491,6 +1522,45 @@ class UiEnduranceRunner {
     }
   }
 
+  private async readBrowserTreeMemory(): Promise<BrowserTreeMemorySnapshot> {
+    if (!this.browser || process.platform === "win32") {
+      return {rendererCount: 0, topRendererRssMb: 0, browserTreeRssMb: 0};
+    }
+    try {
+      const {stdout} = await execFileAsync("ps", ["-eo", "pid=,ppid=,rss=,args="], {
+        timeout: 5_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      return parsePsTreeMemoryMb(stdout, process.pid, {excludeRootPid: true});
+    } catch {
+      return {rendererCount: 0, topRendererRssMb: 0, browserTreeRssMb: 0};
+    }
+  }
+
+  private async pruneExcessPinnedNotifications(page: Page, maxCount = 25): Promise<void> {
+    await page.evaluate(async (limit) => {
+      if (!("serviceWorker" in navigator)) return;
+      const reg = await navigator.serviceWorker.ready;
+      const alarmNotifs = (await reg.getNotifications()).filter(
+        (n) => typeof n.tag === "string" && n.tag.startsWith("alarm-notification-"),
+      );
+      if (alarmNotifs.length <= limit) return;
+      alarmNotifs.sort((a, b) => {
+        const ta = typeof (a as unknown as {timestamp?: unknown}).timestamp === "number"
+          ? ((a as unknown as {timestamp: number}).timestamp)
+          : 0;
+        const tb = typeof (b as unknown as {timestamp?: unknown}).timestamp === "number"
+          ? ((b as unknown as {timestamp: number}).timestamp)
+          : 0;
+        return ta - tb;
+      });
+      const excess = alarmNotifs.length - limit;
+      for (let i = 0; i < excess; i += 1) {
+        alarmNotifs[i]?.close();
+      }
+    }, maxCount).catch(() => undefined);
+  }
+
   private async selectMui(root: Page | Locator, label: string, optionText: string): Promise<void> {
     const page = "page" in root ? root.page() : root;
     const labelLocator = root
@@ -2020,6 +2090,7 @@ class UiEnduranceRunner {
       const alarmNotifications = allNotifications.filter((n) => n.tag.startsWith("alarm-notification-"));
       for (const n of alarmNotifications) this.rememberNotificationTag(n.tag);
       const unscopedCdpMetrics = await this.readCdpMetrics(this.unscopedCdp);
+      const browserMem = await this.readBrowserTreeMemory();
 
       pwaReady = await unscopedPage.evaluate(async () => {
         const reg = await navigator.serviceWorker.ready;
@@ -2060,6 +2131,8 @@ class UiEnduranceRunner {
         jsHeapMb: unscopedCdpMetrics.jsHeapMb,
         domNodes: unscopedCdpMetrics.domNodes,
         eventListeners: unscopedCdpMetrics.eventListeners,
+        topRendererRssMb: browserMem.topRendererRssMb,
+        browserTreeRssMb: browserMem.browserTreeRssMb,
         passed: unscopedPassed,
         detail: unscopedPageZero.reason,
       };
@@ -2156,6 +2229,10 @@ class UiEnduranceRunner {
 
     const scopedTotalCount = await this.readTotalRowCount(scopedPage);
     const scopedCdpMetrics = await this.readCdpMetrics(this.scopedCdp);
+    const scopedBrowserMem = await this.readBrowserTreeMemory();
+    if (this.options.pinView && alarmNotifications.length > 25) {
+      await this.pruneExcessPinnedNotifications(scopedPage, 25);
+    }
     const scopedPassed = scopedMountPreserved && pwaReady && isolation.passed && scopedPageZero.passed;
 
     if (!scopedPassed) {
@@ -2186,10 +2263,30 @@ class UiEnduranceRunner {
       jsHeapMb: scopedCdpMetrics.jsHeapMb,
       domNodes: scopedCdpMetrics.domNodes,
       eventListeners: scopedCdpMetrics.eventListeners,
+      topRendererRssMb: scopedBrowserMem.topRendererRssMb,
+      browserTreeRssMb: scopedBrowserMem.browserTreeRssMb,
       passed: scopedPassed,
       detail: `${isolation.reason}; ${scopedPageZero.reason}`,
     };
     this.recordWallboardSample(scopedSample);
+
+    const watchdog = assessEnduranceMemoryWatchdog({
+      baselineJsHeapMb: this.options.skipUnscopedWallboard
+        ? (this.firstScopedHeapMb ?? 0)
+        : (this.firstUnscopedHeapMb ?? 0),
+      latestJsHeapMb: this.options.skipUnscopedWallboard
+        ? this.latestScopedHeapMb
+        : this.latestUnscopedHeapMb,
+      elapsedSeconds: Math.round((Date.now() - this.startedEpochMs) / 1000),
+      topRendererRssMb: scopedBrowserMem.topRendererRssMb,
+      browserTreeRssMb: scopedBrowserMem.browserTreeRssMb,
+      maxJsHeapGrowthMb: this.options.maxJsHeapGrowthMb,
+      maxRendererRssMb: this.options.maxRendererRssMb,
+    });
+    if (watchdog.breached && !this.memoryWatchdogBreached) {
+      this.memoryWatchdogBreached = true;
+      this.recordError("wallboard-memory-watchdog", watchdog.reasons.join("; "), "error");
+    }
 
     const remainingInScope = this.options.pinView ? scopedTotalCount : unscopedTotalCount;
     return {unscopedPassed, scopedPassed, remainingInScope};
@@ -3267,14 +3364,27 @@ class UiEnduranceRunner {
     let occHeading = page.getByText(`Occupancy ID: ${target.occupancyCount}`, {exact: true});
     const submitBtn = page.getByRole("button", {name: "Submit", exact: true});
     const resetBtn = page.getByRole("button", {name: "Reset", exact: true});
+    const adjudicateLabel = page.locator("label").filter({hasText: /^Adjudicate$/}).first();
+    await submitBtn.waitFor({state: "visible", timeout: 10_000});
+    await resetBtn.waitFor({state: "visible", timeout: 10_000});
+    await adjudicateLabel.waitFor({state: "visible", timeout: 10_000});
 
     // On initial QuickView mount, `adjFormData` is undefined so clicking Submit triggers the
     // missing-adjudication guard snackbar ("Please fill out the adjudication fields."), whose
     // 1.5s auto-hide (`handleCloseSnack`) closes QuickView; verify both and re-open cleanly.
+    // Retry once if the initial click landed mid-hydration while QuickView layout was settling.
+    const missingFieldsSnackbar = page.getByText("Please fill out the adjudication fields.", {exact: true});
     await submitBtn.click();
-    await page
-      .getByText("Please fill out the adjudication fields.", {exact: true})
-      .waitFor({timeout: 10_000});
+    const snackbarVisibleOnFirstClick = await missingFieldsSnackbar
+      .waitFor({timeout: 4_000})
+      .then(() => true)
+      .catch(() => false);
+    if (!snackbarVisibleOnFirstClick) {
+      if (await submitBtn.isVisible().catch(() => false)) {
+        await submitBtn.click();
+      }
+      await missingFieldsSnackbar.waitFor({timeout: 10_000});
+    }
     await occHeading.waitFor({state: "hidden", timeout: 10_000});
 
     rowLocator = await ensureVisibleTargetOnPageZero();
@@ -4028,6 +4138,12 @@ class UiEnduranceRunner {
         scopedJsHeapFirstMb: firstScopedHeap,
         scopedJsHeapLatestMb: lastScopedHeap,
         scopedJsHeapDeltaMb: Math.round((lastScopedHeap - firstScopedHeap) * 100) / 100,
+        topRendererRssFirstMb: this.firstTopRendererRssMb ?? 0,
+        topRendererRssLatestMb: this.latestTopRendererRssMb,
+        topRendererRssPeakMb: this.peakTopRendererRssMb,
+        browserTreeRssLatestMb: this.latestBrowserTreeRssMb,
+        browserTreeRssPeakMb: this.peakBrowserTreeRssMb,
+        memoryWatchdogBreached: this.memoryWatchdogBreached,
       },
       queueDepth: {
         latestInScopeTotal,
@@ -4067,8 +4183,8 @@ class UiEnduranceRunner {
       ? ` (${this.options.stationId}${this.options.pinView ? ` · view=${this.options.pinView}` : ""})`
       : "";
     const heapSummaryText = this.options.skipUnscopedWallboard
-      ? `scoped pinned mount preserved: \`${summary.wallboards.scopedMountPreservedAllCycles}\`, heap \`${firstScopedHeap} MB -> ${lastScopedHeap} MB\``
-      : `unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\``;
+      ? `scoped pinned mount preserved: \`${summary.wallboards.scopedMountPreservedAllCycles}\`, heap \`${firstScopedHeap} MB -> ${lastScopedHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``
+      : `unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``;
     const mdLines = [
       `# OSCAR Continuous UI Endurance & Adjudication Report${stationHeading}`,
       ``,
@@ -4115,7 +4231,6 @@ class UiEnduranceRunner {
         headless: this.config.headless,
         ...(executablePath ? {executablePath} : {}),
         args: [
-          "--renderer-process-limit=6",
           ...(spkiHashes.length > 0
             ? [`--ignore-certificate-errors-spki-list=${spkiHashes.join(",")}`]
             : []),
