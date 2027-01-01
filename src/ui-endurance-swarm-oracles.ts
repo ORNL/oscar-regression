@@ -42,6 +42,8 @@ export interface UiEnduranceSwarmCliOptions {
   readonly includeWallboardStation: boolean;
   readonly individualOnly: boolean;
   readonly restartOnCrash: boolean;
+  readonly maxJsHeapGrowthMb?: number;
+  readonly maxRendererRssMb?: number;
   readonly spectraDir?: string;
   readonly outputDir?: string;
 }
@@ -77,6 +79,13 @@ export interface StationSummarySnapshot {
     readonly scopedMountPreservedAllCycles?: boolean;
     readonly unscopedJsHeapLatestMb?: number;
     readonly scopedJsHeapLatestMb?: number;
+    readonly topRendererRssFirstMb?: number;
+    readonly topRendererRssLatestMb?: number;
+    readonly topRendererRssPeakMb?: number;
+    readonly browserTreeRssLatestMb?: number;
+    readonly browserTreeRssPeakMb?: number;
+    readonly memoryWatchdogBreached?: boolean;
+    readonly memoryWatchdogReasons?: readonly string[];
   };
   readonly queueDepth?: {
     readonly latestInScopeTotal?: number;
@@ -132,6 +141,9 @@ export interface AggregatedSwarmSummary {
     readonly totalRestarts: number;
     readonly combinedLatencyMs: DurationLatencySummary;
     readonly peakHeapMb: number;
+    readonly peakRendererRssMb: number;
+    readonly peakBrowserTreeRssMb: number;
+    readonly memoryWatchdogBreachedCount: number;
     readonly siteBacklogTotal: number;
     readonly operatorSumBacklogTotal: number;
     readonly backlogVerdict: "CLEAR" | "ACTIVE_DRAINING" | "ELEVATED_BACKLOG";
@@ -155,6 +167,11 @@ export interface AggregatedSwarmSummary {
     readonly queueDepth: number;
     readonly peakQueueDepth: number;
     readonly heapMb: number;
+    readonly scopedJsHeapLatestMb: number | null;
+    readonly topRendererRssMb: number;
+    readonly topRendererRssPeakMb: number;
+    readonly browserTreeRssMb: number;
+    readonly memoryWatchdogBreached: boolean;
     readonly errors: number;
     readonly outputDir: string;
   }[];
@@ -204,6 +221,8 @@ export function parseUiEnduranceSwarmCliArgs(
     "--operator-wallboard-settle-ms",
     "--operator-recycle-cycles",
     "--scoped-hold-cycles",
+    "--max-js-heap-growth-mb",
+    "--max-renderer-rss-mb",
     "--spectra-dir",
     "--output-dir",
   ]);
@@ -360,6 +379,27 @@ export function parseUiEnduranceSwarmCliArgs(
     ? false
     : booleanFlags.has("--restart-on-crash") || continuous;
 
+  // Default opt-out JS heap growth watchdog (256 MB; pass 0 to disable) catches V8 leaks
+  // while keeping Playwright renderer RSS watchdog opt-in (undefined by default) so
+  // Playwright's internal NetworkResourcesData metadata never trips false hard errors.
+  const rawMaxJsHeapGrowth =
+    values.get("--max-js-heap-growth-mb") ??
+    env.OSCAR_UI_ENDURANCE_SWARM_MAX_JS_HEAP_GROWTH_MB ??
+    env.OSCAR_UI_ENDURANCE_MAX_JS_HEAP_GROWTH_MB;
+  const maxJsHeapGrowthMb =
+    rawMaxJsHeapGrowth !== undefined && rawMaxJsHeapGrowth.trim() === "0"
+      ? undefined
+      : (parsePositiveInt(rawMaxJsHeapGrowth, "maxJsHeapGrowthMb", 10, 4_096) ?? 256);
+
+  const rawMaxRendererRss =
+    values.get("--max-renderer-rss-mb") ??
+    env.OSCAR_UI_ENDURANCE_SWARM_MAX_RENDERER_RSS_MB ??
+    env.OSCAR_UI_ENDURANCE_MAX_RENDERER_RSS_MB;
+  const maxRendererRssMb =
+    rawMaxRendererRss !== undefined && rawMaxRendererRss.trim() === "0"
+      ? undefined
+      : parsePositiveInt(rawMaxRendererRss, "maxRendererRssMb", 128, 16_384);
+
   const spectraDir = (values.get("--spectra-dir") ?? env.OSCAR_SPECTRA_DIR ?? "").trim() || undefined;
   const outputDir = (values.get("--output-dir") ?? env.OSCAR_UI_ENDURANCE_SWARM_OUTPUT_DIR ?? "").trim() || undefined;
 
@@ -380,6 +420,8 @@ export function parseUiEnduranceSwarmCliArgs(
     includeWallboardStation,
     individualOnly,
     restartOnCrash,
+    ...(maxJsHeapGrowthMb === undefined ? {} : {maxJsHeapGrowthMb}),
+    ...(maxRendererRssMb === undefined ? {} : {maxRendererRssMb}),
     ...(spectraDir ? {spectraDir} : {}),
     ...(outputDir ? {outputDir} : {}),
   };
@@ -453,6 +495,12 @@ export function buildSwarmStationPlan(
       childArgs.push("--duration-seconds", String(options.durationSeconds));
     }
     if (options.includeReservedLane) childArgs.push("--include-reserved-lane");
+    if (options.maxJsHeapGrowthMb !== undefined) {
+      childArgs.push("--max-js-heap-growth-mb", String(options.maxJsHeapGrowthMb));
+    }
+    if (options.maxRendererRssMb !== undefined) {
+      childArgs.push("--max-renderer-rss-mb", String(options.maxRendererRssMb));
+    }
     if (options.spectraDir) childArgs.push("--spectra-dir", options.spectraDir);
     if (def.username) childArgs.push("--username", def.username);
     if (def.passwordEnv) childArgs.push("--password-env", def.passwordEnv);
@@ -518,6 +566,9 @@ export function aggregateSwarmSummary(params: {
   let totalErrors = 0;
   let totalRestarts = 0;
   let peakHeapMb = 0;
+  let peakRendererRssMb = 0;
+  let peakBrowserTreeRssMb = 0;
+  let memoryWatchdogBreachedCount = 0;
   let wallboardSiteBacklog: number | undefined;
   let operatorSumBacklogTotal = 0;
   const representativeLatencies: number[] = [];
@@ -536,6 +587,15 @@ export function aggregateSwarmSummary(params: {
       st.spec.role === "wallboard"
         ? (s?.wallboards?.unscopedJsHeapLatestMb ?? s?.wallboards?.scopedJsHeapLatestMb ?? 0)
         : (s?.wallboards?.scopedJsHeapLatestMb ?? s?.wallboards?.unscopedJsHeapLatestMb ?? 0);
+    const scopedJsHeapLatestMb =
+      typeof s?.wallboards?.scopedJsHeapLatestMb === "number"
+        ? Math.round(s.wallboards.scopedJsHeapLatestMb * 100) / 100
+        : null;
+    const topRendererRssMb = s?.wallboards?.topRendererRssLatestMb ?? 0;
+    const topRendererRssPeakMb = s?.wallboards?.topRendererRssPeakMb ?? topRendererRssMb;
+    const browserTreeRssMb = s?.wallboards?.browserTreeRssLatestMb ?? 0;
+    const browserTreeRssPeakMb = s?.wallboards?.browserTreeRssPeakMb ?? browserTreeRssMb;
+    const memoryWatchdogBreached = Boolean(s?.wallboards?.memoryWatchdogBreached);
     const queueDepth = s?.queueDepth?.latestInScopeTotal ?? 0;
     const peakQueueDepth = s?.queueDepth?.maxInScopeTotal ?? 0;
     const p50Ms = s?.adjudications?.latencyMs?.p50Ms ?? 0;
@@ -551,6 +611,9 @@ export function aggregateSwarmSummary(params: {
     totalErrors += errors;
     totalRestarts += st.restarts;
     peakHeapMb = Math.max(peakHeapMb, heapMb);
+    peakRendererRssMb = Math.max(peakRendererRssMb, topRendererRssPeakMb);
+    peakBrowserTreeRssMb = Math.max(peakBrowserTreeRssMb, browserTreeRssPeakMb);
+    if (memoryWatchdogBreached) memoryWatchdogBreachedCount += 1;
 
     if (st.spec.role === "wallboard") {
       if (s?.queueDepth?.latestUnscopedTotal !== undefined) {
@@ -582,6 +645,11 @@ export function aggregateSwarmSummary(params: {
       queueDepth,
       peakQueueDepth,
       heapMb: Math.round(heapMb * 100) / 100,
+      scopedJsHeapLatestMb,
+      topRendererRssMb: Math.round(topRendererRssMb * 100) / 100,
+      topRendererRssPeakMb: Math.round(topRendererRssPeakMb * 100) / 100,
+      browserTreeRssMb: Math.round(browserTreeRssMb * 100) / 100,
+      memoryWatchdogBreached,
       errors,
       outputDir: st.outputDir,
     };
@@ -623,6 +691,9 @@ export function aggregateSwarmSummary(params: {
       totalRestarts,
       combinedLatencyMs: computeDurationPercentiles(representativeLatencies),
       peakHeapMb: Math.round(peakHeapMb * 100) / 100,
+      peakRendererRssMb: Math.round(peakRendererRssMb * 100) / 100,
+      peakBrowserTreeRssMb: Math.round(peakBrowserTreeRssMb * 100) / 100,
+      memoryWatchdogBreachedCount,
       siteBacklogTotal,
       operatorSumBacklogTotal,
       backlogVerdict,
@@ -642,15 +713,15 @@ export function renderSwarmSummaryMarkdown(summary: AggregatedSwarmSummary): str
     `- **Stations:** \`${summary.stationCount}\` independent Chromium processes (\`${summary.operatorStationCount}\` scoped gate operator stations + \`${summary.wallboardStationCount}\` command-center wallboard; overlapping operator lanes: \`${summary.overlappingOperatorLanes.length}\`)`,
     `- **Combined Adjudications:** \`${summary.totals.adjudicationsPassed} passed\` (\`${summary.totals.alarmsClearedTotal}\` alarms cleared, \`${summary.totals.alarmsClearedPerHour}/hr\`), \`${summary.totals.adjudicationsFailed} failed\`, \`${summary.totals.adjudicationsSkipped} skipped\``,
     `- **Site Queue Backlog:** \`${summary.totals.siteBacklogTotal}\` unadjudicated site-wide (sum across gate stations: \`${summary.totals.operatorSumBacklogTotal}\`, verdict: \`${summary.totals.backlogVerdict}\`)`,
-    `- **Wallboards & Errors:** \`${summary.totals.wallboardSamplesPassed}/${summary.totals.wallboardSamplesTotal} PASS\`, peak station JS heap \`${summary.totals.peakHeapMb} MB\`, errors \`${summary.totals.totalErrors}\`, station restarts \`${summary.totals.totalRestarts}\``,
+    `- **Wallboards & Errors:** \`${summary.totals.wallboardSamplesPassed}/${summary.totals.wallboardSamplesTotal} PASS\`, peak station JS heap \`${summary.totals.peakHeapMb} MB\`, peak renderer RSS \`${summary.totals.peakRendererRssMb} MB\`, peak browser tree RSS \`${summary.totals.peakBrowserTreeRssMb} MB\`, memory watchdogs breached \`${summary.totals.memoryWatchdogBreachedCount}\`, errors \`${summary.totals.totalErrors}\`, station restarts \`${summary.totals.totalRestarts}\``,
     ``,
     `## Per-Station Live Status`,
     ``,
-    `| Station | Role | Scope | State | Cleared | Pass / Fail / Skip | p50 / p95 / max (ms) | Wallboards | Queue (Peak) | Heap (MB) | Errors | Restarts |`,
-    `| :--- | :--- | :--- | :---: | ---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: |`,
+    `| Station | Role | Scope | State | Cleared | Pass / Fail / Skip | p50 / p95 / max (ms) | Wallboards | Queue (Peak) | Heap (MB) | Renderer RSS (Peak MB) | Tree RSS (MB) | Watchdog | Errors | Restarts |`,
+    `| :--- | :--- | :--- | :---: | ---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: |`,
     ...summary.stations.map(
       (s) =>
-        `| \`${s.stationId}\` | \`${s.role}\` | \`${s.scope}\` | \`${s.state.toUpperCase()}\` | ${s.alarmsCleared} | ${s.adjudicationsPassed}/${s.adjudicationsFailed}/${s.adjudicationsSkipped} | ${s.p50Ms}/${s.p95Ms}/${s.maxMs} | ${s.wallboardPassed}/${s.wallboardTotal} | ${s.queueDepth} (${s.peakQueueDepth}) | ${s.heapMb} | ${s.errors} | ${s.restarts} |`,
+        `| \`${s.stationId}\` | \`${s.role}\` | \`${s.scope}\` | \`${s.state.toUpperCase()}\` | ${s.alarmsCleared} | ${s.adjudicationsPassed}/${s.adjudicationsFailed}/${s.adjudicationsSkipped} | ${s.p50Ms}/${s.p95Ms}/${s.maxMs} | ${s.wallboardPassed}/${s.wallboardTotal} | ${s.queueDepth} (${s.peakQueueDepth}) | ${s.heapMb} | ${s.topRendererRssMb} (${s.topRendererRssPeakMb}) | ${s.browserTreeRssMb} | ${s.memoryWatchdogBreached ? "BREACH" : "OK"} | ${s.errors} | ${s.restarts} |`,
     ),
     ``,
   ];

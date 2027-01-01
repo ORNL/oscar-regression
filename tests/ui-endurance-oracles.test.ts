@@ -1402,10 +1402,26 @@ test("v4.6.8 endurance memory watchdog, ps tree parser, and runner process/sessi
   assert.equal(breached.breached, true);
   assert.equal(breached.reasons.length, 2);
 
-  // Static guards: no renderer co-location cap, always check /session before /login, pinned SW cleanup
+  // Static guards: no renderer co-location cap, always check /session + OSCAR_SESSION cookie before /login,
+  // zero httpCredentials (disables Playwright Fetch.enable + Network.setCacheDisabled), pinned SW cleanup,
+  // and QuickView first-click retry warning logging.
   const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
   assert.doesNotMatch(runnerSrc, /--renderer-process-limit=6/);
   assert.doesNotMatch(runnerSrc, /PROACTIVE_SESSION_REFRESH_MS/);
+  assert.doesNotMatch(runnerSrc, /httpCredentials\s*:/);
+  assert.match(runnerSrc, /hasValidSessionCookie\(/);
+  assert.match(runnerSrc, /OSCAR_SESSION/);
+  assert.match(runnerSrc, /operator-scoped-quickview-retry/);
   assert.match(runnerSrc, /pruneExcessPinnedNotifications\(/);
   assert.match(runnerSrc, /assessEnduranceMemoryWatchdog\(/);
+
+  // Opt-out 0 disables watchdog caps cleanly
+  const disabledCaps = parseUiEnduranceCliArgs([
+    "--max-js-heap-growth-mb",
+    "0",
+    "--max-renderer-rss-mb",
+    "0",
+  ]);
+  assert.equal(disabledCaps.maxJsHeapGrowthMb, undefined);
+  assert.equal(disabledCaps.maxRendererRssMb, undefined);
 });
