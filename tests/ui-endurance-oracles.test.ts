@@ -4,6 +4,7 @@ import {resolve} from "node:path";
 import test from "node:test";
 import {loadLaneConfigOracle, REQUIRED_OPERATIONAL_VIEW_KEYS} from "../src/lane-config.js";
 import {
+  assessEnduranceMemoryWatchdog,
   assessPageZeroAlarmVisibility,
   assessPageZeroRefillAfterAdjudication,
   assessPageZeroReturnCutoffPreservation,
@@ -30,6 +31,7 @@ import {
   normalizeEnduranceVehicleId,
   parseAdjudicateLanes,
   parseEventTimestampMs,
+  parsePsTreeMemoryMb,
   parseUiEnduranceCliArgs,
   pruneResolvedIncomingAlarms,
   resolveAdjudicationLanes,
@@ -1348,4 +1350,62 @@ test("pruneResolvedIncomingAlarms drops concurrently adjudicated alarms while pr
   const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
   assert.match(runnerSrc, /findConcurrentlyResolvedObservationIds\(/);
   assert.match(runnerSrc, /pruneResolvedIncomingAlarms\(/);
+});
+
+test("v4.6.8 endurance memory watchdog, ps tree parser, and runner process/session guards", () => {
+  const parsed = parseUiEnduranceCliArgs([
+    "--pin-view",
+    "east-gate",
+    "--max-js-heap-growth-mb",
+    "120",
+    "--max-renderer-rss-mb",
+    "1536",
+  ]);
+  assert.equal(parsed.maxJsHeapGrowthMb, 120);
+  assert.equal(parsed.maxRendererRssMb, 1536);
+
+  const psFixture = [
+    "  100     1  92160 /usr/bin/chrome --headless",
+    "  101   100  61440 /usr/bin/chrome --type=gpu-process",
+    "  102   100 102400 /usr/bin/chrome --type=zygote",
+    "  103   102 262144 /usr/bin/chrome --type=renderer --origin=wallboard",
+    "  104   102 409600 /usr/bin/chrome --type=renderer --origin=scoped",
+    "  999     1 999999 /usr/bin/chrome --type=renderer --unrelated-browser",
+  ].join("\n");
+  const mem = parsePsTreeMemoryMb(psFixture, 100);
+  assert.equal(mem.rendererCount, 2);
+  assert.equal(mem.topRendererRssMb, 400);
+  assert.equal(mem.browserTreeRssMb, 906);
+
+  const clean = assessEnduranceMemoryWatchdog({
+    baselineJsHeapMb: 42,
+    latestJsHeapMb: 54,
+    elapsedSeconds: 7200,
+    topRendererRssMb: 380,
+    browserTreeRssMb: 920,
+    maxJsHeapGrowthMb: 120,
+    maxRendererRssMb: 1536,
+  });
+  assert.equal(clean.breached, false);
+  assert.equal(clean.jsHeapGrowthMb, 12);
+  assert.equal(clean.jsHeapSlopeMbPerHour, 6);
+
+  const breached = assessEnduranceMemoryWatchdog({
+    baselineJsHeapMb: 42,
+    latestJsHeapMb: 210,
+    elapsedSeconds: 3600,
+    topRendererRssMb: 2048,
+    browserTreeRssMb: 2900,
+    maxJsHeapGrowthMb: 120,
+    maxRendererRssMb: 1536,
+  });
+  assert.equal(breached.breached, true);
+  assert.equal(breached.reasons.length, 2);
+
+  // Static guards: no renderer co-location cap, always check /session before /login, pinned SW cleanup
+  const runnerSrc = readFileSync(resolve("src/ui-endurance.ts"), "utf8");
+  assert.doesNotMatch(runnerSrc, /--renderer-process-limit=6/);
+  assert.doesNotMatch(runnerSrc, /PROACTIVE_SESSION_REFRESH_MS/);
+  assert.match(runnerSrc, /pruneExcessPinnedNotifications\(/);
+  assert.match(runnerSrc, /assessEnduranceMemoryWatchdog\(/);
 });
