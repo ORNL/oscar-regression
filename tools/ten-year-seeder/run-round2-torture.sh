@@ -519,6 +519,22 @@ if idx < exp_min or trunc != exp_trunc:
 ' "$active_json" "$expected_min" "$expect_truncated"
 }
 
+ensure_loop_direct_io() {
+  local mnt="$1"
+  local src
+  src="$(findmnt -fno SOURCE "$mnt" 2>/dev/null || true)"
+  src="${src%%\[*}"
+  if [[ "$src" == /dev/loop* && -r "/sys/block/${src#/dev/}/loop/dio" ]]; then
+    if [[ "$(cat "/sys/block/${src#/dev/}/loop/dio" 2>/dev/null || echo 0)" != "1" ]]; then
+      if sudo losetup --direct-io=on "$src" 2>/dev/null; then
+        log "Enabled direct-io=on on mounted loopback $mnt ($src)"
+      else
+        log "WARN: Unable to enable direct-io=on on $mnt ($src); continuing with dio=0"
+      fi
+    fi
+  fi
+}
+
 # ==============================================================================
 # Preflight & Scratch Loopback Provisioning
 # ==============================================================================
@@ -549,17 +565,21 @@ preflight_and_stage() {
   [[ -d "$RELEASE_SRC" && -f "$RELEASE_SRC/oscar-storage.sh" && -f "$RELEASE_SRC/oscar-ups.sh" && -f "$RELEASE_SRC/oscar-usb-backup.sh" ]] ||
     fail "Release source directory missing OSCAR scripts: $RELEASE_SRC"
 
-  # 4. Ensure primary 10-year fixture is mounted at /mnt/oscar-10yr
+  # 4. Ensure primary 10-year fixture is mounted at /mnt/oscar-10yr (and uses O_DIRECT when file-backed)
   if ! mountpoint -q "$PRIMARY_MNT"; then
     [[ -x "$MOUNT_SCRIPT" ]] || fail "$PRIMARY_MNT is not mounted and $MOUNT_SCRIPT is missing"
     bash "$MOUNT_SCRIPT"
   fi
+  ensure_loop_direct_io "$PRIMARY_MNT"
 
   _TMP_WORK="$(mktemp -d /tmp/oscar-r2-torture.XXXXXX)"
   _SCORECARD_EVENTS_FILE="$_TMP_WORK/scorecard-events.jsonl"
   : >"$_SCORECARD_EVENTS_FILE"
 
-  # 5. Create/mount sparse 250 GiB scratch Btrfs loopback image in fixture folder
+  # 5. Create/mount sparse 250 GiB scratch Btrfs loopback image in fixture folder.
+  # Attach with --direct-io=on so backing writes on exFAT/USB bypass double-buffered
+  # lower page cache (preventing cgroup v2 memcg file_dirty writeback deadlocks under
+  # OSCAR's bounded 512m/2g backup containers on Linux 6.17+/7.0+).
   if [[ ! -f "$SCRATCH_IMG" ]]; then
     log "Creating sparse ${SCRATCH_SIZE_GIB} GiB Btrfs scratch image at $SCRATCH_IMG..."
     truncate -s "${SCRATCH_SIZE_GIB}G" "$SCRATCH_IMG"
@@ -568,13 +588,17 @@ preflight_and_stage() {
   sudo mkdir -p "$SCRATCH_MNT"
   if ! mountpoint -q "$SCRATCH_MNT"; then
     local loop_dev
-    loop_dev="$(sudo losetup -j "$SCRATCH_IMG" | head -n1 | cut -d: -f1 || true)"
+    loop_dev="$(sudo losetup -j "$SCRATCH_IMG" 2>/dev/null | awk -F: 'NR==1{print $1}' || true)"
     if [[ -z "$loop_dev" ]]; then
-      loop_dev="$(sudo losetup --find --show "$SCRATCH_IMG")"
+      loop_dev="$(sudo losetup --direct-io=on --find --show "$SCRATCH_IMG" 2>/dev/null || sudo losetup --find --show "$SCRATCH_IMG")"
+    elif [[ "$(cat "/sys/block/${loop_dev#/dev/}/loop/dio" 2>/dev/null || echo 0)" != "1" ]]; then
+      sudo losetup --direct-io=on "$loop_dev" 2>/dev/null || true
     fi
     sudo mount -o compress=zstd:3,noatime,space_cache=v2 "$loop_dev" "$SCRATCH_MNT"
     _MOUNTED_SCRATCH_HERE=true
-    log "Mounted $SCRATCH_IMG ($loop_dev) at $SCRATCH_MNT"
+    log "Mounted $SCRATCH_IMG ($loop_dev, dio=$(cat "/sys/block/${loop_dev#/dev/}/loop/dio" 2>/dev/null || echo unknown)) at $SCRATCH_MNT"
+  else
+    ensure_loop_direct_io "$SCRATCH_MNT"
   fi
 
   # 6. Create clean scratch Btrfs subvolumes

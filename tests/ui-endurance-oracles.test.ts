@@ -43,6 +43,7 @@ import {
   selectBestObservationForLaneOccupancy,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
+  shouldRecycleWallboardTab,
   UI_ENDURANCE_WORKFLOWS,
   type AlarmEventSummary,
   type RenderedEventRow,
@@ -1424,4 +1425,18 @@ test("v4.6.8 endurance memory watchdog, ps tree parser, and runner process/sessi
   ]);
   assert.equal(disabledCaps.maxJsHeapGrowthMb, undefined);
   assert.equal(disabledCaps.maxRendererRssMb, undefined);
+  assert.equal(disabledCaps.wallboardRecycleHours, undefined);
+
+  // Continuous runs default to 12h wallboard tab recycling; 0 disables; explicit hours honored.
+  const contDefaults = parseUiEnduranceCliArgs(["--continuous"], {});
+  assert.equal(contDefaults.wallboardRecycleHours, 12);
+  const contDisabled = parseUiEnduranceCliArgs(["--continuous", "--wallboard-recycle-hours", "0"], {});
+  assert.equal(contDisabled.wallboardRecycleHours, undefined);
+  const explicitRecycle = parseUiEnduranceCliArgs(["--wallboard-recycle-hours", "4"], {});
+  assert.equal(explicitRecycle.wallboardRecycleHours, 4);
+  assert.equal(shouldRecycleWallboardTab({openedAtMs: 1_000, nowMs: 1_000 + 12 * 3_600_000 - 1, recycleHours: 12}), false);
+  assert.equal(shouldRecycleWallboardTab({openedAtMs: 1_000, nowMs: 1_000 + 12 * 3_600_000, recycleHours: 12}), true);
+  assert.equal(shouldRecycleWallboardTab({openedAtMs: 1_000, nowMs: 1_000 + 12 * 3_600_000, recycleHours: 0}), false);
+  assert.equal(shouldRecycleWallboardTab({openedAtMs: 0, nowMs: 12 * 3_600_000, recycleHours: 12}), false);
+  assert.match(runnerSrc, /shouldRecycleWallboardTab\(/);
 });

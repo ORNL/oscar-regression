@@ -7,6 +7,7 @@ import {REQUIRED_OPERATIONAL_VIEW_KEYS, type LaneConfigOracle} from "./lane-conf
 export const UI_ENDURANCE_PAGE_SIZE = 15;
 export const MAX_BULK_ADJUDICATION_ROWS = 2;
 export const DEFAULT_OPERATOR_RECYCLE_CYCLES = 12;
+export const DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS = 12;
 
 export const UI_ENDURANCE_INDIVIDUAL_WORKFLOWS = [
   "pwa-notification-detail",
@@ -184,6 +185,7 @@ export interface UiEnduranceCliOptions {
   readonly busyIntervalMs?: number;
   readonly scopedHoldCycles: number;
   readonly operatorRecycleCycles: number;
+  readonly wallboardRecycleHours?: number;
   readonly wallboardSettleMs: number;
   readonly readOnlyWallboard: boolean;
   readonly includeReservedLane: boolean;
@@ -198,6 +200,24 @@ export interface UiEnduranceCliOptions {
   readonly adjudicateLanes?: ReadonlySet<string>;
   readonly maxJsHeapGrowthMb?: number;
   readonly maxRendererRssMb?: number;
+}
+
+export function shouldRecycleWallboardTab(params: {
+  readonly openedAtMs: number;
+  readonly nowMs: number;
+  readonly recycleHours?: number | undefined;
+}): boolean {
+  if (
+    params.recycleHours === undefined ||
+    !Number.isFinite(params.recycleHours) ||
+    params.recycleHours <= 0 ||
+    !Number.isFinite(params.openedAtMs) ||
+    params.openedAtMs <= 0 ||
+    !Number.isFinite(params.nowMs)
+  ) {
+    return false;
+  }
+  return params.nowMs - params.openedAtMs >= params.recycleHours * 3_600_000;
 }
 
 export interface BrowserTreeMemorySnapshot {
@@ -1068,6 +1088,7 @@ export function parseUiEnduranceCliArgs(
     "--busy-interval-ms",
     "--scoped-hold-cycles",
     "--operator-recycle-cycles",
+    "--wallboard-recycle-hours",
     "--wallboard-settle-ms",
     "--spectra-dir",
     "--adjudicate-lanes",
@@ -1180,6 +1201,15 @@ export function parseUiEnduranceCliArgs(
     1,
     10_000,
   ) ?? DEFAULT_OPERATOR_RECYCLE_CYCLES;
+  const rawWallboardRecycleHours =
+    values.get("--wallboard-recycle-hours") ??
+    env.OSCAR_UI_ENDURANCE_WALLBOARD_RECYCLE_HOURS ??
+    env.UI_ENDURANCE_WALLBOARD_RECYCLE_HOURS;
+  const wallboardRecycleHours =
+    rawWallboardRecycleHours !== undefined && rawWallboardRecycleHours.trim() === "0"
+      ? undefined
+      : (parsePositiveInt(rawWallboardRecycleHours, "wallboardRecycleHours", 1, 168) ??
+        (continuous ? DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS : undefined));
   const wallboardSettleMs = parsePositiveInt(
     values.get("--wallboard-settle-ms") ?? env.UI_ENDURANCE_WALLBOARD_SETTLE_MS,
     "wallboardSettleMs",
@@ -1256,6 +1286,7 @@ export function parseUiEnduranceCliArgs(
     ...(busyIntervalMs === undefined ? {} : {busyIntervalMs}),
     scopedHoldCycles,
     operatorRecycleCycles,
+    ...(wallboardRecycleHours === undefined ? {} : {wallboardRecycleHours}),
     wallboardSettleMs,
     readOnlyWallboard,
     includeReservedLane,

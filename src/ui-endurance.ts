@@ -63,6 +63,7 @@ import {
   selectRecentInScopeVehicleSearchCandidate,
   shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
+  shouldRecycleWallboardTab,
   UI_ENDURANCE_PAGE_SIZE,
   type AlarmEventSummary,
   type BrowserTreeMemorySnapshot,
@@ -458,6 +459,10 @@ class UiEnduranceRunner {
 
   private unscopedMountId = "";
   private scopedMountId = "";
+  private unscopedWallboardOpenedAtMs = 0;
+  private scopedWallboardOpenedAtMs = 0;
+  private unscopedWallboardRecycles = 0;
+  private scopedWallboardRecycles = 0;
   private activeScopedViewKey = "";
   private scopedRotationCount = 0;
   private pwaManifestVerified = false;
@@ -1926,13 +1931,45 @@ class UiEnduranceRunner {
     return allPassed;
   }
 
-  private async openUnscopedWallboard(): Promise<void> {
+  private async openUnscopedWallboard(options?: {readonly isRecycle?: boolean}): Promise<void> {
     if (!this.wallboardContext) throw new Error("Wallboard context unavailable");
+    const oldCdp = this.unscopedCdp;
+    const oldPage = this.unscopedWallboardPage;
+    if (options?.isRecycle && oldPage) {
+      if (this.unscopedMountId) {
+        const preRecycleMount = await this.readMountToken(oldPage, "__oscarUnscopedMountId").catch(() => "");
+        if (preRecycleMount !== this.unscopedMountId) {
+          this.unscopedMountPreservedAll = false;
+          this.recordError(
+            "wallboard-unscoped",
+            "Unexpected reload detected before scheduled unscoped wallboard recycle",
+            "error",
+          );
+        }
+      }
+      const preMetrics = await this.readCdpMetrics(oldCdp);
+      const preMem = await this.readBrowserTreeMemory();
+      const preWatchdog = assessEnduranceMemoryWatchdog({
+        baselineJsHeapMb: this.firstUnscopedHeapMb ?? 0,
+        latestJsHeapMb: preMetrics.jsHeapMb > 0 ? preMetrics.jsHeapMb : this.latestUnscopedHeapMb,
+        elapsedSeconds: Math.round((Date.now() - this.startedEpochMs) / 1000),
+        topRendererRssMb: preMem.topRendererRssMb,
+        browserTreeRssMb: preMem.browserTreeRssMb,
+        maxJsHeapGrowthMb: this.options.maxJsHeapGrowthMb,
+        maxRendererRssMb: this.options.maxRendererRssMb,
+      });
+      if (preWatchdog.breached && !this.memoryWatchdogBreached) {
+        this.memoryWatchdogBreached = true;
+        this.recordError("wallboard-memory-watchdog", preWatchdog.reasons.join("; "), "error");
+      }
+    }
     const page = await this.wallboardContext.newPage();
     this.attachPageTelemetry(page, "wallboard-unscoped");
     this.unscopedWallboardPage = page;
     this.unscopedCdp = await this.wallboardContext.newCDPSession(page);
     await this.unscopedCdp.send("Performance.enable");
+    await oldCdp?.detach().catch(() => undefined);
+    await oldPage?.close().catch(() => undefined);
 
     await this.navigateAndWaitForAlarmGridHydration(
       page,
@@ -1950,6 +1987,10 @@ class UiEnduranceRunner {
     );
     await this.verifyPwaManifestAndServiceWorker(page);
     this.unscopedMountId = await this.stampMountToken(page, "__oscarUnscopedMountId");
+    this.unscopedWallboardOpenedAtMs = Date.now();
+    if (options?.isRecycle) {
+      this.unscopedWallboardRecycles += 1;
+    }
   }
 
   /**
@@ -1967,18 +2008,54 @@ class UiEnduranceRunner {
     await previousPage?.close().catch(() => undefined);
   }
 
-  private async rotateScopedWallboard(viewKey: string): Promise<void> {
+  private async rotateScopedWallboard(
+    viewKey: string,
+    options?: {readonly forceRefreshTab?: boolean},
+  ): Promise<void> {
     if (!this.wallboardContext) throw new Error("Wallboard context unavailable");
-    // Refresh the rotating scoped tab once every full 7-view sweep to shed navigation
-    // history / BFCache entries while keeping Tab 1 (`unscopedWallboardPage`) never-reloaded.
+    // Refresh the rotating scoped tab once every full 7-view sweep (or on scheduled
+    // --wallboard-recycle-hours boundaries) to shed Playwright CDP NetworkResourcesData
+    // and navigation history while asserting zero unexpected reloads between recycles.
+    const hadExistingScopedPage = Boolean(this.scopedWallboardPage);
     const refreshScopedTab =
       !this.scopedWallboardPage ||
+      options?.forceRefreshTab === true ||
       (!this.options.pinView &&
         this.scopedRotationCount > 0 &&
         this.scopedRotationCount % REQUIRED_OPERATIONAL_VIEW_KEYS.length === 0);
     if (refreshScopedTab) {
       const oldCdp = this.scopedCdp;
       const oldPage = this.scopedWallboardPage;
+      if (oldPage) {
+        if (this.scopedMountId) {
+          const preRecycleMount = await this.readMountToken(oldPage, "__oscarScopedMountId").catch(() => "");
+          if (preRecycleMount !== this.scopedMountId) {
+            this.scopedMountPreservedAll = false;
+            this.recordError(
+              `wallboard-scoped-${this.activeScopedViewKey}`,
+              "Unexpected reload detected before scheduled scoped wallboard recycle",
+              "error",
+            );
+          }
+        }
+        if (this.options.skipUnscopedWallboard) {
+          const preMetrics = await this.readCdpMetrics(oldCdp);
+          const preMem = await this.readBrowserTreeMemory();
+          const preWatchdog = assessEnduranceMemoryWatchdog({
+            baselineJsHeapMb: this.firstScopedHeapMb ?? 0,
+            latestJsHeapMb: preMetrics.jsHeapMb > 0 ? preMetrics.jsHeapMb : this.latestScopedHeapMb,
+            elapsedSeconds: Math.round((Date.now() - this.startedEpochMs) / 1000),
+            topRendererRssMb: preMem.topRendererRssMb,
+            browserTreeRssMb: preMem.browserTreeRssMb,
+            maxJsHeapGrowthMb: this.options.maxJsHeapGrowthMb,
+            maxRendererRssMb: this.options.maxRendererRssMb,
+          });
+          if (preWatchdog.breached && !this.memoryWatchdogBreached) {
+            this.memoryWatchdogBreached = true;
+            this.recordError("wallboard-memory-watchdog", preWatchdog.reasons.join("; "), "error");
+          }
+        }
+      }
       const page = await this.wallboardContext.newPage();
       this.attachPageTelemetry(page, "wallboard-scoped");
       this.scopedWallboardPage = page;
@@ -2024,6 +2101,12 @@ class UiEnduranceRunner {
       await this.verifyPwaManifestAndServiceWorker(page);
     }
     this.scopedMountId = await this.stampMountToken(page, "__oscarScopedMountId");
+    if (refreshScopedTab) {
+      this.scopedWallboardOpenedAtMs = Date.now();
+      if (options?.forceRefreshTab === true && hadExistingScopedPage) {
+        this.scopedWallboardRecycles += 1;
+      }
+    }
   }
 
   private async sampleWallboards(
@@ -4152,6 +4235,9 @@ class UiEnduranceRunner {
         failedSamples: failedWallboards,
         unscopedMountPreservedAllCycles: this.unscopedMountPreservedAll,
         scopedMountPreservedAllCycles: this.scopedMountPreservedAll,
+        wallboardRecycleHours: this.options.wallboardRecycleHours ?? 0,
+        unscopedWallboardRecycles: this.unscopedWallboardRecycles,
+        scopedWallboardRecycles: this.scopedWallboardRecycles,
         scopedViewsVerified: viewsCovered,
         unscopedJsHeapFirstMb: firstHeap,
         unscopedJsHeapLatestMb: lastHeap,
@@ -4203,9 +4289,12 @@ class UiEnduranceRunner {
     const stationHeading = this.options.stationId
       ? ` (${this.options.stationId}${this.options.pinView ? ` · view=${this.options.pinView}` : ""})`
       : "";
+    const recycleIntervalNote = this.options.wallboardRecycleHours
+      ? `between ${this.options.wallboardRecycleHours}h recycles`
+      : "never-reloaded";
     const heapSummaryText = this.options.skipUnscopedWallboard
-      ? `scoped pinned mount preserved: \`${summary.wallboards.scopedMountPreservedAllCycles}\`, heap \`${firstScopedHeap} MB -> ${lastScopedHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``
-      : `unscoped never-reloaded mount preserved: \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``;
+      ? `scoped pinned mount preserved (${recycleIntervalNote}; recycles=${this.scopedWallboardRecycles}): \`${summary.wallboards.scopedMountPreservedAllCycles}\`, heap \`${firstScopedHeap} MB -> ${lastScopedHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``
+      : `unscoped mount preserved (${recycleIntervalNote}; recycles=${this.unscopedWallboardRecycles}): \`${summary.wallboards.unscopedMountPreservedAllCycles}\`, heap \`${firstHeap} MB -> ${lastHeap} MB\`, topRendererRss peak \`${this.peakTopRendererRssMb} MB\``;
     const mdLines = [
       `# OSCAR Continuous UI Endurance & Adjudication Report${stationHeading}`,
       ``,
@@ -4356,11 +4445,31 @@ class UiEnduranceRunner {
           ...(this.options.individualOnly ? {individualOnly: true} : {}),
         });
 
-        if (plan.rotateScopedWatcher) {
-          await this.rotateScopedWallboard(plan.scopedWatcherViewKey);
-          if (cycleIndex === 0) {
-            this.lastAlarmPollIso = new Date().toISOString();
-          }
+        const recycleUnscopedNow =
+          !this.options.skipUnscopedWallboard &&
+          cycleIndex > 0 &&
+          shouldRecycleWallboardTab({
+            openedAtMs: this.unscopedWallboardOpenedAtMs,
+            nowMs: Date.now(),
+            recycleHours: this.options.wallboardRecycleHours,
+          });
+        const recycleScopedNow =
+          cycleIndex > 0 &&
+          shouldRecycleWallboardTab({
+            openedAtMs: this.scopedWallboardOpenedAtMs,
+            nowMs: Date.now(),
+            recycleHours: this.options.wallboardRecycleHours,
+          });
+        if (recycleUnscopedNow) {
+          await this.openUnscopedWallboard({isRecycle: true});
+        }
+        if (plan.rotateScopedWatcher || recycleScopedNow) {
+          await this.rotateScopedWallboard(plan.scopedWatcherViewKey, {
+            forceRefreshTab: recycleScopedNow,
+          });
+        }
+        if (cycleIndex === 0 || recycleUnscopedNow || recycleScopedNow) {
+          this.lastAlarmPollIso = new Date().toISOString();
         }
         if (!this.options.readOnlyWallboard && plan.recycleOperatorTab) {
           await this.recycleOperatorPage();

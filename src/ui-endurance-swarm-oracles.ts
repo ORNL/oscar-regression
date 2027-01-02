@@ -1,5 +1,9 @@
 import type {LaneConfigOracle} from "./lane-config.js";
-import {computeDurationPercentiles, type DurationLatencySummary} from "./ui-endurance-oracles.js";
+import {
+  computeDurationPercentiles,
+  DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS,
+  type DurationLatencySummary,
+} from "./ui-endurance-oracles.js";
 
 /**
  * Default 5 disjoint gate operational views covering all 50 canonical lanes
@@ -37,6 +41,7 @@ export interface UiEnduranceSwarmCliOptions {
   readonly wallboardSettleMs: number;
   readonly operatorWallboardSettleMs: number;
   readonly operatorRecycleCycles: number;
+  readonly wallboardRecycleHours?: number;
   readonly scopedHoldCycles: number;
   readonly includeReservedLane: boolean;
   readonly includeWallboardStation: boolean;
@@ -77,6 +82,9 @@ export interface StationSummarySnapshot {
     readonly failedSamples?: number;
     readonly unscopedMountPreservedAllCycles?: boolean;
     readonly scopedMountPreservedAllCycles?: boolean;
+    readonly wallboardRecycleHours?: number;
+    readonly unscopedWallboardRecycles?: number;
+    readonly scopedWallboardRecycles?: number;
     readonly unscopedJsHeapLatestMb?: number;
     readonly scopedJsHeapLatestMb?: number;
     readonly topRendererRssFirstMb?: number;
@@ -137,6 +145,7 @@ export interface AggregatedSwarmSummary {
     readonly alarmsClearedPerHour: number;
     readonly wallboardSamplesPassed: number;
     readonly wallboardSamplesTotal: number;
+    readonly totalWallboardRecycles: number;
     readonly totalErrors: number;
     readonly totalRestarts: number;
     readonly combinedLatencyMs: DurationLatencySummary;
@@ -164,6 +173,7 @@ export interface AggregatedSwarmSummary {
     readonly maxMs: number;
     readonly wallboardPassed: number;
     readonly wallboardTotal: number;
+    readonly wallboardRecycles: number;
     readonly queueDepth: number;
     readonly peakQueueDepth: number;
     readonly heapMb: number;
@@ -220,6 +230,7 @@ export function parseUiEnduranceSwarmCliArgs(
     "--wallboard-settle-ms",
     "--operator-wallboard-settle-ms",
     "--operator-recycle-cycles",
+    "--wallboard-recycle-hours",
     "--scoped-hold-cycles",
     "--max-js-heap-growth-mb",
     "--max-renderer-rss-mb",
@@ -349,6 +360,15 @@ export function parseUiEnduranceSwarmCliArgs(
       1,
       10_000,
     ) ?? 12;
+  const rawWallboardRecycleHours =
+    values.get("--wallboard-recycle-hours") ??
+    env.OSCAR_UI_ENDURANCE_SWARM_WALLBOARD_RECYCLE_HOURS ??
+    env.OSCAR_UI_ENDURANCE_WALLBOARD_RECYCLE_HOURS;
+  const wallboardRecycleHours =
+    rawWallboardRecycleHours !== undefined && rawWallboardRecycleHours.trim() === "0"
+      ? undefined
+      : (parsePositiveInt(rawWallboardRecycleHours, "wallboardRecycleHours", 1, 168) ??
+        (continuous ? DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS : undefined));
   const scopedHoldCycles =
     parsePositiveInt(
       values.get("--scoped-hold-cycles") ?? env.OSCAR_UI_ENDURANCE_SWARM_SCOPED_HOLD_CYCLES,
@@ -415,6 +435,7 @@ export function parseUiEnduranceSwarmCliArgs(
     wallboardSettleMs,
     operatorWallboardSettleMs,
     operatorRecycleCycles,
+    ...(wallboardRecycleHours === undefined ? {} : {wallboardRecycleHours}),
     scopedHoldCycles,
     includeReservedLane,
     includeWallboardStation,
@@ -490,6 +511,11 @@ export function buildSwarmStationPlan(
       "--scoped-hold-cycles", String(options.scopedHoldCycles),
     ];
     if (options.continuous) childArgs.push("--continuous");
+    if (options.wallboardRecycleHours !== undefined) {
+      childArgs.push("--wallboard-recycle-hours", String(options.wallboardRecycleHours));
+    } else if (options.continuous) {
+      childArgs.push("--wallboard-recycle-hours", "0");
+    }
     if (options.maxCycles !== undefined) childArgs.push("--max-cycles", String(options.maxCycles));
     if (options.durationSeconds !== undefined) {
       childArgs.push("--duration-seconds", String(options.durationSeconds));
@@ -563,6 +589,7 @@ export function aggregateSwarmSummary(params: {
   let alarmsClearedTotal = 0;
   let wallboardSamplesPassed = 0;
   let wallboardSamplesTotal = 0;
+  let totalWallboardRecycles = 0;
   let totalErrors = 0;
   let totalRestarts = 0;
   let peakHeapMb = 0;
@@ -582,6 +609,9 @@ export function aggregateSwarmSummary(params: {
     const wbTotal = s?.wallboards?.totalSamples ?? 0;
     const wbFailed = s?.wallboards?.failedSamples ?? 0;
     const wbPassed = Math.max(0, wbTotal - wbFailed);
+    const wbRecycles =
+      (s?.wallboards?.unscopedWallboardRecycles ?? 0) +
+      (s?.wallboards?.scopedWallboardRecycles ?? 0);
     const errors = s?.errors?.errorCount ?? 0;
     const heapMb =
       st.spec.role === "wallboard"
@@ -608,6 +638,7 @@ export function aggregateSwarmSummary(params: {
     alarmsClearedTotal += cleared;
     wallboardSamplesPassed += wbPassed;
     wallboardSamplesTotal += wbTotal;
+    totalWallboardRecycles += wbRecycles;
     totalErrors += errors;
     totalRestarts += st.restarts;
     peakHeapMb = Math.max(peakHeapMb, heapMb);
@@ -642,6 +673,7 @@ export function aggregateSwarmSummary(params: {
       maxMs,
       wallboardPassed: wbPassed,
       wallboardTotal: wbTotal,
+      wallboardRecycles: wbRecycles,
       queueDepth,
       peakQueueDepth,
       heapMb: Math.round(heapMb * 100) / 100,
@@ -687,6 +719,7 @@ export function aggregateSwarmSummary(params: {
       alarmsClearedPerHour,
       wallboardSamplesPassed,
       wallboardSamplesTotal,
+      totalWallboardRecycles,
       totalErrors,
       totalRestarts,
       combinedLatencyMs: computeDurationPercentiles(representativeLatencies),
