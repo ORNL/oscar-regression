@@ -549,17 +549,25 @@ preflight_and_stage() {
   [[ -d "$RELEASE_SRC" && -f "$RELEASE_SRC/oscar-storage.sh" && -f "$RELEASE_SRC/oscar-ups.sh" && -f "$RELEASE_SRC/oscar-usb-backup.sh" ]] ||
     fail "Release source directory missing OSCAR scripts: $RELEASE_SRC"
 
-  # 4. Ensure primary 10-year fixture is mounted at /mnt/oscar-10yr
+  # 4. Ensure primary 10-year fixture is mounted at /mnt/oscar-10yr (and uses O_DIRECT when file-backed)
   if ! mountpoint -q "$PRIMARY_MNT"; then
     [[ -x "$MOUNT_SCRIPT" ]] || fail "$PRIMARY_MNT is not mounted and $MOUNT_SCRIPT is missing"
     bash "$MOUNT_SCRIPT"
+  fi
+  local prim_src
+  prim_src="$(findmnt -no SOURCE "$PRIMARY_MNT" 2>/dev/null || true)"
+  if [[ "$prim_src" == /dev/loop* && "$(cat "/sys/block/${prim_src#/dev/}/loop/dio" 2>/dev/null || echo 0)" != "1" ]]; then
+    sudo losetup --direct-io=on "$prim_src" 2>/dev/null || true
   fi
 
   _TMP_WORK="$(mktemp -d /tmp/oscar-r2-torture.XXXXXX)"
   _SCORECARD_EVENTS_FILE="$_TMP_WORK/scorecard-events.jsonl"
   : >"$_SCORECARD_EVENTS_FILE"
 
-  # 5. Create/mount sparse 250 GiB scratch Btrfs loopback image in fixture folder
+  # 5. Create/mount sparse 250 GiB scratch Btrfs loopback image in fixture folder.
+  # Attach with --direct-io=on so backing writes on exFAT/USB bypass double-buffered
+  # lower page cache (preventing cgroup v2 memcg file_dirty writeback deadlocks under
+  # OSCAR's bounded 512m/2g backup containers on Linux 6.17+/7.0+).
   if [[ ! -f "$SCRATCH_IMG" ]]; then
     log "Creating sparse ${SCRATCH_SIZE_GIB} GiB Btrfs scratch image at $SCRATCH_IMG..."
     truncate -s "${SCRATCH_SIZE_GIB}G" "$SCRATCH_IMG"
@@ -570,11 +578,13 @@ preflight_and_stage() {
     local loop_dev
     loop_dev="$(sudo losetup -j "$SCRATCH_IMG" | head -n1 | cut -d: -f1 || true)"
     if [[ -z "$loop_dev" ]]; then
-      loop_dev="$(sudo losetup --find --show "$SCRATCH_IMG")"
+      loop_dev="$(sudo losetup --direct-io=on --find --show "$SCRATCH_IMG" 2>/dev/null || sudo losetup --find --show "$SCRATCH_IMG")"
+    elif [[ "$(cat "/sys/block/${loop_dev#/dev/}/loop/dio" 2>/dev/null || echo 0)" != "1" ]]; then
+      sudo losetup --direct-io=on "$loop_dev" 2>/dev/null || true
     fi
     sudo mount -o compress=zstd:3,noatime,space_cache=v2 "$loop_dev" "$SCRATCH_MNT"
     _MOUNTED_SCRATCH_HERE=true
-    log "Mounted $SCRATCH_IMG ($loop_dev) at $SCRATCH_MNT"
+    log "Mounted $SCRATCH_IMG ($loop_dev, dio=$(cat "/sys/block/${loop_dev#/dev/}/loop/dio" 2>/dev/null || echo unknown)) at $SCRATCH_MNT"
   fi
 
   # 6. Create clean scratch Btrfs subvolumes

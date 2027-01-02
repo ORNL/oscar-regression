@@ -1,5 +1,9 @@
 import type {LaneConfigOracle} from "./lane-config.js";
-import {computeDurationPercentiles, type DurationLatencySummary} from "./ui-endurance-oracles.js";
+import {
+  computeDurationPercentiles,
+  DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS,
+  type DurationLatencySummary,
+} from "./ui-endurance-oracles.js";
 
 /**
  * Default 5 disjoint gate operational views covering all 50 canonical lanes
@@ -37,6 +41,7 @@ export interface UiEnduranceSwarmCliOptions {
   readonly wallboardSettleMs: number;
   readonly operatorWallboardSettleMs: number;
   readonly operatorRecycleCycles: number;
+  readonly wallboardRecycleHours?: number;
   readonly scopedHoldCycles: number;
   readonly includeReservedLane: boolean;
   readonly includeWallboardStation: boolean;
@@ -220,6 +225,7 @@ export function parseUiEnduranceSwarmCliArgs(
     "--wallboard-settle-ms",
     "--operator-wallboard-settle-ms",
     "--operator-recycle-cycles",
+    "--wallboard-recycle-hours",
     "--scoped-hold-cycles",
     "--max-js-heap-growth-mb",
     "--max-renderer-rss-mb",
@@ -349,6 +355,15 @@ export function parseUiEnduranceSwarmCliArgs(
       1,
       10_000,
     ) ?? 12;
+  const rawWallboardRecycleHours =
+    values.get("--wallboard-recycle-hours") ??
+    env.OSCAR_UI_ENDURANCE_SWARM_WALLBOARD_RECYCLE_HOURS ??
+    env.OSCAR_UI_ENDURANCE_WALLBOARD_RECYCLE_HOURS;
+  const wallboardRecycleHours =
+    rawWallboardRecycleHours !== undefined && rawWallboardRecycleHours.trim() === "0"
+      ? undefined
+      : (parsePositiveInt(rawWallboardRecycleHours, "wallboardRecycleHours", 1, 168) ??
+        (continuous ? DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS : undefined));
   const scopedHoldCycles =
     parsePositiveInt(
       values.get("--scoped-hold-cycles") ?? env.OSCAR_UI_ENDURANCE_SWARM_SCOPED_HOLD_CYCLES,
@@ -415,6 +430,7 @@ export function parseUiEnduranceSwarmCliArgs(
     wallboardSettleMs,
     operatorWallboardSettleMs,
     operatorRecycleCycles,
+    ...(wallboardRecycleHours === undefined ? {} : {wallboardRecycleHours}),
     scopedHoldCycles,
     includeReservedLane,
     includeWallboardStation,
@@ -490,6 +506,11 @@ export function buildSwarmStationPlan(
       "--scoped-hold-cycles", String(options.scopedHoldCycles),
     ];
     if (options.continuous) childArgs.push("--continuous");
+    if (options.wallboardRecycleHours !== undefined) {
+      childArgs.push("--wallboard-recycle-hours", String(options.wallboardRecycleHours));
+    } else if (options.continuous) {
+      childArgs.push("--wallboard-recycle-hours", "0");
+    }
     if (options.maxCycles !== undefined) childArgs.push("--max-cycles", String(options.maxCycles));
     if (options.durationSeconds !== undefined) {
       childArgs.push("--duration-seconds", String(options.durationSeconds));

@@ -297,9 +297,26 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
   );
   assert.equal(explicitCaps.maxJsHeapGrowthMb, undefined);
   assert.equal(explicitCaps.maxRendererRssMb, 1536);
+  assert.equal(explicitCaps.wallboardRecycleHours, undefined);
   const explicitPlan = buildSwarmStationPlan(explicitCaps, canonicalOracle);
   assert.ok(!explicitPlan.stations[0]!.childArgs.includes("--max-js-heap-growth-mb"));
   assert.ok(explicitPlan.stations[0]!.childArgs.includes("--max-renderer-rss-mb"));
+  assert.ok(!explicitPlan.stations[0]!.childArgs.includes("--wallboard-recycle-hours"));
+
+  const continuousRecycleDefault = parseUiEnduranceSwarmCliArgs(["--continuous"], {});
+  assert.equal(continuousRecycleDefault.wallboardRecycleHours, 6);
+  const continuousPlan = buildSwarmStationPlan(continuousRecycleDefault, canonicalOracle);
+  const recycleFlagIdx = continuousPlan.stations[0]!.childArgs.indexOf("--wallboard-recycle-hours");
+  assert.ok(recycleFlagIdx >= 0 && continuousPlan.stations[0]!.childArgs[recycleFlagIdx + 1] === "6");
+
+  const continuousRecycleDisabled = parseUiEnduranceSwarmCliArgs(
+    ["--continuous", "--wallboard-recycle-hours", "0"],
+    {},
+  );
+  assert.equal(continuousRecycleDisabled.wallboardRecycleHours, undefined);
+  const disabledRecyclePlan = buildSwarmStationPlan(continuousRecycleDisabled, canonicalOracle);
+  const disabledFlagIdx = disabledRecyclePlan.stations[0]!.childArgs.indexOf("--wallboard-recycle-hours");
+  assert.ok(disabledFlagIdx >= 0 && disabledRecyclePlan.stations[0]!.childArgs[disabledFlagIdx + 1] === "0");
 
   const md = renderSwarmSummaryMarkdown(aggregated);
   assert.match(md, /OSCAR Multi-Station Full-Workflow UI Endurance Swarm Report/);
