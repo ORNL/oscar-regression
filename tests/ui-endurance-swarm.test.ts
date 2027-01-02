@@ -225,6 +225,8 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
           wallboards: {
             totalSamples: 20,
             failedSamples: 0,
+            unscopedWallboardRecycles: 2,
+            scopedWallboardRecycles: 1,
             unscopedJsHeapLatestMb: 120.5,
             topRendererRssLatestMb: 412.25,
             topRendererRssPeakMb: 438.5,
@@ -276,6 +278,8 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
   assert.equal(aggregated.totals.siteBacklogTotal, 4);
   assert.equal(aggregated.totals.backlogVerdict, "ACTIVE_DRAINING");
   assert.equal(aggregated.totals.totalRestarts, 1);
+  assert.equal(aggregated.totals.totalWallboardRecycles, 3);
+  assert.equal(aggregated.stations[5]!.wallboardRecycles, 3);
   assert.equal(aggregated.totals.totalErrors, 0);
   assert.equal(aggregated.totals.peakHeapMb, 120.5);
   assert.equal(aggregated.totals.peakRendererRssMb, 438.5);
@@ -304,10 +308,10 @@ test("aggregateSwarmSummary and renderSwarmSummaryMarkdown compute combined thro
   assert.ok(!explicitPlan.stations[0]!.childArgs.includes("--wallboard-recycle-hours"));
 
   const continuousRecycleDefault = parseUiEnduranceSwarmCliArgs(["--continuous"], {});
-  assert.equal(continuousRecycleDefault.wallboardRecycleHours, 6);
+  assert.equal(continuousRecycleDefault.wallboardRecycleHours, 12);
   const continuousPlan = buildSwarmStationPlan(continuousRecycleDefault, canonicalOracle);
   const recycleFlagIdx = continuousPlan.stations[0]!.childArgs.indexOf("--wallboard-recycle-hours");
-  assert.ok(recycleFlagIdx >= 0 && continuousPlan.stations[0]!.childArgs[recycleFlagIdx + 1] === "6");
+  assert.ok(recycleFlagIdx >= 0 && continuousPlan.stations[0]!.childArgs[recycleFlagIdx + 1] === "12");
 
   const continuousRecycleDisabled = parseUiEnduranceSwarmCliArgs(
     ["--continuous", "--wallboard-recycle-hours", "0"],

@@ -82,6 +82,9 @@ export interface StationSummarySnapshot {
     readonly failedSamples?: number;
     readonly unscopedMountPreservedAllCycles?: boolean;
     readonly scopedMountPreservedAllCycles?: boolean;
+    readonly wallboardRecycleHours?: number;
+    readonly unscopedWallboardRecycles?: number;
+    readonly scopedWallboardRecycles?: number;
     readonly unscopedJsHeapLatestMb?: number;
     readonly scopedJsHeapLatestMb?: number;
     readonly topRendererRssFirstMb?: number;
@@ -142,6 +145,7 @@ export interface AggregatedSwarmSummary {
     readonly alarmsClearedPerHour: number;
     readonly wallboardSamplesPassed: number;
     readonly wallboardSamplesTotal: number;
+    readonly totalWallboardRecycles: number;
     readonly totalErrors: number;
     readonly totalRestarts: number;
     readonly combinedLatencyMs: DurationLatencySummary;
@@ -169,6 +173,7 @@ export interface AggregatedSwarmSummary {
     readonly maxMs: number;
     readonly wallboardPassed: number;
     readonly wallboardTotal: number;
+    readonly wallboardRecycles: number;
     readonly queueDepth: number;
     readonly peakQueueDepth: number;
     readonly heapMb: number;
@@ -584,6 +589,7 @@ export function aggregateSwarmSummary(params: {
   let alarmsClearedTotal = 0;
   let wallboardSamplesPassed = 0;
   let wallboardSamplesTotal = 0;
+  let totalWallboardRecycles = 0;
   let totalErrors = 0;
   let totalRestarts = 0;
   let peakHeapMb = 0;
@@ -603,6 +609,9 @@ export function aggregateSwarmSummary(params: {
     const wbTotal = s?.wallboards?.totalSamples ?? 0;
     const wbFailed = s?.wallboards?.failedSamples ?? 0;
     const wbPassed = Math.max(0, wbTotal - wbFailed);
+    const wbRecycles =
+      (s?.wallboards?.unscopedWallboardRecycles ?? 0) +
+      (s?.wallboards?.scopedWallboardRecycles ?? 0);
     const errors = s?.errors?.errorCount ?? 0;
     const heapMb =
       st.spec.role === "wallboard"
@@ -629,6 +638,7 @@ export function aggregateSwarmSummary(params: {
     alarmsClearedTotal += cleared;
     wallboardSamplesPassed += wbPassed;
     wallboardSamplesTotal += wbTotal;
+    totalWallboardRecycles += wbRecycles;
     totalErrors += errors;
     totalRestarts += st.restarts;
     peakHeapMb = Math.max(peakHeapMb, heapMb);
@@ -663,6 +673,7 @@ export function aggregateSwarmSummary(params: {
       maxMs,
       wallboardPassed: wbPassed,
       wallboardTotal: wbTotal,
+      wallboardRecycles: wbRecycles,
       queueDepth,
       peakQueueDepth,
       heapMb: Math.round(heapMb * 100) / 100,
@@ -708,6 +719,7 @@ export function aggregateSwarmSummary(params: {
       alarmsClearedPerHour,
       wallboardSamplesPassed,
       wallboardSamplesTotal,
+      totalWallboardRecycles,
       totalErrors,
       totalRestarts,
       combinedLatencyMs: computeDurationPercentiles(representativeLatencies),

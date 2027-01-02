@@ -7,7 +7,7 @@ import {REQUIRED_OPERATIONAL_VIEW_KEYS, type LaneConfigOracle} from "./lane-conf
 export const UI_ENDURANCE_PAGE_SIZE = 15;
 export const MAX_BULK_ADJUDICATION_ROWS = 2;
 export const DEFAULT_OPERATOR_RECYCLE_CYCLES = 12;
-export const DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS = 6;
+export const DEFAULT_CONTINUOUS_WALLBOARD_RECYCLE_HOURS = 12;
 
 export const UI_ENDURANCE_INDIVIDUAL_WORKFLOWS = [
   "pwa-notification-detail",
